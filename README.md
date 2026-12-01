@@ -4,9 +4,11 @@ Polar Station is a native workstation for terminals and coding agents on
 macOS and Linux. Organize local and SSH workspaces, work with Codex, and use
 voice input alongside your terminal.
 
-## Source history
+## Why the Git history starts with a snapshot
 
-The public Git history starts with a snapshot of Polar Station. Earlier development history belongs to a larger monorepo. The public source covers the features available in this edition.
+We develop Polar Station in a larger monorepo and export the parts that are ready for public use. The first commit in a public snapshot contains the exported source. Earlier development history stays in the monorepo.
+
+The export leaves out unfinished features and private security components. We may publish standalone libraries for SSH key storage and OAuth after they have undergone security testing. If an export includes material that should have stayed private, we may rebuild the public repository from a clean snapshot. When that happens, older commit links may stop working.
 
 ## Releases
 
