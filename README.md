@@ -10,6 +10,8 @@ We develop Polar Station in a larger monorepo and export the parts that are read
 
 The export leaves out unfinished features and private security components. We may publish standalone libraries for SSH key storage and OAuth after they have undergone security testing. If an export includes material that should have stayed private, we may rebuild the public repository from a clean snapshot. When that happens, older commit links may stop working.
 
+Bookmark [whitepolarpanda.com](https://whitepolarpanda.com) to find Polar Station again if this repository moves or is rebuilt.
+
 ## Releases
 
 Stable downloads for Apple Silicon Macs will appear on the [Releases page](https://github.com/WhitePolarPanda/polar-station/releases).
