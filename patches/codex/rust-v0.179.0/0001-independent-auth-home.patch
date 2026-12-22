@@ -1,0 +1,134 @@
+diff --git a/codex-rs/app-server/src/request_processors/account_processor.rs b/codex-rs/app-server/src/request_processors/account_processor.rs
+index be5f06f18f301142f522fbdf70e42eb48ade7b55..a463dd0049783e6de837a7cdc9222906e2ca6203 100644
+--- a/codex-rs/app-server/src/request_processors/account_processor.rs
++++ b/codex-rs/app-server/src/request_processors/account_processor.rs
+@@ -514,7 +514,7 @@ impl AccountRequestProcessor {
+         }
+ 
+         match login_with_api_key(
+-            &self.config.codex_home,
++            &self.config.auth_home,
+             &params.api_key,
+             self.config.cli_auth_credentials_store_mode,
+             self.config.auth_keyring_backend_kind(),
+@@ -598,7 +598,7 @@ impl AccountRequestProcessor {
+ 
+             match credentials {
+                 BedrockLoginCredentials::ApiKey(api_key) => login_with_bedrock_api_key(
+-                    &self.config.codex_home,
++                    &self.config.auth_home,
+                     api_key.trim(),
+                     region,
+                     self.config.cli_auth_credentials_store_mode,
+@@ -614,7 +614,7 @@ impl AccountRequestProcessor {
+                         .map(str::trim)
+                         .filter(|token| !token.is_empty());
+                     login_with_bedrock_access_keys(
+-                        &self.config.codex_home,
++                        &self.config.auth_home,
+                         access_key_id.trim(),
+                         secret_access_key.trim(),
+                         session_token,
+@@ -668,7 +668,7 @@ impl AccountRequestProcessor {
+             codex_streamlined_login,
+             login_success_page,
+             ..LoginServerOptions::new(
+-                config.codex_home.to_path_buf(),
++                config.auth_home.to_path_buf(),
+                 oauth_client_id(),
+                 self.auth_manager.effective_chatgpt_workspaces(),
+                 config.cli_auth_credentials_store_mode,
+diff --git a/codex-rs/config/src/config_toml.rs b/codex-rs/config/src/config_toml.rs
+index 9286b12f58a22b7199a190cdaeca3bc0a09bc785..79e5d91b1182502f9c1d89ba05b82f65a328071f 100644
+--- a/codex-rs/config/src/config_toml.rs
++++ b/codex-rs/config/src/config_toml.rs
+@@ -392,6 +392,10 @@ pub struct ConfigToml {
+     /// Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`.
+     pub sqlite_home: Option<AbsolutePathBuf>,
+ 
++    /// Directory for native account credentials. Defaults to the Codex home.
++    /// Login, refresh and logout operate on this directory; runtime state does not.
++    pub auth_home: Option<AbsolutePathBuf>,
++
+     /// Directory for log files. Setting this value explicitly also routes the
+     /// SQLite logs database here and enables the TUI text log in this directory.
+     /// When unset, log files use `$CODEX_HOME/log` and SQLite logs use `sqlite_home`.
+diff --git a/codex-rs/core/config.schema.json b/codex-rs/core/config.schema.json
+index 5a2f642e56caedc7cefbbd4f24e5a26ae3146afe..d8cc08783bda0f3a866ca1092ce833d1ba100969 100644
+--- a/codex-rs/core/config.schema.json
++++ b/codex-rs/core/config.schema.json
+@@ -8403,6 +8403,14 @@
+       "default": null,
+       "description": "Machine-local realtime audio device preferences used by realtime voice."
+     },
++    "auth_home": {
++      "allOf": [
++        {
++          "$ref": "#/definitions/AbsolutePathBuf"
++        }
++      ],
++      "description": "Directory for native account credentials. Defaults to the Codex home. Login, refresh and logout operate on this directory; runtime state does not."
++    },
+     "auto_review": {
+       "allOf": [
+         {
+@@ -9831,4 +9839,4 @@
+   },
+   "title": "ConfigToml",
+   "type": "object"
+-}
+\ No newline at end of file
++}
+diff --git a/codex-rs/core/src/config/auth_keyring.rs b/codex-rs/core/src/config/auth_keyring.rs
+index 1ffc2e8a875d93eef99ea8435980c22da692ab06..1ceb5e0eb509831f69ee3946ad60e30c3c4c6ace 100644
+--- a/codex-rs/core/src/config/auth_keyring.rs
++++ b/codex-rs/core/src/config/auth_keyring.rs
+@@ -21,7 +21,7 @@ impl Config {
+ 
+     pub fn auth_config(&self) -> AuthConfig {
+         AuthConfig {
+-            codex_home: self.codex_home.to_path_buf(),
++            codex_home: self.auth_home.to_path_buf(),
+             auth_credentials_store_mode: self.cli_auth_credentials_store_mode,
+             keyring_backend_kind: self.auth_keyring_backend_kind(),
+             forced_login_method: self.forced_login_method,
+@@ -61,7 +61,7 @@ pub fn bootstrap_auth_config(
+         })
+         .filter(|workspaces| !workspaces.is_empty());
+     let mut auth_config = AuthConfig {
+-        codex_home: codex_home.to_path_buf(),
++        codex_home: config.auth_home.as_ref().map(|path| path.to_path_buf()).unwrap_or_else(|| codex_home.to_path_buf()),
+         auth_credentials_store_mode: config.cli_auth_credentials_store.unwrap_or_default(),
+         keyring_backend_kind: resolve_bootstrap_auth_keyring_backend_kind(bootstrap_config)?,
+         forced_login_method: config.forced_login_method,
+diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
+index befb51e8a7ebe516cbf3986b50092ad6c2f93805..94c3136e3d7c0a518f1d0e02ef4a69249ca3b1af 100644
+--- a/codex-rs/core/src/config/mod.rs
++++ b/codex-rs/core/src/config/mod.rs
+@@ -1072,6 +1072,9 @@ pub struct Config {
+     /// overridden by the `CODEX_HOME` environment variable).
+     pub codex_home: AbsolutePathBuf,
+ 
++    /// Native account credential directory, independent of runtime state.
++    pub auth_home: AbsolutePathBuf,
++
+     /// Resolved configuration shared by all Codex SQLite databases.
+     pub sqlite: codex_state::SqliteConfig,
+ 
+@@ -1591,7 +1594,7 @@ impl From<&Config> for ImageGenerationSettings {
+ 
+ impl AuthManagerConfig for Config {
+     fn codex_home(&self) -> PathBuf {
+-        self.codex_home.to_path_buf()
++        self.auth_home.to_path_buf()
+     }
+ 
+     fn cli_auth_credentials_store_mode(&self) -> AuthCredentialsStoreMode {
+@@ -5031,6 +5034,7 @@ impl Config {
+                 .transpose()?,
+             memories: memories_config,
+             agent_interrupt_message_enabled,
++            auth_home: cfg.auth_home.clone().unwrap_or_else(|| codex_home.clone()),
+             codex_home,
+             sqlite,
+             log_dir,

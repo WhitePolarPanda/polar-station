@@ -1,0 +1,44 @@
+{
+  "schema": "polar.ideacave.itree.v1",
+  "root": "browsing",
+  "nodes": {
+    "browsing": {
+      "type": "polar.document.group.v1",
+      "properties": {"title": "Document views"}
+    },
+    "document": {
+      "type": "polar.explorer.view.v1",
+      "properties": {
+        "title": "Document",
+        "role": "business-perspective",
+        "business_question": "How is this document organized?",
+        "order": 1,
+        "data_support": "recorded-structure"
+      },
+      "relations": {
+        "root": {"target": {"node": "document-root"}},
+        "organization": {"target": {"node": "recorded-organization"}},
+        "grouping": {"target": {"node": "grouping-business"}}
+      }
+    },
+    "document-root": {
+      "type": "polar.explorer.root-selection.v1",
+      "properties": {"title": "Document root"},
+      "relations": {
+        "root-00": {"target": {"kind": "object", "uuid": "00000000-0000-0000-0000-000000000000"}}
+      }
+    },
+    "recorded-organization": {
+      "type": "polar.explorer.organization-rule.v1",
+      "properties": {
+        "title": "Document structure",
+        "algorithm": "breadth_first",
+        "relation_policy": [{"composition": true, "direction": "outgoing"}]
+      }
+    },
+    "grouping-business": {
+      "type": "polar.explorer.grouping-rule.v1",
+      "properties": {"title": "Sections", "algorithm": "semantic_anchors", "anchor_node_types": []}
+    }
+  }
+}

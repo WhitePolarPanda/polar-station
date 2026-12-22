@@ -1,0 +1,20 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-workspace"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+polar-ssh.workspace = true
+polar-dictate.workspace = true
+polar-transcreation.workspace = true
+polar-identity.workspace = true
+polar-station-settings.workspace = true
+polar-station-protocol.workspace = true
+polar-station-session.workspace = true
+polar-station-resources.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true }
+

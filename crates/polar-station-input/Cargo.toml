@@ -1,0 +1,15 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-input"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+polar-transcreation.workspace = true
+polar-station-lgp.workspace = true
+polar-station-session.workspace = true
+polar-station-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+polar-identity.workspace = true

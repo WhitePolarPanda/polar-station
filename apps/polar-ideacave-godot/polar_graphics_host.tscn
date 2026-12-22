@@ -1,0 +1,8 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://polar_graphics_host.gd" id="1"]
+[ext_resource type="PackedScene" path="res://itree_workspace.tscn" id="2"]
+
+[node name="GraphicsHost" type="Node"]
+script = ExtResource("1")
+workspace_scene = ExtResource("2")

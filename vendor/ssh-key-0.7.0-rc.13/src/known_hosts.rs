@@ -1,0 +1,322 @@
+//! Parser for `KnownHostsFile`-formatted data.
+
+use crate::{Error, PublicKey, Result};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::{
+    fmt::{self, Debug},
+    str,
+};
+use encoding::base64::{Base64, Encoding};
+
+#[cfg(feature = "std")]
+use std::{fs, path::Path};
+
+/// Character that begins a comment
+const COMMENT_DELIMITER: char = '#';
+/// The magic string prefix of a hashed hostname
+const MAGIC_HASH_PREFIX: &str = "|1|";
+
+/// Parser for `KnownHostsFile`-formatted data, typically found in
+/// `~/.ssh/known_hosts`.
+///
+/// For a full description of the format, see:
+/// <https://man7.org/linux/man-pages/man8/sshd.8.html#SSH_KNOWN_HOSTS_FILE_FORMAT>
+///
+/// Each line of the file consists of a single public key tied to one or more hosts.
+/// Blank lines are ignored.
+///
+/// Public keys consist of the following space-separated fields:
+///
+/// ```text
+/// marker, hostnames, keytype, base64-encoded key, comment
+/// ```
+///
+/// - The marker field is optional, but if present begins with an `@`. Known markers are `@cert-authority`
+///   and `@revoked`.
+/// - The hostnames is a comma-separated list of patterns (with `*` and '?' as glob-style wildcards)
+///   against which hosts are matched. If it begins with a `!` it is a negation of the pattern. If the
+///   pattern starts with `[` and ends with `]`, it contains a hostname pattern and a port number separated
+///   by a `:`. If it begins with `|1|`, the hostname is hashed. In that case, there can only be one exact
+///   hostname and it can't also be negated (ie. `!|1|x|y` is not legal and you can't hash `*.example.org`).
+/// - The keytype is `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+///   `ssh-ed25519`, `ssh-dss` or `ssh-rsa`
+/// - The comment field is not used for anything (but may be convenient for the user to identify
+///   the key).
+pub struct KnownHosts<'a> {
+    /// Lines of the file being iterated over
+    lines: str::Lines<'a>,
+}
+
+impl<'a> KnownHosts<'a> {
+    /// Create a new parser for the given input buffer.
+    #[must_use]
+    pub fn new(input: &'a str) -> Self {
+        Self {
+            lines: input.lines(),
+        }
+    }
+
+    /// Read a [`KnownHosts`] file from the filesystem, returning an [`Entry`] vector on success.
+    ///
+    /// # Errors
+    /// - Returns [`Error::Io`] in event of I/O errors reading the file.
+    /// - Propagates [`Entry`] parsing errors as [`Error::FormatEncoding`].
+    #[cfg(feature = "std")]
+    pub fn read_file(path: impl AsRef<Path>) -> Result<Vec<Entry>> {
+        // TODO(tarcieri): permissions checks
+        let input = fs::read_to_string(path)?;
+        KnownHosts::new(&input).collect()
+    }
+
+    /// Get the next line, trimming any comments and trailing whitespace. Ignores empty lines.
+    fn next_line_trimmed(&mut self) -> Option<&'a str> {
+        loop {
+            let mut line = self.lines.next()?;
+
+            // Strip comment if present
+            if let Some((l, _)) = line.split_once(COMMENT_DELIMITER) {
+                line = l;
+            }
+
+            // Trim trailing whitespace
+            line = line.trim_end();
+
+            if !line.is_empty() {
+                return Some(line);
+            }
+        }
+    }
+}
+
+impl Debug for KnownHosts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnownHosts").finish_non_exhaustive()
+    }
+}
+
+impl Iterator for KnownHosts<'_> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Result<Entry>> {
+        self.next_line_trimmed().map(str::parse)
+    }
+}
+
+/// Individual entry in an `known_hosts` file containing a single public key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    /// Marker field, if present.
+    marker: Option<Marker>,
+
+    /// Host patterns
+    host_patterns: HostPatterns,
+
+    /// Public key
+    public_key: PublicKey,
+}
+
+impl Entry {
+    /// Get the marker for this entry, if present.
+    #[must_use]
+    pub fn marker(&self) -> Option<&Marker> {
+        self.marker.as_ref()
+    }
+
+    /// Get the host pattern enumerator for this entry
+    #[must_use]
+    pub fn host_patterns(&self) -> &HostPatterns {
+        &self.host_patterns
+    }
+
+    /// Get public key for this entry.
+    #[must_use]
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public_key
+    }
+}
+impl From<Entry> for Option<Marker> {
+    fn from(entry: Entry) -> Option<Marker> {
+        entry.marker
+    }
+}
+impl From<Entry> for HostPatterns {
+    fn from(entry: Entry) -> HostPatterns {
+        entry.host_patterns
+    }
+}
+impl From<Entry> for PublicKey {
+    fn from(entry: Entry) -> PublicKey {
+        entry.public_key
+    }
+}
+
+impl str::FromStr for Entry {
+    type Err = Error;
+
+    fn from_str(line: &str) -> Result<Self> {
+        // Unlike authorized_keys, in known_hosts it's pretty common
+        // to not include a key comment, so the number of spaces is
+        // not a reliable indicator of the fields in the line. Instead,
+        // the optional marker field starts with an @, so look for that
+        // and act accordingly.
+        //
+        // Fields are separated by any run of whitespace rather than by exactly
+        // one space: OpenSSH writes `keytype key` with a single space, but real
+        // files are hand-edited and commonly use tabs, several spaces, or an
+        // indented first field. Splitting on whitespace also removes the leading
+        // whitespace that an indented line would otherwise leave in front of the
+        // host field, and tolerates a marker followed by a tab.
+        let mut fields = line.split_whitespace();
+
+        let first = fields.next().ok_or(Error::FormatEncoding)?;
+        let (marker, hosts_str) = match first.strip_prefix('@') {
+            Some(marker_str) => {
+                let marker = format!("@{marker_str}").parse()?;
+                (Some(marker), fields.next().ok_or(Error::FormatEncoding)?)
+            }
+            None => (None, first),
+        };
+
+        // The key parser expects `keytype key` separated by a single space, so
+        // the remainder is re-joined with single spaces.
+        let public_key_str = fields.collect::<Vec<_>>().join(" ");
+        if public_key_str.is_empty() {
+            return Err(Error::FormatEncoding);
+        }
+
+        let host_patterns = hosts_str.parse()?;
+        let public_key = public_key_str.parse()?;
+
+        Ok(Self {
+            marker,
+            host_patterns,
+            public_key,
+        })
+    }
+}
+
+#[allow(clippy::to_string_trait_impl)]
+impl ToString for Entry {
+    fn to_string(&self) -> String {
+        let mut s = String::new();
+
+        if let Some(marker) = &self.marker {
+            s.push_str(marker.as_str());
+            s.push(' ');
+        }
+
+        s.push_str(&self.host_patterns.to_string());
+        s.push(' ');
+
+        s.push_str(&self.public_key.to_string());
+        s
+    }
+}
+
+/// Markers associated with this host key entry.
+///
+/// There can only be one of these per host key entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Marker {
+    /// This host entry's public key is for a certificate authority's private key.
+    CertAuthority,
+
+    /// This host entry's public key has been revoked, and should not be allowed to connect
+    /// regardless of any other entry.
+    Revoked,
+}
+
+impl Marker {
+    /// Get the string form of the marker
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::CertAuthority => "@cert-authority",
+            Self::Revoked => "@revoked",
+        }
+    }
+}
+
+impl AsRef<str> for Marker {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl str::FromStr for Marker {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            "@cert-authority" => Marker::CertAuthority,
+            "@revoked" => Marker::Revoked,
+            _ => return Err(Error::FormatEncoding),
+        })
+    }
+}
+
+impl fmt::Display for Marker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The host pattern(s) for this host entry.
+///
+/// The host patterns can either be a comma separated list of host patterns
+/// (which may include glob patterns (`*` and `?`), negations (a `!` prefix),
+/// or `pattern:port` pairs inside square brackets), or a single hashed
+/// hostname prefixed with `|1|`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostPatterns {
+    /// A comma separated list of hostname patterns.
+    Patterns(Vec<String>),
+    /// A single hashed hostname
+    HashedName {
+        /// The salt used for the hash
+        salt: Vec<u8>,
+        /// An SHA-1 hash of the hostname along with the salt
+        hash: [u8; 20],
+    },
+}
+
+impl str::FromStr for HostPatterns {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Some(s) = s.strip_prefix(MAGIC_HASH_PREFIX) {
+            let mut hash = [0; 20];
+            let (salt, hash_str) = s.split_once('|').ok_or(Error::FormatEncoding)?;
+
+            let salt = Base64::decode_vec(salt)?;
+            Base64::decode(hash_str, &mut hash)?;
+
+            Ok(HostPatterns::HashedName { salt, hash })
+        } else if !s.is_empty() {
+            Ok(HostPatterns::Patterns(
+                s.split_terminator(',').map(str::to_string).collect(),
+            ))
+        } else {
+            Err(Error::FormatEncoding)
+        }
+    }
+}
+
+#[allow(clippy::to_string_trait_impl)]
+impl ToString for HostPatterns {
+    fn to_string(&self) -> String {
+        match &self {
+            HostPatterns::Patterns(patterns) => patterns.join(","),
+            HostPatterns::HashedName { salt, hash } => {
+                let salt = Base64::encode_string(salt);
+                let hash = Base64::encode_string(hash);
+                format!("|1|{salt}|{hash}")
+            }
+        }
+    }
+}
+
+

@@ -1,0 +1,29 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-ideacave-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+
+[dependencies]
+anyhow.workspace = true
+redb = "=2.4.0"
+polar-ideacave-ledger.workspace = true
+polar-ideacave = { workspace = true }
+polar-identity = { workspace = true }
+polar-cas = { workspace = true }
+polar-cas-local.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+tempfile = "3"
+rustix = { version = "=1.1.4", features = ["fs"] }
+cap-std = "=4.0.3"
+cap-fs-ext = "=4.0.3"
+tantivy = { version = "=0.26.2", default-features = false, features = ["mmap", "lz4-compression"] }
+polar-ideacave-index.workspace = true
+

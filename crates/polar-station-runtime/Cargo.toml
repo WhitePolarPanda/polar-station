@@ -1,0 +1,99 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["codex-control", "telegram-channel"]
+codex-control = ["dep:caseless", "dep:codex-app-server-protocol"]
+telegram-channel = ["codex-control", "dep:polar-connector-runtime", "dep:polar-telegram", "dep:polar-vault"]
+
+[dependencies]
+polar-voice-provider-openai-compatible.workspace = true
+polar-voice-profile.workspace = true
+polar-inhouse-model.workspace = true
+polar-connector-runtime = { path = "../polar-connector-runtime", default-features = false, features = ["notify"], optional = true }
+polar-station-codex-inputs.workspace = true
+uuid.workspace = true
+polar-ideacave.workspace = true
+polar-ideacave-ledger.workspace = true
+polar-inhouse-backend-codex.workspace = true
+polar-ssh = { workspace = true, features = ["runtime"] }
+polar-identity.workspace = true
+polar-station-client = { workspace = true, features = ["desktop"] }
+polar-station-session.workspace = true
+time.workspace = true
+polar-local-access-runtime.workspace = true
+polar-local-access-contract.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+polar-vault = { workspace = true, optional = true }
+axum.workspace = true
+base64 = "0.22"
+caseless = { version = "0.2.2", optional = true }
+clap.workspace = true
+codex-app-server-protocol = { workspace = true, optional = true }
+dirs = "6"
+futures-util = "0.3"
+mdns-sd = "0.20.2"
+rand_core.workspace = true
+reqwest.workspace = true
+polar-station-lgp.workspace = true
+polar-station-input.workspace = true
+polar-tmux-core.workspace = true
+polar-station-protocol.workspace = true
+polar-station-resources.workspace = true
+polar-station-settings.workspace = true
+polar-station-inbox.workspace = true
+polar-station-store-sqlite.workspace = true
+polar-telegram = { workspace = true, optional = true, default-features = false, features = ["bot-api"] }
+polar-runtime-paths.workspace = true
+rusqlite.workspace = true
+polar-station-workspace.workspace = true
+polar-dictate = { workspace = true, features = ["runtime"] }
+polar-dictate-store-sqlite.workspace = true
+polar-transcreation.workspace = true
+polar-inhouse-contract.workspace = true
+polar-inhouse-backend-adam.workspace = true
+codex-login.workspace = true
+codex-config.workspace = true
+toml.workspace = true
+codex-http-client.workspace = true
+polar-voice.workspace = true
+polar-voice-provider-codex.workspace = true
+portable-pty = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-tungstenite = "0.24"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+toml_edit = "0.24.1"
+zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["crypto-rust", "linux-native-async-persistent", "tokio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleScript", "NSAppleEventDescriptor", "NSBundle", "NSString", "NSDictionary", "NSObject", "NSThread"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(unix)'.dependencies]
+polar-ideacave-runtime = { path = "../polar-ideacave-runtime", default-features = false }
+polar-cas.workspace = true
+libc = "0.2"
+
+polar-ideacave-presentation.workspace = true
+

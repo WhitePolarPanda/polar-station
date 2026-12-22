@@ -1,0 +1,15 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-connector-runtime"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+notify = ["dep:polar-telegram"]
+
+[dependencies]
+anyhow = { workspace = true }
+polar-connector-contract = { workspace = true }
+polar-telegram = { workspace = true, optional = true, default-features = false, features = ["bot-api"] }
+

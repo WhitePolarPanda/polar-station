@@ -1,0 +1,44 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-protocol"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+mobile-pairing = [
+    "dep:getrandom",
+    "dep:pakery-core",
+    "dep:pakery-crypto",
+    "dep:pakery-spake2",
+    "dep:rand_core",
+]
+mobile-terminal = ["dep:serde_bytes", "dep:zstd"]
+
+[dependencies]
+polar-station-session.workspace = true
+polar-local-access-contract.workspace = true
+
+polar-ssh.workspace = true
+polar-tmux-types.workspace = true
+base64 = "0.22"
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+hmac = "0.12"
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
+pakery-core = { version = "=0.6.2", optional = true }
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["p256", "spake2"], optional = true }
+pakery-spake2 = { version = "=0.6.2", optional = true }
+rand_core = { version = "0.10", optional = true }
+polar-station-resources.workspace = true
+polar-station-settings.workspace = true
+polar-station-inbox.workspace = true
+serde.workspace = true
+serde_cbor.workspace = true
+serde_bytes = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+serde_json.workspace = true
+uuid.workspace = true
+polar-cas.workspace = true
+sha2.workspace = true
+zeroize = { version = "1", features = ["derive"] }

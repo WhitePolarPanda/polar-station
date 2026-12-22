@@ -1,0 +1,167 @@
+# Generated from the public Station cargo dependency closure.
+# Do not replace pinned dependencies by unreviewed latest versions.
+[workspace]
+members = ["crates/polar-cas", "crates/polar-cas-local", "crates/polar-connect-race", "crates/polar-connector-contract", "crates/polar-connector-runtime", "crates/polar-crypto", "crates/polar-dictate", "crates/polar-dictate-store-sqlite", "crates/polar-edge-presentation", "crates/polar-fido-client", "crates/polar-force-layout-core", "crates/polar-graphics-godot", "crates/polar-graphics-package", "crates/polar-ideacave", "crates/polar-ideacave-index", "crates/polar-ideacave-ledger", "crates/polar-ideacave-presentation", "crates/polar-ideacave-runtime", "crates/polar-identity", "crates/polar-inhouse-backend-adam", "crates/polar-inhouse-backend-codex", "crates/polar-inhouse-contract", "crates/polar-inhouse-model", "crates/polar-inhouse-prompt", "crates/polar-inquiry-graph-model", "crates/polar-lgp-model", "crates/polar-lgp-presentation", "crates/polar-lgp-reader", "crates/polar-lgp-store", "crates/polar-local-access-contract", "crates/polar-local-access-runtime", "crates/polar-package-tree", "crates/polar-payload-codec", "crates/polar-pki", "crates/polar-protocol", "crates/polar-runtime-paths", "crates/polar-sqlite-runtime", "crates/polar-ssh", "crates/polar-ssh-agent-wire", "crates/polar-station-client", "crates/polar-station-codex-inputs", "crates/polar-station-desktop-ffi", "crates/polar-station-host", "crates/polar-station-inbox", "crates/polar-station-input", "crates/polar-station-lgp", "crates/polar-station-protocol", "crates/polar-station-resources", "crates/polar-station-runtime", "crates/polar-station-session", "crates/polar-station-settings", "crates/polar-station-store-sqlite", "crates/polar-station-workspace", "crates/polar-storage-core", "crates/polar-storage-migration", "crates/polar-telegram", "crates/polar-tmux", "crates/polar-tmux-core", "crates/polar-tmux-types", "crates/polar-tools-model", "crates/polar-transcreation", "crates/polar-transport", "crates/polar-trust", "crates/polar-vault", "crates/polar-voice", "crates/polar-voice-codec", "crates/polar-voice-profile", "crates/polar-voice-provider-codex", "crates/polar-voice-provider-openai-compatible", "crates/polar-wire", "vendor/bip0032"]
+exclude = ["vendor/kem-0.3.0-pre.0", "vendor/ml-kem-0.2.3", "vendor/ssh-key-0.7.0-rc.13"]
+resolver = "2"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["macros", "ws"] }
+bip39 = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
+blake3 = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+codex-api = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-app-server-client = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-app-server-protocol = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-arg0 = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-config = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-core = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-features = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-feedback = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-http-client = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-login = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-models-manager = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-protocol = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-utils-rustls-provider = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
+jiff = { version = "1.0.1", features = ["serde"] }
+lru = "=0.16.3"
+pem = "3"
+polar-cas = { path = "crates/polar-cas" }
+polar-cas-local = { path = "crates/polar-cas-local" }
+polar-connect-race = { path = "crates/polar-connect-race" }
+polar-connector-contract = { path = "crates/polar-connector-contract" }
+polar-crypto = { path = "crates/polar-crypto" }
+polar-dictate = { path = "crates/polar-dictate", default-features = false }
+polar-dictate-store-sqlite = { path = "crates/polar-dictate-store-sqlite" }
+polar-edge-presentation = { path = "crates/polar-edge-presentation" }
+polar-fido-client = { path = "crates/polar-fido-client" }
+polar-graphics-package = { path = "crates/polar-graphics-package" }
+polar-ideacave = { path = "crates/polar-ideacave" }
+polar-ideacave-index = { path = "crates/polar-ideacave-index" }
+polar-ideacave-ledger = { path = "crates/polar-ideacave-ledger" }
+polar-ideacave-presentation = { path = "crates/polar-ideacave-presentation" }
+polar-identity = { path = "crates/polar-identity" }
+polar-inhouse-backend-adam = { path = "crates/polar-inhouse-backend-adam", default-features = false }
+polar-inhouse-backend-codex = { path = "crates/polar-inhouse-backend-codex" }
+polar-inhouse-contract = { path = "crates/polar-inhouse-contract" }
+polar-inhouse-model = { path = "crates/polar-inhouse-model" }
+polar-inhouse-prompt = { path = "crates/polar-inhouse-prompt" }
+polar-inquiry-graph-model = { path = "crates/polar-inquiry-graph-model" }
+polar-lgp-model = { path = "crates/polar-lgp-model" }
+polar-lgp-presentation = { path = "crates/polar-lgp-presentation" }
+polar-lgp-reader = { path = "crates/polar-lgp-reader" }
+polar-lgp-store = { path = "crates/polar-lgp-store" }
+polar-local-access-contract = { path = "crates/polar-local-access-contract" }
+polar-local-access-runtime = { path = "crates/polar-local-access-runtime" }
+polar-package-tree = { path = "crates/polar-package-tree" }
+polar-payload-codec = { path = "crates/polar-payload-codec" }
+polar-pki = { path = "crates/polar-pki" }
+polar-protocol = { path = "crates/polar-protocol" }
+polar-runtime-paths = { path = "crates/polar-runtime-paths" }
+polar-sqlite-runtime = { path = "crates/polar-sqlite-runtime" }
+polar-ssh = { path = "crates/polar-ssh" }
+polar-ssh-agent-wire = { path = "crates/polar-ssh-agent-wire" }
+polar-station-client = { path = "crates/polar-station-client", default-features = false }
+polar-station-codex-inputs = { path = "crates/polar-station-codex-inputs" }
+polar-station-host = { path = "crates/polar-station-host", default-features = false }
+polar-station-inbox = { path = "crates/polar-station-inbox" }
+polar-station-input = { path = "crates/polar-station-input" }
+polar-station-lgp = { path = "crates/polar-station-lgp" }
+polar-station-protocol = { path = "crates/polar-station-protocol" }
+polar-station-resources = { path = "crates/polar-station-resources" }
+polar-station-runtime = { path = "crates/polar-station-runtime", default-features = false }
+polar-station-session = { path = "crates/polar-station-session" }
+polar-station-settings = { path = "crates/polar-station-settings" }
+polar-station-store-sqlite = { path = "crates/polar-station-store-sqlite" }
+polar-station-workspace = { path = "crates/polar-station-workspace" }
+polar-storage-core = { path = "crates/polar-storage-core" }
+polar-storage-migration = { path = "crates/polar-storage-migration" }
+polar-telegram = { path = "crates/polar-telegram", default-features = false }
+polar-tmux-core = { path = "crates/polar-tmux-core" }
+polar-tmux-types = { path = "crates/polar-tmux-types" }
+polar-tools-model = { path = "crates/polar-tools-model" }
+polar-transcreation = { path = "crates/polar-transcreation" }
+polar-transport = { path = "crates/polar-transport" }
+polar-trust = { path = "crates/polar-trust" }
+polar-vault = { path = "crates/polar-vault" }
+polar-voice = { path = "crates/polar-voice" }
+polar-voice-codec = { path = "crates/polar-voice-codec" }
+polar-voice-profile = { path = "crates/polar-voice-profile" }
+polar-voice-provider-codex = { path = "crates/polar-voice-provider-codex" }
+polar-voice-provider-openai-compatible = { path = "crates/polar-voice-provider-openai-compatible" }
+polar-wire = { path = "crates/polar-wire" }
+pulldown-cmark = "0.13.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+russh = { version = "=0.66.1", default-features = false, features = ["flate2", "aws-lc-rs", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
+rustls-pki-types = "1.14.1"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "=0.11.19"
+serde_cbor = "0.11"
+serde_json = "1"
+sha2 = "0.10"
+ssh-key = { version = "0.6", features = ["ed25519"] }
+thiserror = "2"
+time = { version = "0.3", features = ["std", "formatting"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+x509-parser = "0.18.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+[patch.crates-io]
+bip0032 = { path = "vendor/bip0032" }
+ml-kem = { path = "vendor/ml-kem-0.2.3" }
+sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+ssh-key = { path = "vendor/ssh-key-0.7.0-rc.13" }
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.codex-app-server]
+opt-level = 1
+
+[profile.release]
+codegen-units = 1
+incremental = false
+lto = "off"
+opt-level = "s"
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.test.package.codex-app-server]
+opt-level = 1

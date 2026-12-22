@@ -1,0 +1,29 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-desktop-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+polar-station-client = { workspace = true, features = ["desktop-pairing"] }
+polar-local-access-runtime.workspace = true
+polar-station-settings.workspace = true
+polar-station-workspace.workspace = true
+polar-station-protocol.workspace = true
+polar-tmux-types.workspace = true
+polar-station-resources.workspace = true
+polar-station-input.workspace = true
+polar-station-lgp.workspace = true
+polar-dictate.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+cc = "1"
+

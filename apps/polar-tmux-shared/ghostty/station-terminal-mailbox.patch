@@ -1,0 +1,1311 @@
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -137,6 +137,10 @@
+     // Clean up all our surfaces
+     for (self.surfaces.items) |surface| surface.deinit();
+     self.surfaces.deinit(self.alloc);
++    while (self.mailbox.pop(global.io())) |message| switch (message) {
++        .station_terminal_message => |event| event.message.discard(),
++        else => {},
++    };
+ 
+     // Clean up our font group cache
+     // We should have zero items in the grid set at this point because
+@@ -291,6 +295,7 @@
+             .new_window => |msg| try self.newWindow(rt_app, msg),
+             .close => |surface| self.closeSurface(surface),
+             .surface_message => |msg| try self.surfaceMessage(msg.surface, msg.message),
++            .station_terminal_message => |msg| try self.stationTerminalMessage(msg.terminal_id, msg.message),
+ 
+             // If we're quitting, then we set the quit flag and stop
+             // draining the mailbox immediately. This lets us defer
+@@ -531,6 +536,30 @@
+     // Not a problem.
+ }
+ 
++/// Resolve a live presentation on the app thread. Queued events cannot
++/// dereference an earlier Surface after it is replaced or destroyed.
++fn stationTerminalMessage(self: *App, terminal_id: u64, msg: apprt.surface.Message) !void {
++    if (self.focusedSurface()) |view| {
++        if (view.io.station_terminal_id == terminal_id and view.visible and view.focused) {
++            return view.handleMessage(msg);
++        }
++    }
++    if (msg.requiresStationFocus()) {
++        msg.discard();
++        return;
++    }
++
++    var resident: ?*Surface = null;
++    for (self.surfaces.items) |surface| {
++        const view = surface.core();
++        if (view.io.station_terminal_id != terminal_id) continue;
++        if (view.visible) return view.handleMessage(msg);
++        if (resident == null) resident = view;
++    }
++    if (resident) |view| return view.handleMessage(msg);
++    msg.discard();
++}
++
+ fn hasSurface(self: *const App, surface: *const Surface) bool {
+     for (self.surfaces.items) |v| {
+         if (v.core() == surface) return true;
+@@ -563,6 +592,11 @@
+ 
+     /// Quit
+     quit: void,
++
++    station_terminal_message: struct {
++        terminal_id: u64,
++        message: apprt.surface.Message,
++    },
+ 
+     /// A message for a specific surface.
+     surface_message: struct {
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -160,6 +160,26 @@
+     /// Renderer pushed a new frame, redraw this surface.
+     redraw,
+ 
++    /// Requests that may read or mutate the user's clipboard belong only
++    /// to the active visible view of a direct Station terminal.
++    pub fn requiresStationFocus(self: Message) bool {
++        return switch (self) {
++            .clipboard_read, .clipboard_write, .kitty_clipboard_read, .kitty_clipboard_write => true,
++            else => false,
++        };
++    }
++
++    /// Dispose of an undeliverable message produced by the terminal parser.
++    pub fn discard(self: Message) void {
++        switch (self) {
++            .pwd_change => |req| req.deinit(),
++            .clipboard_write => |write| write.req.deinit(),
++            .kitty_clipboard_read => |read| read.destroy(),
++            .kitty_clipboard_write => |write| write.destroy(),
++            else => {},
++        }
++    }
++
+     pub const ReportTitleStyle = enum {
+         csi_21_t,
+ 
+@@ -187,6 +207,15 @@
+ pub const Mailbox = struct {
+     surface: *Surface,
+     app: App.Mailbox,
++
++    /// Consumes a parser event. Never block the parser waiting for a
++    /// UI mailbox that the main thread cannot drain during view shutdown.
++    pub fn pushStationTerminal(self: Mailbox, id: u64, msg: Message) void {
++        if (self.app.push(.{ .station_terminal_message = .{
++            .terminal_id = id,
++            .message = msg,
++        } }, .{ .instant = {} }) == 0) msg.discard();
++    }
+ 
+     /// Send a message to the surface.
+     pub fn push(
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -44,12 +44,45 @@
+ // The renderer implementation to use.
+ const Renderer = rendererpkg.Renderer;
+
++const StationView = opaque {};
++extern fn polar_station_terminal_view_acquire([*:0]const u8, *u64) ?*StationView;
++extern fn polar_station_terminal_view_release(*StationView) void;
++
++// Surface construction and release are serialized by the application thread.
++// The client assigns tokens. The renderer never dereferences a sibling view.
+ const TerminalIO = struct {
++    var head: ?*TerminalIO = null;
++    next: ?*TerminalIO = null,
++    token: u64 = 0,
++    views: usize = 1,
++    input_owner: ?u64 = null,
++
+     mutex: std.Io.Mutex = .init,
+     parser_state: rendererpkg.State,
+     io: termio.Termio,
+     thread: termio.Thread,
+     runner: std.Thread = undefined,
++
++    fn find(token: u64) ?*TerminalIO {
++        if (token == 0) return null;
++        var slot = head;
++        while (slot) |entry| : (slot = entry.next) {
++            if (entry.token == token) return entry;
++        }
++        return null;
++    }
++
++    fn unlink(self: *TerminalIO) void {
++        if (self.token == 0) return;
++        var slot = &head;
++        while (slot.*) |entry| : (slot = &entry.next) {
++            if (entry == self) {
++                slot.* = entry.next;
++                return;
++            }
++        }
++        unreachable;
++    }
+
+     fn start(self: *TerminalIO) !void {
+         self.runner = try std.Thread.spawn(
+@@ -157,6 +190,7 @@
+ /// The terminal IO handler, addressed independently of the view.
+ io: *termio.Termio,
+ terminal_io: *TerminalIO,
++station_view: ?*StationView = null,
+
+ /// Terminal inspector
+ inspector: ?*inspectorpkg.Inspector = null,
+@@ -624,14 +658,35 @@
+     );
+     errdefer if (view_initialized) self.renderer_thread.deinit() else render_thread.deinit();
+
+-    const terminal_io = try alloc.create(TerminalIO);
+-    errdefer alloc.destroy(terminal_io);
+-    terminal_io.* = .{
+-        .io = undefined,
+-        .thread = try termio.Thread.init(alloc),
+-        .parser_state = .{ .mutex = &terminal_io.mutex, .terminal = &terminal_io.io.terminal },
+-    };
+-    errdefer terminal_io.thread.deinit();
++    const station_terminal = if (comptime @hasDecl(apprt.runtime.Surface, "stationTerminalConfig"))
++        rt_surface.stationTerminalConfig()
++    else
++        null;
++    var token: u64 = 0;
++    const station_view = if (station_terminal) |json|
++        polar_station_terminal_view_acquire(json.ptr, &token) orelse return error.InvalidStationView
++    else
++        null;
++    errdefer if (station_view) |view| polar_station_terminal_view_release(view);
++    const sibling = TerminalIO.find(token);
++    const terminal_io = sibling orelse create: {
++        const value = try alloc.create(TerminalIO);
++        errdefer alloc.destroy(value);
++        value.* = .{
++            .token = token,
++            .io = undefined,
++            .thread = try termio.Thread.init(alloc),
++            .parser_state = .{ .mutex = &value.mutex, .terminal = &value.io.terminal },
++        };
++        break :create value;
++    };
++    if (sibling != null) terminal_io.views += 1;
++    errdefer if (sibling == null) {
++        terminal_io.thread.deinit();
++        alloc.destroy(terminal_io);
++    } else {
++        terminal_io.views -= 1;
++    };
+
+     self.* = .{
+         .id = id: {
+@@ -664,6 +719,7 @@
+         .keyboard = .{},
+         .io = &terminal_io.io,
+         .terminal_io = terminal_io,
++        .station_view = station_view,
+         .size = size,
+         .config = derived_config,
+
+@@ -692,12 +748,8 @@
+     // Start our IO implementation
+     // This separate block ({}) is important because our errdefers must
+     // be scoped here to be valid.
+-    {
+-        const station_terminal = if (comptime @hasDecl(apprt.runtime.Surface, "stationTerminalConfig"))
+-            rt_surface.stationTerminalConfig()
+-        else
+-            null;
+-        if (station_terminal != null) self.renderer_state.station_terminal_state = &terminal_io.parser_state;
++    if (station_terminal != null) self.renderer_state.station_terminal_state = &terminal_io.parser_state;
++    if (sibling == null) {
+         var io_backend: termio.Backend = if (station_terminal) |station_config| station: {
+             var env = rt_surface.defaultTermioEnv() catch
+                 global.environMap() catch std.process.Environ.Map.init(alloc);
+@@ -760,6 +812,7 @@
+             .backend = io_backend,
+             .mailbox = io_mailbox,
+             .renderer_state = self.renderer_state.terminalState(),
++            .station_terminal_id = if (station_terminal != null) self.id else null,
+             .renderer_wakeup = render_thread.wakeup,
+             .renderer_mailbox = render_thread.mailbox,
+             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+@@ -767,7 +820,7 @@
+     }
+     // Outside the block, IO has now taken ownership of our temporary state
+     // so we can just defer this and not the subcomponents.
+-    errdefer self.io.deinit();
++    errdefer if (sibling == null) self.io.deinit();
+
+     // Report initial cell size on surface creation
+     _ = try rt_app.performAction(
+@@ -806,8 +859,17 @@
+     errdefer self.stopRenderer();
+     try self.setStationRendererVisible(self.visible);
+     errdefer self.setStationRendererVisible(false) catch unreachable;
+-    try terminal_io.start();
+-    errdefer terminal_io.stop();
++    if (sibling == null) {
++        try terminal_io.start();
++        if (token != 0) {
++            terminal_io.next = TerminalIO.head;
++            TerminalIO.head = terminal_io;
++        }
++    }
++    errdefer if (sibling == null) {
++        terminal_io.unlink();
++        terminal_io.stop();
++    };
+
+     // Determine our initial window size if configured. We need to do this
+     // quite late in the process because our height/width are in grid dimensions,
+@@ -881,15 +943,26 @@
+
+     self.setStationRendererVisible(false) catch unreachable;
+     // Termio can still post to the renderer's mailbox while shutting down.
+-    self.terminal_io.stop();
++    const shared_io = self.terminal_io;
++    if (shared_io.input_owner == self.id) shared_io.input_owner = null;
++    shared_io.views -= 1;
++    if (shared_io.views == 0) {
++        shared_io.unlink();
++        shared_io.stop();
++    }
+     self.stopRenderer();
+
+     self.renderer.deinit();
+     self.renderer_thread.deinit();
+-    self.terminal_io.thread.deinit();
++    shared_io.mutex.lockUncancelable(global.io());
+     self.mouse.selection_gesture.deinit(&self.io.terminal);
+-    self.io.deinit();
+-    self.alloc.destroy(self.terminal_io);
++    shared_io.mutex.unlock(global.io());
++    if (shared_io.views == 0) {
++        shared_io.thread.deinit();
++        self.io.deinit();
++        self.alloc.destroy(shared_io);
++    }
++    if (self.station_view) |view| polar_station_terminal_view_release(view);
+
+     if (self.inspector) |v| {
+         v.deinit(self.alloc);
+@@ -949,6 +1022,15 @@
+         }
+     }
+
++    if (self.station_view != null and self.terminal_io.views > 1 and self.terminal_io.input_owner != self.id) {
++        switch (msg) {
++            .resize, .write_small, .write_alloc, .write_stable => {
++                msg.deinit();
++                return;
++            },
++            else => {},
++        }
++    }
+     self.io.queueMessage(msg, mutex);
+ }
+
+@@ -3483,7 +3565,7 @@
+     if (self.io.backend != .station) return;
+     const wake = &self.renderer_thread.wakeup;
+     if (visible) {
+-        try self.io.station_render_wakeup.attach(self.alloc, wake);
++        try self.io.station_render_wakeup.attach(self.alloc, wake, self.renderer_thread.mailbox);
+     } else {
+         self.io.station_render_wakeup.detach(wake);
+     }
+@@ -3530,6 +3612,10 @@
+     // Always update the app focused surface, otherwise we miss
+     // the first surface created.
+     if (focused) self.app.focusSurface(self);
++    if (self.station_view != null and focused and self.terminal_io.input_owner != self.id) {
++        self.terminal_io.input_owner = self.id;
++        self.queueIo(.{ .resize = self.size }, .unlocked);
++    }
+
+     if (comptime @import("build_options").polar_tmux) {
+         if (!focused) self.mouse.station_link_press = false;
+@@ -3605,6 +3691,11 @@
+     // again when tabbing between programs (see #2525).
+     self.showMouse();
+
++    // Late blur from a previous window cannot steal the new grid.
++    if (self.station_view != null and !focused) {
++        if (self.terminal_io.input_owner != self.id) return;
++        self.terminal_io.input_owner = null;
++    }
+     // Update the focus state and notify the terminal
+     {
+         self.renderer_state.mutex.lockUncancelable(global.io());
+--- a/src/termio/Options.zig
++++ b/src/termio/Options.zig
+@@ -39,3 +39,5 @@
+ 
+ /// The mailbox for sending the surface messages.
+ surface_mailbox: apprt.surface.Mailbox,
++
++station_terminal_id: ?u64 = null,
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -56,6 +56,7 @@
+ 
+ /// The mailbox for communicating with the surface.
+ surface_mailbox: apprt.surface.Mailbox,
++station_terminal_id: ?u64 = null,
+ 
+ /// The cached size info
+ size: renderer.Size,
+@@ -319,7 +320,7 @@
+         .surface_mailbox = opts.surface_mailbox,
+         .renderer_state = opts.renderer_state,
+         .renderer_wakeup = opts.renderer_wakeup,
+-        .station_output = backend == .station,
++        .station_terminal_id = opts.station_terminal_id,
+         .renderer_mailbox = opts.renderer_mailbox,
+         .size = &self.size,
+         .terminal = &self.terminal,
+@@ -343,6 +344,7 @@
+         .renderer_wakeup = opts.renderer_wakeup,
+         .renderer_mailbox = opts.renderer_mailbox,
+         .surface_mailbox = opts.surface_mailbox,
++        .station_terminal_id = opts.station_terminal_id,
+         .size = opts.size,
+         .backend = backend,
+         .mailbox = opts.mailbox,
+@@ -569,8 +571,11 @@
+         }
+     }
+ 
+-    // Mail the renderer so that it can update the GPU and re-render
+-    _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
++    // Direct Station views already publish their own pixel and padding
++    // geometry in Surface.resize. The terminal only publishes its grid.
++    if (self.station_terminal_id == null) {
++        _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
++    }
+     self.wakeRenderer() catch {};
+ }
+ 
+@@ -789,9 +794,9 @@
+     // non-blink state so it is rendered if visible. If we're under
+     // HEAVY read load, we don't want to send a ton of these so we
+     // use a timer under the covers
+-    const now = std.Io.Timestamp.now(global.io(), .awake);
+     cursor_reset: {
+-        if (self.backend == .station and !self.station_render_wakeup.hasVisible()) break :cursor_reset;
++        if (self.station_terminal_id != null and !self.station_render_wakeup.hasVisible()) break :cursor_reset;
++        const now = std.Io.Timestamp.now(global.io(), .awake);
+         if (self.last_cursor_reset) |last| {
+             if (last.durationTo(now).toMilliseconds() <= 500) {
+                 break :cursor_reset;
+@@ -799,9 +804,13 @@
+         }
+ 
+         self.last_cursor_reset = now;
+-        _ = self.renderer_mailbox.push(global.io(), .{
+-            .reset_cursor_blink = {},
+-        }, .{ .instant = {} });
++        if (self.station_terminal_id != null) {
++            self.station_render_wakeup.resetCursor();
++        } else {
++            _ = self.renderer_mailbox.push(global.io(), .{
++                .reset_cursor_blink = {},
++            }, .{ .instant = {} });
++        }
+     }
+ 
+     // If we have an inspector, we enter SLOW MODE because we need to
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -42,7 +42,7 @@
+     renderer_wakeup: xev.Async,
+ 
+     /// Station publishes a parsed batch to its visible renderer subscribers.
+-    station_output: bool = false,
++    station_terminal_id: ?u64 = null,
+ 
+     /// The response to use for ENQ requests. The memory is owned by
+     /// whoever owns StreamHandler.
+@@ -118,7 +118,7 @@
+     /// isn't guaranteed to happen immediately but it will happen as soon as
+     /// practical.
+     pub inline fn queueRender(self: *StreamHandler) !void {
+-        if (!self.station_output) try self.renderer_wakeup.notify();
++        if (self.station_terminal_id == null) try self.renderer_wakeup.notify();
+     }
+ 
+     /// Change the configuration for this handler.
+@@ -142,6 +142,10 @@
+         self: *StreamHandler,
+         msg: apprt.surface.Message,
+     ) void {
++        if (self.station_terminal_id) |id| {
++            self.surface_mailbox.pushStationTerminal(id, msg);
++            return;
++        }
+         // See messageWriter which has similar logic and explains why
+         // we may have to do this.
+         if (self.surface_mailbox.push(msg, .{ .instant = {} }) == 0) {
+--- a/src/termio/Thread.zig
++++ b/src/termio/Thread.zig
+@@ -246,10 +246,12 @@
+     }
+ 
+     // Setup our crash metadata
+-    crash.sentry.thread_state = .{
+-        .type = .io,
+-        .surface = io.surface_mailbox.surface,
+-    };
++    if (io.station_terminal_id == null) {
++        crash.sentry.thread_state = .{
++            .type = .io,
++            .surface = io.surface_mailbox.surface,
++        };
++    }
+     defer crash.sentry.thread_state = null;
+ 
+     // Get the mailbox. This must be an SPSC mailbox for threading.
+@@ -535,11 +537,12 @@
+     const cb = cb_ orelse return .disarm;
+     const self = cb.self;
+ 
+-    // Send the tick to the main surface
+-    _ = cb.io.surface_mailbox.push(
+-        .{ .selection_scroll_tick = self.scroll_active },
+-        .{ .instant = {} },
+-    );
++    const tick: @import("../apprt.zig").surface.Message = .{ .selection_scroll_tick = self.scroll_active };
++    if (cb.io.station_terminal_id) |id| {
++        cb.io.surface_mailbox.pushStationTerminal(id, tick);
++    } else {
++        _ = cb.io.surface_mailbox.push(tick, .{ .instant = {} });
++    }
+ 
+     if (self.scroll_active) self.scroll.run(
+         &self.loop,
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -3569,6 +3569,9 @@
+     } else {
+         self.io.station_render_wakeup.detach(wake);
+     }
++    // The app thread serializes attachment and detachment. Never take the
++    // parser lock while the list of borrowed renderer handles is locked.
++    self.reportTerminalVisibility(self.io.station_render_wakeup.hasVisible());
+ }
+
+ /// Callback for when the surface is fully visible or not, regardless
+@@ -3581,27 +3584,33 @@
+
+     // Avoid duplicate renderer and visibility reports.
+     if (self.visible == visible) return;
++    try self.setStationRendererVisible(visible);
+     self.visible = visible;
+-
++    if (comptime builtin.target.os.tag == .macos and @import("build_options").polar_tmux) {
++        self.renderer.api.layer.stationVisibility(visible);
++    }
++    if (self.io.backend != .station) self.reportTerminalVisibility(visible);
++
++    _ = self.renderer_thread.mailbox.push(global.io(), .{
++        .visible = visible,
++    }, .{ .forever = {} });
++    try self.queueRender();
++}
++
++fn reportTerminalVisibility(self: *Surface, terminal_visible: bool) void {
+     // Update the terminal state for synchronous queries, then notify the IO
+     // thread so it can emit a mode 2033 report when enabled.
+     self.renderer_state.mutex.lockUncancelable(global.io());
+-    self.io.terminal.flags.visible = visible;
+-    const report_visibility = self.io.terminal.modes.get(.report_visibility);
++    const changed = self.io.terminal.flags.visible != terminal_visible;
++    self.io.terminal.flags.visible = terminal_visible;
++    const report_visibility = changed and self.io.terminal.modes.get(.report_visibility);
+     self.renderer_state.mutex.unlock(global.io());
+     if (report_visibility) {
+         self.queueIo(.{ .visibility_report = .{
+-            .visible = visible,
++            .visible = terminal_visible,
+             .force = false,
+         } }, .unlocked);
+     }
+-
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{
+-        .visible = visible,
+-    }, .{ .forever = {} });
+-
+-    try self.setStationRendererVisible(visible);
+-    try self.queueRender();
+ }
+
+ pub fn focusCallback(self: *Surface, focused: bool) !void {
+--- a/src/renderer/Thread.zig
++++ b/src/renderer/Thread.zig
+@@ -318,10 +318,14 @@
+                 // draw. Going through renderCallback also reschedules
+                 // any Kitty graphics animation wakeup that lapsed
+                 // while we were invisible.
+-                if (v) _ = renderCallback(self, undefined, undefined, {});
+-
+-                // Notify the renderer so it can update any state.
+                 self.renderer.setVisible(v);
++                if (v and self.flags.focused and self.cursorBlinkAllowed() and
++                    self.cursor_c.state() != .active)
++                {
++                    self.flags.cursor_blink_visible = true;
++                    self.cursor_h.run(&self.loop, &self.cursor_c, cursorBlinkInterval(), Thread, self, cursorTimerCallback);
++                }
++                // wakeupCallback renders once after draining the entire mailbox.
+
+                 // Note that we're explicitly today not stopping any
+                 // cursor timers, draw timers, etc. These things have very
+@@ -679,6 +683,7 @@
+-    t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
++    if (!t.flags.visible or !t.flags.focused) return .disarm;
++    t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
+     t.wakeup.notify() catch {};
+
+     t.cursor_h.run(
+         &t.loop,
+         &t.cursor_c,
+@@ -735,6 +736,7 @@
+
+ // This capability is set before renderer-thread construction and never changes.
+ fn cursorBlinkAllowed(self: *const Thread) bool {
++    if (!self.flags.visible) return false;
+     if (comptime @hasDecl(apprt.Surface, "stationDisplayOnly")) {
+         return !self.surface.stationDisplayOnly();
+     }
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -24,4 +24,5 @@
+ /// General purpose allocator
+ alloc: Allocator,
++station_reap: std.atomic.Value(bool) = .init(false),
+
+ /// The list of surfaces that are currently active.
+@@ -169,4 +170,8 @@
+     // Drain our mailbox
+     try self.drainMailbox(rt_app);
++    // Workers signal completion without enqueuing pointers to closing views.
++    if (self.station_reap.swap(false, .acquire)) {
++        for (self.surfaces.items) |view| try view.core().reapStationRenderer();
++    }
+ }
+
+--- a/src/renderer/Thread.zig
++++ b/src/renderer/Thread.zig
+@@ -82,4 +82,5 @@
+ /// Configuration we need derived from the main config.
+ config: DerivedConfig,
++station_retirable: bool = false,
+
+ flags: packed struct {
+@@ -121,4 +122,14 @@
+     state: *rendererpkg.State,
+ ) !Thread {
++    return initDerived(alloc, .init(config), surface, renderer_impl, state);
++}
++
++pub fn initDerived(
++    alloc: Allocator,
++    config: DerivedConfig,
++    surface: *apprt.Surface,
++    renderer_impl: *rendererpkg.Renderer,
++    state: *rendererpkg.State,
++) !Thread {
+     // Create our event loop.
+     var loop = try xev.Loop.init(.{});
+@@ -151,5 +162,5 @@
+     var result: Thread = .{
+         .alloc = alloc,
+-        .config = .init(config),
++        .config = config,
+         .loop = loop,
+         .wakeup = wakeup_h,
+@@ -320,4 +331,7 @@
+                 // while we were invisible.
+                 self.renderer.setVisible(v);
++                // Last message after the view closed its producer gate. Drain
++                // earlier ownership transfers before leaving the render loop.
++                if (!v and self.station_retirable) self.loop.stop();
+                 if (v and self.flags.focused and self.cursorBlinkAllowed() and
+                     self.cursor_c.state() != .active)
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -854,4 +854,52 @@
+             self.latest_frame.deinit(global.io());
+
++            self.closeDisplayLink();
++            self.cells.deinit(self.alloc);
++
++            self.font_shaper.deinit();
++            self.font_shaper_cache.deinit(self.alloc);
++
++            self.config.deinit();
++            self.api.deinit();
++
++            self.* = undefined;
++        }
++
++        fn initShaders(self: *Self) !void {
++            var arena = ArenaAllocator.init(self.alloc);
++            defer arena.deinit();
++            const arena_alloc = arena.allocator();
++
++            // Load our custom shaders
++            const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
++                arena_alloc,
++                self.config.custom_shaders,
++                GraphicsAPI.custom_shader_target,
++            ) catch |err| err: {
++                log.warn("error loading custom shaders err={}", .{err});
++                break :err &.{};
++            };
++
++            const has_custom_shaders = custom_shaders.len > 0;
++
++            var shaders = try self.api.initShaders(
++                self.alloc,
++                custom_shaders,
++            );
++            errdefer shaders.deinit(self.alloc);
++
++            self.shaders = shaders;
++            self.has_custom_shaders = has_custom_shaders;
++        }
++
++        /// Callback called by renderer.Thread when it begins.
++        pub fn threadEnter(self: *Self, surface: *apprt.Surface) !void {
++            // If our API has to do things on thread enter, let it.
++            if (@hasDecl(GraphicsAPI, "threadEnter")) {
++                try self.api.threadEnter(surface);
++            }
++        }
++
++        fn closeDisplayLink(self: *Self) void {
+             // Stop and release the display link. Surfaces are destroyed
+             // on the main thread, where `close` stops the link before
+@@ -865,49 +913,18 @@
+                 }
+             }
+-
++        }
++
++        /// Main thread, after join and before destroying the old draw_now.
++        pub fn parkStationView(self: *Self) void {
++            self.closeDisplayLink();
++            self.latest_frame.deinit(global.io());
++            self.terminal_state.deinit(self.alloc);
++            self.terminal_state = .empty;
+             self.cells.deinit(self.alloc);
+-
+-            self.font_shaper.deinit();
+-            self.font_shaper_cache.deinit(self.alloc);
+-
+-            self.config.deinit();
+-            self.api.deinit();
+-
+-            self.* = undefined;
+-        }
+-
+-        fn initShaders(self: *Self) !void {
+-            var arena = ArenaAllocator.init(self.alloc);
+-            defer arena.deinit();
+-            const arena_alloc = arena.allocator();
+-
+-            // Load our custom shaders
+-            const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
+-                arena_alloc,
+-                self.config.custom_shaders,
+-                GraphicsAPI.custom_shader_target,
+-            ) catch |err| err: {
+-                log.warn("error loading custom shaders err={}", .{err});
+-                break :err &.{};
+-            };
+-
+-            const has_custom_shaders = custom_shaders.len > 0;
+-
+-            var shaders = try self.api.initShaders(
+-                self.alloc,
+-                custom_shaders,
+-            );
+-            errdefer shaders.deinit(self.alloc);
+-
+-            self.shaders = shaders;
+-            self.has_custom_shaders = has_custom_shaders;
+-        }
+-
+-        /// Callback called by renderer.Thread when it begins.
+-        pub fn threadEnter(self: *Self, surface: *apprt.Surface) !void {
+-            // If our API has to do things on thread enter, let it.
+-            if (@hasDecl(GraphicsAPI, "threadEnter")) {
+-                try self.api.threadEnter(surface);
+-            }
++            self.cells = .{};
++        }
++
++        pub fn restoreStationView(self: *Self) !void {
++            if (self.config.bg_image != null and self.bg_image == null) try self.prepBackgroundImage();
+         }
+
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -48,10 +48,10 @@
+ /// A handle to wake up the renderer. This hints to the renderer that
+ /// a repaint should happen.
+-renderer_wakeup: xev.Async,
++renderer_wakeup: ?xev.Async,
+
+ station_render_wakeup: @import("StationRenderWakeup.zig") = .{},
+
+ /// The mailbox for notifying the renderer of things.
+-renderer_mailbox: *renderer.Thread.Mailbox,
++renderer_mailbox: ?*renderer.Thread.Mailbox,
+
+ /// The mailbox for communicating with the surface.
+@@ -320,7 +320,6 @@
+         .surface_mailbox = opts.surface_mailbox,
+         .renderer_state = opts.renderer_state,
+-        .renderer_wakeup = opts.renderer_wakeup,
++        .renderer_wakeup = if (backend == .exec) opts.renderer_wakeup else null,
+         .station_terminal_id = opts.station_terminal_id,
+-        .renderer_mailbox = opts.renderer_mailbox,
+         .size = &self.size,
+         .terminal = &self.terminal,
+@@ -342,6 +341,6 @@
+         .config = opts.config,
+         .renderer_state = opts.renderer_state,
+-        .renderer_wakeup = opts.renderer_wakeup,
+-        .renderer_mailbox = opts.renderer_mailbox,
++        .renderer_wakeup = if (backend == .exec) opts.renderer_wakeup else null,
++        .renderer_mailbox = if (backend == .exec) opts.renderer_mailbox else null,
+         .surface_mailbox = opts.surface_mailbox,
+         .station_terminal_id = opts.station_terminal_id,
+@@ -574,6 +573,6 @@
+     // Direct Station views already publish their own pixel and padding
+     // geometry in Surface.resize. The terminal only publishes its grid.
+-    if (self.station_terminal_id == null) {
+-        _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
++    if (self.renderer_mailbox) |mailbox| {
++        _ = mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
+     }
+     self.wakeRenderer() catch {};
+@@ -780,5 +779,5 @@
+
+ pub fn wakeRenderer(self: *Termio) !void {
+-    if (self.backend != .station) try self.renderer_wakeup.notify();
++    if (self.renderer_wakeup) |*wake| try wake.notify();
+     self.station_render_wakeup.notify();
+ }
+@@ -796,5 +795,5 @@
+     // use a timer under the covers
+     cursor_reset: {
+-        if (self.station_terminal_id != null and !self.station_render_wakeup.hasVisible()) break :cursor_reset;
++        if (self.renderer_mailbox == null and !self.station_render_wakeup.hasVisible()) break :cursor_reset;
+         const now = std.Io.Timestamp.now(global.io(), .awake);
+         if (self.last_cursor_reset) |last| {
+@@ -805,8 +804,8 @@
+
+         self.last_cursor_reset = now;
+-        if (self.station_terminal_id != null) {
++        if (self.renderer_mailbox == null) {
+             self.station_render_wakeup.resetCursor();
+         } else {
+-            _ = self.renderer_mailbox.push(global.io(), .{
++            _ = self.renderer_mailbox.?.push(global.io(), .{
+                 .reset_cursor_blink = {},
+             }, .{ .instant = {} });
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -35,10 +35,7 @@
+     renderer_state: *renderer.State,
+
+-    /// The mailbox for notifying the renderer of things.
+-    renderer_mailbox: *renderer.Thread.Mailbox,
+-
+     /// A handle to wake up the renderer. This hints to the renderer that
+     /// a repaint should happen.
+-    renderer_wakeup: xev.Async,
++    renderer_wakeup: ?xev.Async,
+
+     /// Station publishes a parsed batch to its visible renderer subscribers.
+@@ -119,5 +116,5 @@
+     /// practical.
+     pub inline fn queueRender(self: *StreamHandler) !void {
+-        if (self.station_terminal_id == null) try self.renderer_wakeup.notify();
++        if (self.renderer_wakeup) |*wake| try wake.notify();
+     }
+
+@@ -159,36 +156,4 @@
+         self.termio_mailbox.send(msg, self.renderer_state.mutex);
+         self.termio_messaged = true;
+-    }
+-
+-    /// Send a renderer message and unlock the renderer state mutex
+-    /// if necessary to ensure we don't deadlock.
+-    ///
+-    /// This assumes the renderer state mutex is locked.
+-    inline fn rendererMessageWriter(
+-        self: *StreamHandler,
+-        msg: renderer.Message,
+-    ) void {
+-        // See termio.Mailbox.send for more details on how this works.
+-
+-        // Try instant first. If it works then we can return.
+-        if (self.renderer_mailbox.push(msg, .{ .instant = {} }) > 0) {
+-            return;
+-        }
+-
+-        // Instant would have blocked. Release the renderer mutex,
+-        // wake up the renderer to allow it to process the message,
+-        // and then try again.
+-        self.renderer_state.mutex.unlock(global.io());
+-        defer self.renderer_state.mutex.lockUncancelable(global.io());
+-        self.renderer_wakeup.notify() catch |err| {
+-            // This is an EXTREMELY unlikely case. We still don't return
+-            // and attempt to send the message because its most likely
+-            // that everything is fine, but log in case a freeze happens.
+-            log.warn(
+-                "failed to notify renderer, may deadlock err={}",
+-                .{err},
+-            );
+-        };
+-        _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
+     }
+
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2461,10 +2461,6 @@
+         export fn ghostty_surface_set_display_id(ptr: *Surface, display_id: u32) void {
+             const surface = &ptr.core_surface;
+-            _ = surface.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .macos_display_id = display_id },
+-                .{ .forever = {} },
+-            );
+-            surface.renderer_thread.wakeup.notify() catch {};
++            surface.postRenderer(.{ .macos_display_id = display_id });
++            surface.queueRender() catch {};
+         }
+
+--- a/src/inspector/Inspector.zig
++++ b/src/inspector/Inspector.zig
+@@ -126,4 +126,4 @@
+     // but the inspector is a development tool and it expressly costs
+     // more resources while open so its okay.
+-    surface.renderer_thread.wakeup.notify() catch {};
++    surface.queueRender() catch {};
+ }
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -158,4 +158,12 @@
+ /// The actual thread
+ renderer_thr: std.Thread,
++
++// Search can publish off the app thread. Close this gate before detaching
++// the worker, and replay only the last value of each setting on remount.
++station_gate: std.Io.Mutex = .init,
++station_worker: enum { running, retiring, parked } = .running,
++station_finished: std.atomic.Value(bool) = .init(false),
++station_realized: bool = true,
++station_pending: [@typeInfo(rendererpkg.Message).@"union".field_names.len]?rendererpkg.Message = @splat(null),
+
+ /// Mouse state.
+@@ -657,5 +665,7 @@
+         &self.renderer_state,
+     );
+-    errdefer if (view_initialized) self.renderer_thread.deinit() else render_thread.deinit();
++    errdefer if (view_initialized) {
++        if (self.station_worker != .parked) self.renderer_thread.deinit();
++    } else render_thread.deinit();
+
+     const station_terminal = if (comptime @hasDecl(apprt.runtime.Surface, "stationTerminalConfig"))
+@@ -849,12 +859,10 @@
+     try self.resize(self.size.screen);
+
+-    // Start our renderer thread
+-    self.renderer_thr = try std.Thread.spawn(
+-        .{},
+-        rendererpkg.Thread.threadMain,
+-        .{&self.renderer_thread},
+-    );
+-    self.renderer_thr.setName(global.io(), "renderer") catch {};
+-
++    if (!self.visible and self.io.backend != .exec) {
++        // Hidden on creation (AppKit). No worker or display link yet.
++        while (self.renderer_thread.mailbox.pop(global.io())) |message| self.deferRenderer(message);
++        self.renderer_thread.deinit();
++        self.station_worker = .parked;
++    } else try self.spawnRenderer();
+     errdefer self.stopRenderer();
+     try self.setStationRendererVisible(self.visible);
+@@ -932,8 +940,119 @@
+ }
+
++fn sendRenderer(self: *Surface, message: rendererpkg.Message) void {
++    _ = self.renderer_thread.mailbox.push(global.io(), message, .forever);
++}
++
++fn discardRenderer(message: *rendererpkg.Message) void {
++    switch (message.*) {
++        .font_grid => |grid| grid.set.deref(grid.old_key),
++        .search_viewport_matches => |*m| m.arena.deinit(),
++        .search_selected_match => |*m| if (m.*) |*v| v.arena.deinit(),
++        else => message.deinit(),
++    }
++}
++
++fn deferRenderer(self: *Surface, message: rendererpkg.Message) void {
++    const slot = &self.station_pending[@intFromEnum(message)];
++    var next = message;
++    if (slot.*) |*old| {
++        if (old.* == .font_grid) {
++            // Keep the renderer's original grid pinned. The intermediate
++            // one was never installed and is no longer owned by the view.
++            next.font_grid.set.deref(next.font_grid.old_key);
++            next.font_grid.old_key = old.font_grid.old_key;
++        } else discardRenderer(old);
++    }
++    slot.* = next;
++}
++
++pub fn postRenderer(self: *Surface, message: rendererpkg.Message) void {
++    self.station_gate.lockUncancelable(global.io());
++    defer self.station_gate.unlock(global.io());
++    if (self.station_worker == .running) self.sendRenderer(message) else self.deferRenderer(message);
++}
++
++fn layerVisible(self: *Surface, visible: bool) void {
++    if (comptime builtin.target.os.tag == .macos and @import("build_options").polar_tmux) {
++        self.renderer.api.layer.stationVisibility(visible);
++    }
++}
++
++fn spawnRenderer(self: *Surface) !void {
++    self.renderer_thread.station_retirable = self.io.backend != .exec;
++    self.station_finished.store(false, .release);
++    self.renderer_thr = try std.Thread.spawn(.{}, runRenderer, .{self});
++    self.renderer_thr.setName(global.io(), "renderer") catch {};
++}
++
++fn runRenderer(self: *Surface) void {
++    self.renderer_thread.threadMain();
++    if (self.renderer_thread.station_retirable) {
++        self.station_finished.store(true, .release);
++        self.app.station_reap.store(true, .release);
++        self.rt_app.wakeup();
++    }
++}
++
++// Called only by the app thread. No join until the event loop has exited.
++pub fn reapStationRenderer(self: *Surface) !void {
++    if (self.station_worker != .retiring or !self.station_finished.load(.acquire)) return;
++    self.renderer_thr.join();
++    self.renderer.parkStationView();
++    self.renderer_thread.deinit();
++    self.station_gate.lockUncancelable(global.io());
++    self.station_worker = .parked;
++    self.station_gate.unlock(global.io());
++    if (self.visible) {
++        self.resumeStationRenderer() catch |err| {
++            self.visible = false;
++            return err;
++        };
++    }
++}
++
++fn resumeStationRenderer(self: *Surface) !void {
++    self.station_gate.lockUncancelable(global.io());
++    defer self.station_gate.unlock(global.io());
++    try self.renderer.restoreStationView();
++    if (self.station_realized) try self.renderer.displayRealized();
++    // These value fields survive Thread.deinit. Never reuse the old waits.
++    const flags = self.renderer_thread.flags;
++    const config = self.renderer_thread.config;
++    self.renderer_thread = try rendererpkg.Thread.initDerived(
++        self.alloc, config, self.rt_surface, &self.renderer, &self.renderer_state,
++    );
++    errdefer self.renderer_thread.deinit();
++    self.renderer_thread.flags = flags;
++    self.renderer_thread.flags.visible = false;
++    try self.setStationRendererVisible(true);
++    errdefer self.setStationRendererVisible(false) catch unreachable;
++    try self.spawnRenderer();
++    self.station_worker = .running;
++    for (&self.station_pending) |*slot| {
++        if (slot.*) |m| self.sendRenderer(m);
++        slot.* = null;
++    }
++    self.layerVisible(true);
++    self.sendRenderer(.{ .visible = true });
++    self.renderer_thread.wakeup.notify() catch |err| log.err("error waking renderer err={}", .{err});
++}
++
+ fn stopRenderer(self: *Surface) void {
+-    self.renderer_thread.stop.notify() catch |err|
+-        log.err("error notifying renderer thread to stop, may stall err={}", .{err});
+-    self.renderer_thr.join();
++    if (self.station_worker != .parked) {
++        if (self.station_worker == .running) {
++            self.renderer_thread.stop.notify() catch |err|
++                log.err("error notifying renderer thread to stop, may stall err={}", .{err});
++        }
++        self.renderer_thr.join();
++        while (self.renderer_thread.mailbox.pop(global.io())) |msg| {
++            var owned = msg;
++            discardRenderer(&owned);
++        }
++    }
++    for (&self.station_pending) |*slot| {
++        if (slot.*) |*m| discardRenderer(m);
++        slot.* = null;
++    }
+     self.renderer.threadEnter(self.rt_surface) catch unreachable;
+ }
+@@ -954,5 +1073,5 @@
+
+     self.renderer.deinit();
+-    self.renderer_thread.deinit();
++    if (self.station_worker != .parked) self.renderer_thread.deinit();
+     shared_io.mutex.lockUncancelable(global.io());
+     self.mouse.selection_gesture.deinit(&self.io.terminal);
+@@ -1068,5 +1187,5 @@
+
+     // Notify our components we have an inspector active
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{ .inspector = true }, .{ .forever = {} });
++    self.postRenderer(.{ .inspector = true });
+     self.queueIo(.{ .inspector = true }, .unlocked);
+ }
+@@ -1076,10 +1195,6 @@
+ /// `presentation_health` state for the semantics.
+ pub fn reportPresentationHealth(self: *Surface, health: rendererpkg.Health) void {
+-    _ = self.renderer_thread.mailbox.push(
+-        global.io(),
+-        .{ .presentation_health = health },
+-        .forever,
+-    );
+-    self.renderer_thread.wakeup.notify() catch |err|
++    self.postRenderer(.{ .presentation_health = health });
++    self.queueRender() catch |err|
+         log.warn("failed to wake up renderer err={}", .{err});
+ }
+@@ -1100,5 +1215,5 @@
+
+     // Notify our components we have deactivated inspector
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{ .inspector = false }, .{ .forever = {} });
++    self.postRenderer(.{ .inspector = false });
+     self.queueIo(.{ .inspector = false }, .unlocked);
+
+@@ -1633,13 +1748,9 @@
+             for (matches) |*m| m.* = try m.clone(alloc);
+
+-            _ = self.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .search_viewport_matches = .{
++            self.postRenderer(.{ .search_viewport_matches = .{
+                     .arena = arena,
+                     .matches = matches,
+-                } },
+-                .forever,
+-            );
+-            try self.renderer_thread.wakeup.notify();
++                } });
++            try self.queueRender();
+         },
+
+@@ -1652,12 +1763,8 @@
+                 const match = try sel.highlight.clone(alloc);
+
+-                _ = self.renderer_thread.mailbox.push(
+-                    global.io(),
+-                    .{ .search_selected_match = .{
++                self.postRenderer(.{ .search_selected_match = .{
+                         .arena = arena,
+                         .match = match,
+-                    } },
+-                    .forever,
+-                );
++                    } });
+
+                 // Send the selected index to the surface mailbox
+@@ -1668,9 +1775,5 @@
+             } else {
+                 // Reset our selected match
+-                _ = self.renderer_thread.mailbox.push(
+-                    global.io(),
+-                    .{ .search_selected_match = null },
+-                    .forever,
+-                );
++                self.postRenderer(.{ .search_selected_match = null });
+
+                 // Reset the selected index
+@@ -1681,5 +1784,5 @@
+             }
+
+-            try self.renderer_thread.wakeup.notify();
++            try self.queueRender();
+         },
+
+@@ -1693,18 +1796,10 @@
+         // When we quit, tell our renderer to reset any search state.
+         .quit => {
+-            _ = self.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .search_selected_match = null },
+-                .forever,
+-            );
+-            _ = self.renderer_thread.mailbox.push(
+-                global.io(),
+-                .{ .search_viewport_matches = .{
++            self.postRenderer(.{ .search_selected_match = null });
++            self.postRenderer(.{ .search_viewport_matches = .{
+                     .arena = .init(self.alloc),
+                     .matches = &.{},
+-                } },
+-                .forever,
+-            );
+-            try self.renderer_thread.wakeup.notify();
++                } });
++            try self.queueRender();
+
+             // Reset search totals in the surface
+@@ -2001,5 +2096,5 @@
+     errdefer termio_config_ptr.deinit();
+
+-    _ = self.renderer_thread.mailbox.push(global.io(), renderer_message, .{ .forever = {} });
++    self.postRenderer(renderer_message);
+     self.queueIo(.{
+         .change_config = .{
+@@ -2685,5 +2780,5 @@
+     // Notify our render thread of the new font stack. The renderer
+     // MUST accept the new font grid and deref the old.
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{
++    self.postRenderer(.{
+         .font_grid = .{
+             .grid = font_grid,
+@@ -2692,5 +2787,5 @@
+             .new_key = font_grid_key,
+         },
+-    }, .{ .forever = {} });
++    });
+
+     // Once we've sent the key we can replace our key
+@@ -2705,6 +2800,8 @@
+ /// isn't guaranteed to happen immediately but it will happen as soon as
+ /// practical.
+-fn queueRender(self: *Surface) !void {
+-    try self.renderer_thread.wakeup.notify();
++pub fn queueRender(self: *Surface) !void {
++    self.station_gate.lockUncancelable(global.io());
++    defer self.station_gate.unlock(global.io());
++    if (self.station_worker == .running) try self.renderer_thread.wakeup.notify();
+ }
+
+@@ -2713,4 +2810,5 @@
+ /// Safe to call from the main thread.
+ pub fn displayRealized(self: *Surface) !void {
++    self.station_realized = true;
+     try self.renderer.displayRealized();
+ }
+@@ -2719,9 +2817,10 @@
+ /// is being destroyed or reparented). Safe to call from the main thread.
+ pub fn displayUnrealized(self: *Surface) void {
++    self.station_realized = false;
+     self.renderer.displayUnrealized();
+
+     // Wake the render thread so it notices `display_realized` is now false
+     // and releases GPU resources (swap chain and shaders).
+-    self.renderer_thread.wakeup.notify() catch |err| {
++    self.queueRender() catch |err| {
+         log.warn("failed to notify renderer thread of unrealize err={}", .{err});
+     };
+@@ -2769,9 +2868,5 @@
+
+     // Mail the render thread so it updates its padding and screen size.
+-    _ = self.renderer_thread.mailbox.push(
+-        global.io(),
+-        .{ .resize = self.size },
+-        .forever,
+-    );
++    self.postRenderer(.{ .resize = self.size });
+     self.queueRender() catch |err| {
+         log.warn("failed to notify renderer of resize err={}", .{err});
+@@ -3563,5 +3658,5 @@
+
+ fn setStationRendererVisible(self: *Surface, visible: bool) !void {
+-    if (self.io.backend != .station) return;
++    if (self.io.backend == .exec) return;
+     const wake = &self.renderer_thread.wakeup;
+     if (visible) {
+@@ -3572,5 +3667,5 @@
+     // The app thread serializes attachment and detachment. Never take the
+     // parser lock while the list of borrowed renderer handles is locked.
+-    self.reportTerminalVisibility(self.io.station_render_wakeup.hasVisible());
++    if (self.io.backend == .station) self.reportTerminalVisibility(self.io.station_render_wakeup.hasVisible());
+ }
+
+@@ -3585,15 +3680,26 @@
+     // Avoid duplicate renderer and visibility reports.
+     if (self.visible == visible) return;
+-    try self.setStationRendererVisible(visible);
++    if (self.io.backend == .exec) {
++        self.visible = visible;
++        self.layerVisible(visible);
++        self.reportTerminalVisibility(visible);
++        self.postRenderer(.{ .visible = visible });
++        try self.queueRender();
++        return;
++    }
++    if (!visible and self.station_worker == .running) {
++        try self.setStationRendererVisible(false);
++        self.station_gate.lockUncancelable(global.io());
++        defer self.station_gate.unlock(global.io());
++        self.station_worker = .retiring;
++        self.layerVisible(false);
++        self.sendRenderer(.{ .visible = false });
++        try self.renderer_thread.wakeup.notify();
++    } else if (visible and self.station_worker == .parked) {
++        try self.resumeStationRenderer();
++    }
++    // A show during retirement waits for reap. A second hide cancels it.
+     self.visible = visible;
+-    if (comptime builtin.target.os.tag == .macos and @import("build_options").polar_tmux) {
+-        self.renderer.api.layer.stationVisibility(visible);
+-    }
+-    if (self.io.backend != .station) self.reportTerminalVisibility(visible);
+-
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{
+-        .visible = visible,
+-    }, .{ .forever = {} });
+-    try self.queueRender();
++    if (self.io.backend == .display) self.reportTerminalVisibility(visible);
+ }
+
+@@ -3636,7 +3742,7 @@
+
+     // Notify our render thread of the new state
+-    _ = self.renderer_thread.mailbox.push(global.io(), .{
++    self.postRenderer(.{
+         .focus = focused,
+-    }, .{ .forever = {} });
++    });
+
+     if (!focused) unfocused: {
+@@ -6023,5 +6129,5 @@
+
+             .render => {
+-                _ = self.renderer_thread.mailbox.push(global.io(), .{ .crash = {} }, .{ .forever = {} });
++                self.postRenderer(.{ .crash = {} });
+                 self.queueRender() catch |err| {
+                     // Not a big deal if this fails.

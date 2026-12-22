@@ -1,0 +1,568 @@
+diff --git a/codex-rs/app-server-client/src/lib.rs b/codex-rs/app-server-client/src/lib.rs
+index e9a98da72b916510fab94c47983f3307100dc2ed..800000e68c3107a0590d7f0c7c6ddff31d762880 100644
+--- a/codex-rs/app-server-client/src/lib.rs
++++ b/codex-rs/app-server-client/src/lib.rs
+@@ -296,6 +296,14 @@ impl InProcessAppServerClient {
+     /// The returned client is ready for requests and ordered event consumption.
+     /// Request queues remain bounded without blocking on unread notifications.
+     pub async fn start(args: InProcessClientStartArgs) -> IoResult<Self> {
++        Self::start_with_socket(args, None).await
++    }
++
++    /// Starts one embedded server with an optional external Unix socket.
++    pub async fn start_with_socket(
++        args: InProcessClientStartArgs,
++        socket: Option<AbsolutePathBuf>,
++    ) -> IoResult<Self> {
+         let prefer_search_mcp = args.experimental_api
+             && matches!(
+                 args.session_source,
+@@ -304,7 +312,8 @@ impl InProcessAppServerClient {
+             && args.config.features.enabled(Feature::PreferSearchMcp);
+         let channel_capacity = args.channel_capacity.max(1);
+         let mut handle =
+-            codex_app_server::in_process::start(args.into_runtime_start_args()).await?;
++            codex_app_server::in_process::start_with_socket(args.into_runtime_start_args(), socket)
++                .await?;
+         let request_sender = handle.sender();
+         let thread_permissions_reader = handle.thread_permissions_reader();
+         let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
+@@ -691,7 +700,8 @@ impl AppServerRequestHandle {
+         decode_typed_response("thread/start", response)
+     }
+ 
+-    pub(crate) async fn resolve_server_request(
++    /// Reply on the originating connection while its event consumer continues reading.
++    pub async fn resolve_server_request(
+         &self,
+         request_id: RequestId,
+         result: JsonRpcResult,
+@@ -703,7 +713,8 @@ impl AppServerRequestHandle {
+         }
+     }
+ 
+-    pub(crate) async fn reject_server_request(
++    /// Reject a request on the originating connection.
++    pub async fn reject_server_request(
+         &self,
+         request_id: RequestId,
+         error: JSONRPCErrorError,
+diff --git a/codex-rs/app-server/src/in_process.rs b/codex-rs/app-server/src/in_process.rs
+index 28ca2202a74a0a77eabacdaecf71b0bdc11a93c2..c784e362c40fa11904b04922dcf728fd5bffd284 100644
+--- a/codex-rs/app-server/src/in_process.rs
++++ b/codex-rs/app-server/src/in_process.rs
+@@ -76,6 +76,8 @@ use codex_app_server_protocol::ErrorNotification;
+ use codex_app_server_protocol::InitializeParams;
+ use codex_app_server_protocol::ItemCompletedNotification;
+ use codex_app_server_protocol::JSONRPCErrorError;
++use codex_app_server_protocol::RemoteControlConnectionStatus;
++use codex_app_server_protocol::RemoteControlStatusChangedNotification;
+ use codex_app_server_protocol::RequestId;
+ use codex_app_server_protocol::Result;
+ use codex_app_server_protocol::ServerNotification;
+@@ -95,6 +97,7 @@ use codex_protocol::models::PermissionProfile;
+ use codex_protocol::protocol::SessionSource;
+ pub use codex_rollout::StateDbHandle;
+ pub use codex_state::log_db::LogDbLayer;
++use codex_utils_absolute_path::AbsolutePathBuf;
+ use codex_utils_path_uri::PathUri;
+ use tokio::sync::mpsc;
+ use tokio::sync::oneshot;
+@@ -105,7 +108,7 @@ use tracing::warn;
+ #[path = "in_process_bootstrap.rs"]
+ mod bootstrap;
+ 
+-const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
++pub(crate) const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(u64::MAX);
+ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+ // Covers both bounded runtime drains plus the analytics client's 25-second best-effort flush.
+ const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(35);
+@@ -465,7 +468,15 @@ impl InProcessClientHandle {
+ /// returning the handle, so callers receive a ready-to-use runtime. Rejected
+ /// initialization shuts down the runtime and returns an `InvalidData` error.
+ /// Transport failures while processing `initialized` also shut down the runtime.
+-pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHandle> {
++pub async fn start(args: InProcessStartArgs) -> IoResult<InProcessClientHandle> {
++    start_with_socket(args, None).await
++}
++
++/// Optionally attach a private Unix listener to this same embedded processor.
++pub async fn start_with_socket(
++    mut args: InProcessStartArgs,
++    socket: Option<AbsolutePathBuf>,
++) -> IoResult<InProcessClientHandle> {
+     if let Ok(Some(err)) = check_execpolicy_for_warnings(&args.config.config_layer_stack).await {
+         let (path, range) = crate::exec_policy_warning_location(&err);
+         args.config_warnings.push(ConfigWarningNotification {
+@@ -477,7 +488,7 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
+     }
+     let initialize = args.initialize.clone();
+     // Keep embedded startup state off callers' stacks, which are smaller on Windows.
+-    let client = Box::pin(start_uninitialized(args)).await?;
++    let client = Box::pin(start_uninitialized(args, socket)).await?;
+ 
+     let initialize_response = client
+         .request(ClientRequest::Initialize {
+@@ -519,12 +530,17 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
+ async fn run_outbound_router(
+     mut outgoing_rx: mpsc::Receiver<OutgoingEnvelope>,
+     mut outbound_connections: HashMap<ConnectionId, OutboundConnectionState>,
++    mut registrations: mpsc::Receiver<(ConnectionId, Option<OutboundConnectionState>)>,
+     mut shutdown_rx: oneshot::Receiver<()>,
+ ) {
+     loop {
+         tokio::select! {
+             biased;
+             _ = &mut shutdown_rx => break,
++            Some((id, state)) = registrations.recv() => {
++                if let Some(state) = state { outbound_connections.insert(id, state); }
++                else { outbound_connections.remove(&id); }
++            }
+             envelope = outgoing_rx.recv() => {
+                 let Some(envelope) = envelope else {
+                     break;
+@@ -535,7 +551,10 @@ async fn run_outbound_router(
+     }
+ }
+ 
+-async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcessClientHandle> {
++async fn start_uninitialized(
++    mut args: InProcessStartArgs,
++    socket: Option<AbsolutePathBuf>,
++) -> IoResult<InProcessClientHandle> {
+     let config_manager = ConfigManager::new(
+         args.config.codex_home.to_path_buf(),
+         args.cli_overrides,
+@@ -582,7 +601,25 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+     let thread_permissions_reader = ThreadPermissionsReader::default();
+     let thread_manager = Arc::clone(&thread_permissions_reader.thread_manager);
+ 
++    let (socket_tx, mut socket_rx) = mpsc::channel(channel_capacity);
++    let cancel_socket = tokio_util::sync::CancellationToken::new();
++    let socket_guard = cancel_socket.clone().drop_guard();
++    let listener = if let Some(path) = &socket {
++        Some(
++            crate::start_control_socket_acceptor(
++                path.clone(),
++                socket_tx,
++                cancel_socket.clone(),
++                crate::DaemonShutdownAccess::Disabled,
++                crate::WebSocketCompression::Plain,
++            )
++            .await?,
++        )
++    } else {
++        None
++    };
+     let runtime_handle = tokio::spawn(async move {
++        let _socket_guard = socket_guard;
+         let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);
+         let analytics_events_client = analytics_events_client_from_config(
+             Arc::clone(&auth_manager),
+@@ -594,6 +631,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+         let (process_reply_tx, mut process_reply_rx) = mpsc::channel(channel_capacity);
+         let outgoing_message_sender = Arc::new(
+             OutgoingMessageSender::new(outgoing_tx, analytics_events_client.clone())
++                .with_embedded_socket(socket.is_some())
+                 .with_process_reply_sender(process_reply_tx),
+         );
+ 
+@@ -621,9 +659,11 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+         );
+         let outbound_connections = HashMap::from([(IN_PROCESS_CONNECTION_ID, outbound)]);
+         let (outbound_shutdown_tx, outbound_shutdown_rx) = oneshot::channel();
++        let (routes_tx, routes_rx) = mpsc::channel(channel_capacity);
+         let mut outbound_handle = tokio::spawn(run_outbound_router(
+             outgoing_rx,
+             outbound_connections,
++            routes_rx,
+             outbound_shutdown_rx,
+         ));
+ 
+@@ -631,6 +671,12 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+         let (processor_tx, mut processor_rx) = mpsc::channel::<ProcessorCommand>(channel_capacity);
+         let mut processor_handle = tokio::spawn(async move {
+             let (startup_warnings_tx, mut startup_warnings_rx) = mpsc::unbounded_channel();
++            let remote_control_status = RemoteControlStatusChangedNotification {
++                status: RemoteControlConnectionStatus::Disabled,
++                server_name: "Codex".into(),
++                installation_id: installation_id.clone(),
++                environment_id: None,
++            };
+             let processor = Arc::new(MessageProcessor::new(MessageProcessorArgs {
+                 cloud_skill_provider: None,
+                 outgoing: Arc::clone(&processor_outgoing),
+@@ -660,9 +706,41 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+             thread_manager.get_or_init(|| processor.thread_manager());
+             let mut thread_created_rx = processor.thread_created_receiver();
+             let mut listen_for_threads = true;
++            let mut connections = HashMap::<ConnectionId, Arc<ConnectionSessionState>>::new();
++            let transport =
++                socket.map(|socket_path| crate::AppServerTransport::UnixSocket { socket_path });
+ 
+             loop {
+                 tokio::select! {
++                    Some(event) = socket_rx.recv() => {
++                        match event {
++                            crate::TransportEvent::ConnectionOpened { connection_id, origin, auth, writer, disconnect_sender } => {
++                                let session = Arc::new(ConnectionSessionState::with_auth(origin, auth));
++                                let outbound = OutboundConnectionState::new(
++                                    writer,
++                                    Arc::clone(&session.routing),
++                                    disconnect_sender,
++                                );
++                                if routes_tx.send((connection_id, Some(outbound))).await.is_err() { break; }
++                                connections.insert(connection_id, session);
++                            }
++                            crate::TransportEvent::IncomingMessage { connection_id, message } => {
++                                if let (Some(session), Some(transport)) = (connections.get(&connection_id), &transport) {
++                                    crate::dispatch_network_message(
++                                        &processor, transport, connection_id, session, message, &remote_control_status,
++                                    ).await;
++                                }
++                            }
++                            crate::TransportEvent::ConnectionClosed { connection_id } => {
++                                if let Some(session) = connections.remove(&connection_id) {
++                                    session.rpc_gate.close().await;
++                                    processor.connection_closed(connection_id, &session).await;
++                                    if routes_tx.send((connection_id, None)).await.is_err() { break; }
++                                }
++                            }
++                            crate::TransportEvent::DaemonShutdown => {}
++                        }
++                    }
+                     command = processor_rx.recv() => {
+                         match command {
+                             Some(ProcessorCommand::Request(request, cancellation)) => {
+@@ -692,11 +770,12 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+                     created = thread_created_rx.recv(), if listen_for_threads => {
+                         match created {
+                             Ok(thread_id) => {
+-                                let connection_ids = if session.initialized() {
++                                let mut connection_ids = if session.initialized() {
+                                     vec![IN_PROCESS_CONNECTION_ID]
+                                 } else {
+                                     Vec::<ConnectionId>::new()
+                                 };
++                                connection_ids.extend(connections.iter().filter_map(|(id,s)| s.initialized().then_some(*id)));
+                                 processor
+                                     .try_attach_thread_listener(thread_id, connection_ids)
+                                     .await;
+@@ -717,6 +796,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+             processor
+                 .connection_closed(IN_PROCESS_CONNECTION_ID, &session)
+                 .await;
++            for (id, session) in connections {
++                session.rpc_gate.close().await;
++                processor.connection_closed(id, &session).await;
++            }
+             processor.clear_all_thread_listeners().await;
+             processor.drain_background_tasks().await;
+             processor.shutdown_threads().await;
+@@ -946,6 +1029,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
+             let _ = outbound_handle.await;
+         }
+ 
++        cancel_socket.cancel();
++        if let Some(task) = listener {
++            let _ = task.await;
++        }
+         analytics_events_flush_client.flush().await;
+         codex_core::statsig::StatsigRuntime::finish(statsig).await;
+ 
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+index 3d0a33b9c20401d8c258f3c960a2678a590ed059..a744f098a86b889c10eea576d14c123eb846d712 100644
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -208,6 +208,45 @@ enum OutboundControlEvent {
+     DisconnectAll,
+ }
+ 
++async fn dispatch_network_message(
++    processor: &Arc<MessageProcessor>,
++    transport: &AppServerTransport,
++    connection_id: ConnectionId,
++    session: &Arc<ConnectionSessionState>,
++    message: JSONRPCMessage,
++    remote_control_status: &codex_app_server_protocol::RemoteControlStatusChangedNotification,
++) {
++    if session.rpc_gate.is_closed() {
++        return;
++    }
++    match message {
++        JSONRPCMessage::Request(request) => {
++            if let Some(activation) = processor
++                .process_request(
++                    connection_id,
++                    request,
++                    transport,
++                    Arc::clone(session),
++                )
++                .await
++            {
++                processor
++                    .finish_json_initialize(activation, remote_control_status.clone())
++                    .await;
++            }
++        }
++        JSONRPCMessage::Response(response) => {
++            processor.process_response(connection_id, response).await;
++        }
++        JSONRPCMessage::Notification(notification) => {
++            processor.process_notification(notification).await;
++        }
++        JSONRPCMessage::Error(err) => {
++            processor.process_error(connection_id, err).await;
++        }
++    }
++}
++
+ #[derive(Default)]
+ struct ShutdownState {
+     requested: bool,
+@@ -1265,35 +1304,15 @@ pub async fn run_main_with_transport_options(
+                                     warn!("dropping message from unknown connection: {connection_id:?}");
+                                     continue;
+                                 };
+-                                if session.rpc_gate.is_closed() {
+-                                    continue;
+-                                }
+-                                match message {
+-                                    JSONRPCMessage::Request(request) => {
+-                                        if let Some(activation) = processor
+-                                            .process_request(
+-                                                connection_id,
+-                                                request,
+-                                                &transport,
+-                                                Arc::clone(session),
+-                                            )
+-                                            .await
+-                                        {
+-                                            processor
+-                                                .finish_json_initialize(activation, remote_control_status.clone())
+-                                                .await;
+-                                        }
+-                                    }
+-                                    JSONRPCMessage::Response(response) => {
+-                                        processor.process_response(connection_id, response).await;
+-                                    }
+-                                    JSONRPCMessage::Notification(notification) => {
+-                                        processor.process_notification(notification).await;
+-                                    }
+-                                    JSONRPCMessage::Error(err) => {
+-                                        processor.process_error(connection_id, err).await;
+-                                    }
+-                                }
++                                dispatch_network_message(
++                                    &processor,
++                                    &transport,
++                                    connection_id,
++                                    session,
++                                    message,
++                                    &remote_control_status,
++                                )
++                                .await;
+                             }
+                         }
+                     }
+diff --git a/codex-rs/app-server/src/outgoing_message.rs b/codex-rs/app-server/src/outgoing_message.rs
+index 28ad5d789a29efd83df3dd6cd51005cc508f019e..2e4256e8b665d10b29ccf52ec75433beaa511434 100644
+--- a/codex-rs/app-server/src/outgoing_message.rs
++++ b/codex-rs/app-server/src/outgoing_message.rs
+@@ -157,6 +157,7 @@ pub(crate) struct OutgoingMessageSender {
+     next_server_request_id: AtomicI64,
+     sender: mpsc::Sender<OutgoingEnvelope>,
+     process_reply_sender: mpsc::Sender<OutgoingEnvelope>,
++    tool_owners: Option<Mutex<HashMap<ThreadId, ConnectionId>>>,
+     request_id_to_callback: Mutex<HashMap<RequestId, PendingCallbackEntry>>,
+     /// Incoming requests that are still waiting on a final response or error.
+     /// We keep them here because this is where responses, errors, and
+@@ -216,6 +217,7 @@ pub(crate) struct ThreadScopedOutgoingMessageSender {
+ 
+ struct PendingCallbackEntry {
+     human_approval_recipients: HashSet<ConnectionId>,
++    tool_owner: Option<ConnectionId>,
+     verification_owner: Option<ConnectionId>,
+     verification_auth_revision: Option<u64>,
+     verification_identity: Option<user_verification_auth::Identity>,
+@@ -344,6 +346,7 @@ impl OutgoingMessageSender {
+             replay_connections: Mutex::new(HashMap::new()),
+             next_server_request_id: AtomicI64::new(0),
+             process_reply_sender: sender.clone(),
++            tool_owners: None,
+             sender,
+             request_id_to_callback: Mutex::new(HashMap::new()),
+             request_contexts: Mutex::new(HashMap::new()),
+@@ -351,6 +354,23 @@ impl OutgoingMessageSender {
+         }
+     }
+ 
++    pub(crate) fn with_embedded_socket(mut self, enabled: bool) -> Self {
++        self.tool_owners = enabled.then(Mutex::default);
++        self
++    }
++
++    pub(crate) async fn claim_tool_owner(&self, thread: ThreadId, connection: ConnectionId) {
++        if let Some(owners) = &self.tool_owners {
++            owners.lock().await.entry(thread).or_insert(connection);
++        }
++    }
++
++    pub(crate) async fn release_tool_owner(&self, thread: ThreadId) {
++        if let Some(owners) = &self.tool_owners {
++            owners.lock().await.remove(&thread);
++        }
++    }
++
+     pub(crate) fn with_process_reply_sender(
+         mut self,
+         sender: mpsc::Sender<OutgoingEnvelope>,
+@@ -439,6 +459,14 @@ impl OutgoingMessageSender {
+             .remove(&connection_id);
+         self.disconnect_user_verification_connection(connection_id)
+             .await;
++        if let Some(owners) = &self.tool_owners {
++            let mut owners = owners.lock().await;
++            owners.retain(|_, owner| *owner != connection_id);
++            self.request_id_to_callback
++                .lock()
++                .await
++                .retain(|_, entry| entry.tool_owner != Some(connection_id));
++        }
+         let mut request_contexts = self.request_contexts.lock().await;
+         request_contexts.retain(|request_id, context| {
+             if request_id.connection_id != connection_id {
+@@ -531,6 +559,27 @@ impl OutgoingMessageSender {
+                     || verification_identity != self.verification_identity())
+         };
+         let (tx_approve, rx_approve) = oneshot::channel();
++        let tool_owners = if matches!(&request, ServerRequest::DynamicToolCall { .. }) {
++            match &self.tool_owners {
++                Some(owners) => Some(owners.lock().await),
++                None => None,
++            }
++        } else {
++            None
++        };
++        let tool_owner = tool_owners
++            .as_ref()
++            .and_then(|owners| thread_id.and_then(|id| owners.get(&id).copied()));
++        if tool_owners.is_some()
++            && !tool_owner
++                .is_some_and(|owner| connection_ids.is_some_and(|ids| ids.contains(&owner)))
++        {
++            return (outgoing_message_id, rx_approve);
++        }
++        let connection_ids = tool_owner
++            .as_ref()
++            .map(std::slice::from_ref)
++            .or(connection_ids);
+         let human_connections;
+         let connection_ids = if requires_human_approval(&request) {
+             let eligible = self.human_approval_connections.lock().await;
+@@ -574,6 +623,7 @@ impl OutgoingMessageSender {
+                     } else {
+                         HashSet::new()
+                     },
++                    tool_owner,
+                     verification_owner,
+                     verification_auth_revision,
+                     verification_identity: verification_identity.clone(),
+@@ -584,6 +634,7 @@ impl OutgoingMessageSender {
+                 },
+             );
+         }
++        drop(tool_owners);
+         // Disconnect may finish its callback cleanup before registration acquires the lock.
+         // Recheck afterward so that ordering cannot leave an orphaned verification callback.
+         if let Some(owner) = verification_owner {
+@@ -818,6 +869,9 @@ impl OutgoingMessageSender {
+             .contains(&connection_id);
+         let mut callbacks = self.request_id_to_callback.lock().await;
+         let entry = callbacks.get(id)?;
++        if entry.tool_owner.is_some_and(|owner| owner != connection_id) {
++            return None;
++        }
+         if requires_human_approval(&entry.request)
+             && (!human_approval || !entry.human_approval_recipients.contains(&connection_id))
+         {
+@@ -845,8 +899,10 @@ impl OutgoingMessageSender {
+         let mut requests = request_id_to_callback
+             .values()
+             .filter_map(|entry| {
+-                (entry.thread_id == Some(thread_id) && entry.verification_owner.is_none())
+-                    .then_some(entry.request.clone())
++                (entry.thread_id == Some(thread_id)
++                    && entry.verification_owner.is_none()
++                    && entry.tool_owner.is_none())
++                .then_some(entry.request.clone())
+             })
+             .collect::<Vec<_>>();
+         requests.sort_by(|left, right| left.id().cmp(right.id()));
+@@ -1154,9 +1210,10 @@ impl OutgoingMessageSender {
+         message_kind: &'static str,
+     ) {
+         // Process requests serialize by handle. A blocked resize reply would also block the next kill.
+-        let sender = if request_context
+-            .as_ref()
+-            .is_some_and(|ctx| ctx.is_process_request)
++        let sender = if connection_id == crate::in_process::IN_PROCESS_CONNECTION_ID
++            && request_context
++                .as_ref()
++                .is_some_and(|ctx| ctx.is_process_request)
+         {
+             &self.process_reply_sender
+         } else {
+diff --git a/codex-rs/app-server/src/request_processors/thread_lifecycle.rs b/codex-rs/app-server/src/request_processors/thread_lifecycle.rs
+index bb80c63bf8af60e97fc41a2478bdc32fb3f8bdd3..95e575ab447e870474ae68861985111c69c294a6 100644
+--- a/codex-rs/app-server/src/request_processors/thread_lifecycle.rs
++++ b/codex-rs/app-server/src/request_processors/thread_lifecycle.rs
+@@ -933,6 +933,7 @@ pub(super) async fn unload_thread_without_subscribers(
+     outgoing
+         .cancel_requests_for_thread(thread_id, /*error*/ None)
+         .await;
++    outgoing.release_tool_owner(thread_id).await;
+     thread_state_manager.remove_thread_state(thread_id).await;
+ 
+     tokio::spawn(async move {
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+index e212b9444c3ae49294efccff75315e5f9c1033c4..8c24028e9e5e53da4cd30e8b1ef586f32e8aed9c 100644
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -1287,6 +1287,7 @@ impl ThreadRequestProcessor {
+     }
+ 
+     async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
++        self.outgoing.release_tool_owner(thread_id).await;
+         self.outgoing
+             .cancel_requests_for_thread(thread_id, /*error*/ None)
+             .await;
+@@ -1953,6 +1954,12 @@ impl ThreadRequestProcessor {
+             reasoning_effort: config_snapshot.reasoning_effort,
+             multi_agent_mode: MultiAgentMode::ExplicitRequestOnly,
+         };
++        if dynamic_tool_count > 0 {
++            listener_task_context
++                .outgoing
++                .claim_tool_owner(thread_id, request_id.connection_id)
++                .await;
++        }
+         let notif = thread_started_notification(thread);
+         listener_task_context
+             .outgoing
+diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
+index a565066eed655a08d940164b05929def3c18f7b2..4dff03e879817bcf5ba40cab174106596eedf947 100644
+--- a/codex-rs/app-server/src/request_processors/turn_processor.rs
++++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
+@@ -810,6 +810,11 @@ impl TurnRequestProcessor {
+             )
+             .await?;
+ 
++        // A client resuming only to observe must never claim restored tools.
++        // Keep a live creator's ownership, or bind the next submitting client.
++        self.outgoing
++            .claim_tool_owner(thread_id, request_id.connection_id)
++            .await;
+         let submission = thread
+             .start_or_steer_turn(
+                 TurnInputRequest::new(input)

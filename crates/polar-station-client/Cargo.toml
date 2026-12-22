@@ -1,0 +1,57 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
+desktop-pairing = ["desktop", "dep:qrcode", "polar-station-protocol/mobile-pairing"]
+pairing-frames = ["polar-station-protocol/mobile-pairing"]
+station-mobile = [
+    "pairing-frames",
+    "dep:polar-connect-race",
+    "dep:polar-edge-presentation",
+    "dep:polar-pki",
+    "dep:rand_core",
+    "dep:rustls-pki-types",
+    "dep:rusqlite",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:uuid",
+    "dep:zeroize",
+    "polar-station-protocol/mobile-terminal",
+]
+
+[dependencies]
+polar-edge-presentation = { workspace = true, optional = true }
+polar-connect-race = { workspace = true, optional = true }
+anyhow.workspace = true
+async-trait = { workspace = true, optional = true }
+futures-util = "0.3"
+polar-local-access-runtime = { workspace = true, optional = true }
+polar-local-access-contract = { workspace = true, optional = true }
+polar-runtime-paths = { workspace = true, optional = true }
+polar-station-protocol.workspace = true
+polar-tmux-types = { workspace = true, optional = true }
+polar-station-session.workspace = true
+polar-dictate = { workspace = true, optional = true }
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+tokio.workspace = true
+tracing = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
+polar-identity.workspace = true
+libc = "0.2"
+polar-pki = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, features = ["std"], optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, features = ["ring"], optional = true }
+tokio-tungstenite = { version = "0.24", optional = true }
+uuid = { workspace = true, optional = true }
+zeroize = { version = "1.8", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+

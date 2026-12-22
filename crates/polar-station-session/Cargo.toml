@@ -1,0 +1,21 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-session"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+polar-station-codex-inputs.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+schemars = "0.8.22"
+polar-station-inbox.workspace = true
+polar-tmux-types.workspace = true
+polar-inquiry-graph-model.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+

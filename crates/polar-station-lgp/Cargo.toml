@@ -1,0 +1,25 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-lgp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+polar-identity.workspace = true
+polar-station-protocol.workspace = true
+polar-lgp-presentation.workspace = true
+polar-lgp-reader.workspace = true
+polar-inhouse-model.workspace = true
+polar-inquiry-graph-model.workspace = true
+polar-station-session.workspace = true
+polar-edge-presentation.workspace = true
+polar-ideacave-presentation.workspace = true
+jiff.workspace = true
+unicode-width = "=0.2.2"
+unicode-segmentation = "=1.12.0"
+

@@ -1,0 +1,14 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-ssh-agent-wire"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+anyhow.workspace = true
+libc = "0.2"
+ssh-agent-lib = "=0.6.0"
+ssh-encoding = "0.2"
+tokio.workspace = true
+zeroize = "1"

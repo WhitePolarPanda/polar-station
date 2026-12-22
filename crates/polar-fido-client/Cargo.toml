@@ -1,0 +1,11 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-fido-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libloading = "=0.8.9"
+rand_core.workspace = true
+zeroize = "1"

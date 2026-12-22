@@ -1,0 +1,20 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-ideacave-index"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+
+[dependencies]
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+jieba-rs = "=0.10.4"
+tantivy = { version = "=0.26.2", default-features = false, features = ["mmap", "lz4-compression"] }
+
+[target.'cfg(unix)'.dependencies]
+polar-cas.workspace = true
+polar-cas-local.workspace = true
+polar-ideacave.workspace = true

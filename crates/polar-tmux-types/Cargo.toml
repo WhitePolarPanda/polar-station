@@ -1,0 +1,13 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-tmux-types"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+polar-ssh.workspace = true
+polar-local-access-contract.workspace = true
+
+serde.workspace = true
+

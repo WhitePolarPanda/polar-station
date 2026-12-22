@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repository": "https://github.com/ghostty-org/ghostty.git",
+    "tag": "v1.4.0",
+    "annotated_tag_object": "ce787fc18a7782e81585beb63f0d905ccaf69284",
+    "commit": "83fb95624b0439ee660c2679b43b38c8b63769cd",
+    "git_archive_sha256": "47b9c738ca05c46508a2755fe9e8e7023751e47b36e9e6a4f42acc9e1ff26e32",
+    "minimum_zig_version": "0.17.0"
+  },
+  "build": {
+    "bundle_identifier": "com.polarealm.polar-station",
+    "product_name": "Polar Station",
+    "host_identifier": "com.polarealm.polar-station.host"
+  }
+}

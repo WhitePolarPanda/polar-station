@@ -1,0 +1,10 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-voice-profile"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde.workspace=true
+url="2"
+anyhow.workspace=true

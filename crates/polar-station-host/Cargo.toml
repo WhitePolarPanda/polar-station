@@ -1,0 +1,81 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-station-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["codex-control", "telegram-channel"]
+codex-control = ["polar-station-runtime/codex-control"]
+telegram-channel = ["polar-station-runtime/telegram-channel", "codex-control"]
+
+[dependencies]
+polar-station-runtime.workspace = true
+polar-ssh = { workspace = true, features = ["runtime"] }
+polar-station-client = { workspace = true, features = ["desktop", "pairing-frames"] }
+polar-station-session.workspace = true
+time.workspace = true
+polar-local-access-runtime.workspace = true
+polar-local-access-contract.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+clap.workspace = true
+futures-util = "0.3"
+mdns-sd = "0.20.2"
+if-addrs = "=0.15.0"
+rand_core.workspace = true
+reqwest.workspace = true
+polar-station-lgp.workspace = true
+polar-station-input.workspace = true
+polar-station-protocol = { workspace = true, features = ["mobile-pairing", "mobile-terminal"] }
+polar-identity.workspace = true
+polar-pki.workspace = true
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+rustls-pki-types = { workspace = true, features = ["std"] }
+uuid.workspace = true
+polar-station-resources.workspace = true
+polar-station-settings.workspace = true
+polar-station-inbox.workspace = true
+polar-runtime-paths.workspace = true
+polar-station-workspace.workspace = true
+polar-dictate = { workspace = true, features = ["runtime"] }
+polar-dictate-store-sqlite.workspace = true
+polar-transcreation.workspace = true
+polar-inhouse-contract.workspace = true
+polar-inhouse-backend-adam.workspace = true
+toml.workspace = true
+polar-voice.workspace = true
+polar-voice-provider-codex.workspace = true
+portable-pty = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-tungstenite = "0.24"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+toml_edit = "0.24.1"
+zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["crypto-rust", "linux-native-async-persistent", "tokio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleScript", "NSAppleEventDescriptor", "NSBundle", "NSString", "NSDictionary", "NSObject", "NSThread"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
