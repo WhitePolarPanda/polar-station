@@ -1442,7 +1442,7 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
          toast.setTimeout(3);
          self.private().toast_overlay.addToast(toast);
      }
-@@ -934,9 +1007,449 @@
+@@ -934,9 +1007,461 @@
          return self.private().config;
      }
  
@@ -1515,7 +1515,10 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +                ".polar-shortcut-heading { font-size: 52px; font-weight: 700; color: rgba(244, 247, 251, 0.88); }" ++
 +                ".polar-shortcut-key { min-width: 144px; font-size: 48px; font-weight: 700; color: rgba(114, 220, 186, 0.88); }" ++
 +                ".polar-shortcut-action { font-size: 40px; color: rgba(244, 247, 251, 1); }" ++
-+                ".polar-pane-number { font-weight: 800; color: rgba(114, 220, 186, 0.66); text-shadow: 0 0 5px rgba(8, 18, 32, 0.66); } .polar-pane-number-size-32 { font-size: 32px; } .polar-pane-number-size-48 { font-size: 48px; } .polar-pane-number-size-64 { font-size: 64px; } .polar-pane-number-size-96 { font-size: 96px; } .polar-pane-number-size-128 { font-size: 128px; } .polar-pane-number-size-160 { font-size: 160px; } .polar-pane-number-size-192 { font-size: 192px; } .polar-pane-number-size-256 { font-size: 256px; } .polar-pane-number-size-320 { font-size: 320px; } .polar-pane-number-size-384 { font-size: 384px; } .polar-pane-number-size-448 { font-size: 448px; } .polar-pane-number-size-512 { font-size: 512px; } .polar-pane-number-size-640 { font-size: 640px; } .polar-pane-number-size-768 { font-size: 768px; } .polar-pane-number-size-896 { font-size: 896px; }",
++                ".polar-pane-identity.current { box-shadow: inset 0 0 0 3px #72dcba; }" ++
++                ".polar-pane-title { padding: 5px 10px; border-radius: 10px; border: 1px solid #62758a; background: #18283b; color: #edf3fa; font-size: 18px; font-weight: 600; }" ++
++                ".polar-pane-identity.current .polar-pane-title { background: #103c39; color: #eefff8; border-color: #72dcba; }" ++
++                ".polar-pane-number { font-weight: 800; color: rgba(114, 220, 186, 0.66); text-shadow: 0 0 5px rgba(8, 18, 32, 0.66); } .polar-pane-identity.number-only .polar-pane-number { color: #72dcba; } .polar-pane-number-size-32 { font-size: 32px; } .polar-pane-number-size-48 { font-size: 48px; } .polar-pane-number-size-64 { font-size: 64px; } .polar-pane-number-size-96 { font-size: 96px; } .polar-pane-number-size-128 { font-size: 128px; } .polar-pane-number-size-160 { font-size: 160px; } .polar-pane-number-size-192 { font-size: 192px; } .polar-pane-number-size-256 { font-size: 256px; } .polar-pane-number-size-320 { font-size: 320px; } .polar-pane-number-size-384 { font-size: 384px; } .polar-pane-number-size-448 { font-size: 448px; } .polar-pane-number-size-512 { font-size: 512px; } .polar-pane-number-size-640 { font-size: 640px; } .polar-pane-number-size-768 { font-size: 768px; } .polar-pane-number-size-896 { font-size: 896px; }",
 +        );
 +        gtk.StyleContext.addProviderForDisplay(
 +            self.as(gtk.Widget).getDisplay(),
@@ -1543,7 +1546,7 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +        content.as(gtk.Widget).setMarginEnd(32);
 +        hud.append(content.as(gtk.Widget));
 +
-+        const title = gtk.Label.new("Hold Ctrl + Shift · release either to hide");
++        const title = gtk.Label.new("Hold Ctrl + Shift · press a key to hide");
 +        title.as(gtk.Widget).addCssClass("polar-shortcut-title");
 +        title.as(gtk.Widget).setHalign(.center);
 +        content.append(title.as(gtk.Widget));
@@ -1596,19 +1599,27 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +        self: *Self,
 +    ) callconv(.c) c_int {
 +        const priv = self.private();
++        const was_held = priv.shortcut_modifiers.held();
++        const was_visible = priv.shortcut_modifiers.visible();
 +        priv.shortcut_modifiers.press(keyval, mods);
-+        const visible = priv.shortcut_modifiers.visible();
-+        if (priv.shortcut_hud) |hud| {
-+            if(visible) self.rebuildShortcutHud();
-+            hud.setVisible(@intFromBool(visible));
++        const help = priv.shortcut_modifiers.visible();
++        if (help != was_visible) {
++            if (help) {
++                polar_tmux.setPaneBadgeMode(self, .number_only);
++                self.rebuildShortcutHud();
++            }
++            if (priv.shortcut_hud) |hud| hud.setVisible(@intFromBool(help));
 +        }
-+        polar_tmux.setNumberBadgesVisible(self, visible);
-+        if (!visible) return 0;
-+        const action = polar_shortcuts.resolve(keyval, keycode) orelse return 0;
-+        if (priv.shortcut_pressed_keycode == keycode and !polar_shortcuts.repeatable(keyval, keycode)) return 1;
-+        if (!polar_tmux.dispatchWindowShortcut(self, action)) return 0;
++        if (!priv.shortcut_modifiers.held() and was_held) polar_tmux.setPaneBadgeMode(self, .hidden);
++        if (!priv.shortcut_modifiers.held()) return 0;
++        if (help) return 0;
++        const resolved = polar_shortcuts.match(keyval, keycode);
++        const mode: polar_shortcuts.PaneBadgeMode = if (resolved != null and resolved.?.shows_pane_identity) .identity else .hidden;
++        polar_tmux.setPaneBadgeMode(self, mode);
++        const binding = resolved orelse return 0;
++        if (priv.shortcut_pressed_keycode == keycode and !binding.repeatable) return 1;
++        if (!polar_tmux.dispatchWindowShortcut(self, binding.action)) return 0;
 +        priv.shortcut_pressed_keycode = keycode;
-+        self.rebuildShortcutHud();
 +        return 1;
 +    }
 +
@@ -1621,10 +1632,11 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +    ) callconv(.c) void {
 +        const priv = self.private();
 +        if (priv.shortcut_pressed_keycode == keycode) priv.shortcut_pressed_keycode = 0;
++        const held = priv.shortcut_modifiers.held();
 +        priv.shortcut_modifiers.release(keyval);
-+        if (priv.shortcut_hud) |hud|
-+            hud.setVisible(@intFromBool(priv.shortcut_modifiers.visible()));
-+        polar_tmux.setNumberBadgesVisible(self, priv.shortcut_modifiers.visible());
++        if (!held or priv.shortcut_modifiers.held()) return;
++        if (priv.shortcut_hud) |hud| hud.setVisible(0);
++        polar_tmux.setPaneBadgeMode(self, .hidden);
 +    }
 +
 +    pub fn setExpandedWorkspaceLayout(self: *Self, view: ?*gtk.Widget) void {
@@ -1902,7 +1914,7 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +                priv.shortcut_modifiers = .{};
 +                priv.shortcut_pressed_keycode = 0;
 +                if (priv.shortcut_hud) |hud| hud.setVisible(0);
-+                polar_tmux.setNumberBadgesVisible(self, false);
++                polar_tmux.setPaneBadgeMode(self, .hidden);
 +            }
 +        }
          const priv = self.private();

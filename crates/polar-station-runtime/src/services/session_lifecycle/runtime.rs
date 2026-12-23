@@ -40,6 +40,7 @@ pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
     let mut status_changes = state.ssh_connections.subscribe_status_changes();
     let mut workers = tokio::task::JoinSet::new();
     for descriptor in state.targets.descriptors() {
+        schedule_tmux_check(&mut workers, &state, descriptor.id.clone());
         schedule_session_refresh(&mut workers, &state, descriptor.id, true);
     }
     tokio::spawn(async move {
@@ -124,6 +125,7 @@ pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
             }
             state.control_center.refresh_target_projection(&target, "transport");
             if change.status == SshConnectionStatus::Connected {
+                schedule_tmux_check(&mut workers, &state, target.clone());
                 // The active worker already awaits this lease and validates its
                 // generation after observation. Do not queue its own scan twice.
                 if let Ok(target) = polar_station_workspace::ExecutionTargetId::new(target.to_string())
@@ -133,6 +135,15 @@ pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+fn schedule_tmux_check(
+    workers: &mut tokio::task::JoinSet<()>,
+    state: &RefreshRuntime,
+    target: ExecutionTarget,
+) {
+    let service=state.control_center.clone();
+    workers.spawn(async move { service.observe_tmux(target.as_str()).await; });
 }
 
 fn schedule_session_refresh(

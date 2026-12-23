@@ -41,6 +41,7 @@ pub use mobile_catalog_compact::*;
 pub mod mobile_pairing;
 #[cfg(feature = "mobile-terminal")]
 pub mod mobile_terminal_wire;
+pub mod mobile_file_wire;
 pub mod mobile_wire;
 mod mobile_session_cursor;
 pub use mobile_session_cursor::*;
@@ -102,7 +103,7 @@ pub use polar_station_settings::{
     SettingsV1,
 };
 pub use resources::{
-    FileRoute,
+    FileRoute, ReceivedHistoryEntry,
     FileBrowserRequestV1, FileBrowserResultV1, ResourceLogEventV1, ResourceLogLevelV1, ResourceLogTailV1, ResourcesApiV1, ResourcesCommandV1,
     ResourcesRequestEnvelopeV1, ResourcesResponseEnvelopeV1, ResourcesResultV1,
     RESOURCES_API_VERSION, RESOURCE_LOG_MAX_BYTES, RESOURCE_LOG_MAX_EVENTS,

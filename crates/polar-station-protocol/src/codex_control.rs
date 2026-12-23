@@ -236,7 +236,15 @@ pub enum CodexCommandV1 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_reference: Option<String>,
     },
-    ReadThreadPage { endpoint_id: String, thread_id: String, before: Option<polar_station_session::ConversationCursor>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] watch: bool },
+    ReadThreadPage {
+        endpoint_id: String,
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        before: Option<polar_station_session::ConversationCursor>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        watch: bool,
+    },
     UpgradeHistory { endpoint_id: String, thread_id: String, expected_revision: String },
     ReadHistoryDetail { endpoint_id: String, thread_id: String },
     ReadRunProfiles { endpoint_id: String, model_provider: String, cwd: String, thread_id: Option<String> },
@@ -477,6 +485,11 @@ impl CodexCommandV1 {
             | Self::ReadThreadPage { endpoint_id, thread_id, .. }
             | Self::ReadHistoryDetail { endpoint_id, thread_id } => {
                 validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                if let Self::ReadThreadPage { turn_id: Some(turn), watch, .. } = self {
+                    if *watch || turn.is_empty() || turn.len() > 256 || turn.chars().any(char::is_control) {
+                        return Err(ProtocolValidationError::InvalidIdentifier("conversation turn"));
+                    }
+                }
                 if let Self::ReadThread { file_reference: Some(path), .. } = self {
                     if path.is_empty() || path.len() > 16384 || path.chars().any(char::is_control) {
                         return Err(ProtocolValidationError::InvalidIdentifier("source file reference"));

@@ -1,0 +1,6 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-connect-recovery"
+version = "0.1.0"
+edition = "2021"
+publish = false

@@ -61,10 +61,20 @@ impl CodexControlService {
             return Err("conversation_unavailable");
         }
         let binding_revision = Self::conversation_revision(binding)?;
-        let revision = format!("{:x}", Sha256::digest(
-            serde_json::to_vec(&(binding_revision, turn)).map_err(|_| "invalid_binding")?,
-        ));
-        self.read_conversation_scope(&binding.endpoint_id, &binding.thread_id, Some(turn), revision, before).await
+        self.read_thread_turn_page(&binding.endpoint_id, &binding.thread_id, &binding_revision, turn, before).await
+    }
+
+    pub fn conversation_turn_revision(revision: &str, turn: &str) -> ControlResult<String> {
+        Ok(format!("{:x}", Sha256::digest(
+            serde_json::to_vec(&(revision, turn)).map_err(|_| "invalid_binding")?,
+        )))
+    }
+
+    pub(super) async fn read_thread_turn_page(
+        &self, endpoint: &str, thread: &str, revision: &str, turn: &str, before: Option<ConversationCursor>,
+    ) -> ControlResult<ConversationPage> {
+        let revision = Self::conversation_turn_revision(revision, turn)?;
+        self.read_conversation_scope(endpoint, thread, Some(turn), revision, before).await
     }
 
     pub(super) async fn read_conversation_page(
@@ -223,6 +233,9 @@ fn project(response: &Value, mut cursor: ConversationCursor) -> ControlResult<Co
         let mut offset = end.saturating_sub(remaining);
         while !text.is_char_boundary(offset) {
             offset += 1;
+        }
+        if offset > 0 && offset < end {
+            offset = polar_station_resources::file_page_start(&text[..end], offset, PAGE_BYTES);
         }
         if offset > 0 {
             cursor.anchor_item = Some(id.clone());

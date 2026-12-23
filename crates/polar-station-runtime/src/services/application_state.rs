@@ -86,6 +86,10 @@ impl ApplicationStatePublisher {
         ProjectionReceiver { updates, seen }
     }
 
+    pub fn revision(&self) -> u64 {
+        self.projections.borrow().revision
+    }
+
     pub fn publish(&self, api: ApplicationStateApiV1) -> u64 {
         let mut revision = 0;
         self.projections.send_modify(|state| {

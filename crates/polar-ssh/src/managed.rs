@@ -199,7 +199,7 @@ impl PinnedHandshake {
         self.authenticate_signer(user, key, agent).await
     }
 
-    async fn authenticate_signer(
+    pub(crate) async fn authenticate_signer(
         mut self,
         user: &str,
         key: PublicKey,
@@ -331,6 +331,10 @@ impl ManagedSshConnection {
             return Err(io::Error::other("SSH identity query failed"));
         }
         parse(&output.stdout)
+    }
+
+    pub(crate) async fn ping(&self) -> bool {
+        self.handle.send_ping().await.is_ok()
     }
 
     pub fn is_closed(&self) -> bool {

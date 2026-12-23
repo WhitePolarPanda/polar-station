@@ -238,41 +238,7 @@ pub(crate) async fn start_private(
     Ok((client, server))
 }
 
-/// Runs one isolated read-only turn. A dropped caller owns only this embedded session.
-pub async fn run_read_only_turn(
-    model: Option<&str>,
-    service: &str,
-    instructions: &str,
-    prompt: String,
-    output_schema: serde_json::Value,
-) -> anyhow::Result<String> {
-    let cfg = CodexAgentConfig::managed(crate::CodexMode::Agentic, Default::default());
-    let client = start_embedded(&cfg).await?;
-    read_only_turn(client, model, service, instructions, prompt, output_schema).await
-}
 
-pub(crate) async fn read_only_turn(
-    mut client: AppServerClient,
-    model: Option<&str>,
-    service: &str,
-    instructions: &str,
-    prompt: String,
-    output_schema: serde_json::Value,
-) -> anyhow::Result<String> {
-    use codex_app_server_protocol::{
-        AskForApproval, ClientRequest, RequestId, SandboxMode,
-        ThreadStartParams, ThreadStartResponse,
-    };
-    let result = async {
-        let thread: ThreadStartResponse = client.request_typed(ClientRequest::ThreadStart { request_id: RequestId::Integer(1), params: ThreadStartParams {
-            ephemeral: Some(true), model: model.map(str::to_owned), service_name: Some(service.into()), approval_policy: Some(AskForApproval::Never), sandbox: Some(SandboxMode::ReadOnly), base_instructions: Some(instructions.into()), ..Default::default()
-        }}).await?;
-        let id = thread.thread.id;
-        structured_turn(&mut client, &id, prompt, output_schema).await.map(|(answer, _)| answer)
-    }.await;
-    client.shutdown().await?;
-    result
-}
 
 /// Submit one structured, read-only turn on an already selected thread. The caller owns the connection.
 pub async fn structured_turn(client: &mut AppServerClient, id: &str, prompt: String, output_schema: serde_json::Value)

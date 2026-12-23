@@ -194,6 +194,7 @@ pub struct SessionLifecycle {
     state: Mutex<IndexedRuntime>,
     observations: Mutex<BTreeMap<String, ObservedTarget>>,
     observation_published: tokio::sync::Notify,
+    catalog_change: tokio::sync::watch::Sender<u64>,
     #[cfg(feature = "codex-control")]
     pub(super) codex: std::sync::OnceLock<std::sync::Weak<super::codex_control::CodexControlService>>,
     pub(crate) recovery_events: tokio::sync::broadcast::Sender<(String, pane_recovery::Recheck)>,
@@ -796,16 +797,26 @@ impl SessionLifecycle {
         sessions
     }
 
+    pub fn catalog_revision(&self) -> u64 {
+        *self.catalog_change.borrow()
+    }
+
+    pub fn subscribe_catalog(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.catalog_change.subscribe()
+    }
+
     pub async fn mark_unavailable(&self, target: &str) {
         let mut observations = self.observations.lock().await;
         let Some(observed) = observations.get_mut(target) else {
             return;
         };
+        let changed = observed.available;
         observed.available = false;
         for fact in &mut observed.facts {
             fact.transport_status = TransportStatus::Offline;
             fact.replacement = None;
         }
+        if changed { self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1)); }
     }
 
     pub async fn observation_status(&self, target: &str) -> Option<(bool, Option<TmuxErrorKind>)> {
@@ -841,9 +852,11 @@ impl SessionLifecycle {
             by_reference: BTreeMap::new(), facts: Vec::new(), available: false, failure_kind: None, transport: None, target_revision: None,
             snapshot: TargetObservation::default(),
         });
+        let changed = observed.available;
         observed.available = false;
         observed.failure_kind = error.downcast_ref::<polar_tmux_core::TmuxError>().map(|e| e.kind());
         for fact in &mut observed.facts { fact.replacement = None; }
+        if changed { self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1)); }
         drop(observations);
         self.observation_published.notify_waiters();
     }
@@ -904,6 +917,26 @@ impl SessionLifecycle {
         anyhow::ensure!(transport == ssh.transport_generation(target.as_str()).await,
             "Session transport changed during recovery");
         self.reconcile_observation(target.as_str(), &observation).await?;
+        // Legacy launches may return to the original shell. A shell on its
+        // own (including startup) is insufficient evidence of Codex exit.
+        let returned_to_shell = {
+            let observations = self.observations.lock().await;
+            let previous = observations.get(target.as_str()).filter(|old| {
+                old.available && old.transport == transport && old.target_revision == Some(target_revision)
+                    && old.snapshot.generation == observation.generation
+            });
+            observation.foreground.iter().filter_map(|(id, (cmd, dead))| {
+                if *dead || !pane_recovery::shell(cmd) { return None; }
+                let old = &previous?.snapshot;
+                let (prior, was_dead) = old.foreground.get(id)?;
+                let [before] = old.panes.get(id)?.as_slice() else { return None };
+                let [after] = observation.panes.get(id)?.as_slice() else { return None };
+                (!was_dead && pane_recovery::running(SessionKind::CodexPlane, prior)
+                    && old.markers.get(id) == observation.markers.get(id)
+                    && before.id == after.id && before.pid.is_some() && before.pid == after.pid
+                    && !after.dead).then_some(id.as_str())
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
         let observed_server = &observation.generation;
         if self
             .observations
@@ -980,7 +1013,17 @@ impl SessionLifecycle {
             });
             let item = DiscoveredSession::new(&identity, &session.name)?;
             if stopped {
-                discovered.push(item.with_lifecycle(SessionLifecycleV1::Unavailable));
+                let exited = record.is_some_and(|record| {
+                    SessionKind::from_restore_spec(&record.launch.process) == SessionKind::CodexPlane
+                        && record.runtime_tmux_session_id.as_str() == session.id
+                        && record.created_unix_seconds.is_some()
+                        && record.created_unix_seconds == session.created_unix_seconds
+                        && (returned_to_shell.contains(session.id.as_str())
+                            || observation.panes.get(&session.id).is_some_and(|panes| {
+                                !panes.is_empty() && panes.iter().all(|pane| pane.dead)
+                            }))
+                });
+                discovered.push(item.with_lifecycle(SessionLifecycleV1::Unavailable).with_codex_exit(exited));
             } else {
                 discovered.push(item);
                 monitor.get_or_insert(identity);
@@ -1002,7 +1045,10 @@ impl SessionLifecycle {
             };
             discovered.push(
                 DiscoveredSession::new(record.reference(), &record.launch.session_name)?
-                    .with_lifecycle(lifecycle),
+                    .with_lifecycle(lifecycle)
+                    .with_codex_exit(lifecycle == SessionLifecycleV1::Ended && record.process_completed
+                        && generation.as_deref() == Some(record.server_generation.as_str())
+                        && SessionKind::from_restore_spec(&record.launch.process) == SessionKind::CodexPlane),
             );
             if record.status != SessionRecoveryStatus::Ended {
                 facts.push(SessionFact {
@@ -1067,6 +1113,7 @@ impl SessionLifecycle {
             .replace_target_sessions_with_generation(target, discovered, transport)
             .instrument(tracing::info_span!(target: "polar_station_operation", "session_observation_publish", component="Sessions"))
             .await?;
+        self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1));
         self.observation_published.notify_waiters();
         tracing::Span::current().record("outcome", "ok");
         Ok(RefreshOutcome::Published { monitor })
@@ -1441,6 +1488,7 @@ impl SessionLifecycle {
             snapshot.index_session(session, Some(marker));
         }
         drop(observations);
+        self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1));
         self.observation_published.notify_waiters();
     }
 
@@ -1603,6 +1651,7 @@ impl SessionLifecycle {
             store,
             observations: Mutex::new(BTreeMap::new()),
             observation_published: tokio::sync::Notify::new(),
+            catalog_change: tokio::sync::watch::channel(0).0,
             #[cfg(feature = "codex-control")]
             codex: Default::default(),
             recovery_events: tokio::sync::broadcast::channel(64).0,
@@ -1682,22 +1731,30 @@ impl SessionLifecycle {
     }
 
     /// Existing registered launch identity, never a title or a foreground guess.
-    pub(super) async fn reports_program_status(
+    pub(super) async fn terminal_capabilities(
         &self,
         target: &str,
         reference: &str,
         identity: &polar_tmux_core::TmuxSessionBinding,
-    ) -> bool {
-        let Some(marker) = reference.strip_prefix("station-session-") else { return false };
-        identity.managed_marker.as_deref() == Some(marker)
-            && self.state.lock().await.by_marker(target, marker).is_some_and(|record| {
-                record.status == SessionRecoveryStatus::Ready
-                    && record.server_generation == identity.server_generation
-                    && record.runtime_tmux_session_id.as_str() == identity.session_id
-                    && record.created_unix_seconds == Some(identity.created_unix_seconds)
-                    && matches!(record.launch.process, ProcessRestoreSpec::Codex { .. }
-                        | ProcessRestoreSpec::Claude { .. } | ProcessRestoreSpec::CodexForwardedCli { .. })
-            })
+    ) -> (bool, bool) {
+        let Some(marker) = reference.strip_prefix("station-session-") else { return (false, false) };
+        let state = self.state.lock().await;
+        let Some(record) = state.by_marker(target, marker) else { return (false, false) };
+        if identity.managed_marker.as_deref() != Some(marker)
+            || record.status != SessionRecoveryStatus::Ready
+            || record.server_generation != identity.server_generation
+            || record.runtime_tmux_session_id.as_str() != identity.session_id
+            || record.created_unix_seconds != Some(identity.created_unix_seconds)
+        {
+            return (false, false);
+        }
+        // Program reports and Codex reading are independent capabilities.
+        match record.launch.process {
+            ProcessRestoreSpec::Codex { .. } | ProcessRestoreSpec::CodexForwardedCli { .. } => (true, true),
+            ProcessRestoreSpec::CodexAppServer { .. } => (false, true),
+            ProcessRestoreSpec::Claude { .. } => (true, false),
+            _ => (false, false),
+        }
     }
 
     pub async fn record_for(

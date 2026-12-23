@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::desktop_terminal::{ContentPort, DesktopTerminal, DesktopTerminalChannel, DesktopTerminalConfig, TerminalLaunch, TerminalTask};
 
 pub mod backend;
+pub mod workspace;
 mod preferences;
 mod terminal_views;
 pub use terminal_views::TerminalView;
@@ -91,6 +92,8 @@ pub struct DesktopClientStateMachine {
     events: VecDeque<DesktopClientEvent>,
     content_events: VecDeque<DesktopClientEvent>,
     request_events: VecDeque<DesktopClientEvent>,
+    layout_events: VecDeque<DesktopClientEvent>,
+    admissions: workspace::LayoutAdmissions,
 }
 
 impl DesktopClientStateMachine {
@@ -111,6 +114,8 @@ impl DesktopClientStateMachine {
             events: VecDeque::with_capacity(capacity),
             content_events: VecDeque::with_capacity(capacity),
             request_events: VecDeque::new(),
+            layout_events: VecDeque::new(),
+            admissions: Default::default(),
         }
     }
 
@@ -248,10 +253,16 @@ impl DesktopClientStateMachine {
 
     #[must_use]
     pub fn pending_len(&self) -> usize {
-        self.events.len() + self.content_events.len() + self.request_events.len()
+        self.events.len() + self.content_events.len() + self.request_events.len() + self.layout_events.len()
     }
 
     pub fn pop_event(&mut self) -> Option<DesktopClientEvent> {
+        if let Some(event) = self.layout_events.pop_front() {
+            if let DesktopClientEvent::NativeStateCompleted { revision, .. } = &event {
+                self.admissions.release(*revision);
+            }
+            return Some(event);
+        }
         self.request_events.pop_front().or_else(|| self.content_events
             .pop_front())
             .or_else(|| self.events.pop_front())
@@ -351,10 +362,11 @@ pub struct DesktopContentRequest {
 /// Native-only persistence job; never sent to the Host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DesktopNativeStateRequest {
+pub struct DesktopLayoutRequest {
     pub path: PathBuf,
     pub revision: u64,
-    pub document: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 enum DesktopWorkerRequest {
@@ -362,7 +374,6 @@ enum DesktopWorkerRequest {
     Backend(backend::BackendRequest),
     Session(crate::station_input_client::DesktopSessionRequest, PathBuf),
     Content(DesktopContentRequest),
-    NativeState(DesktopNativeStateRequest),
     Terminal {
         task: Box<TerminalTask>,
         port: Option<(DesktopTerminalChannel, ContentPort)>,
@@ -378,6 +389,8 @@ pub struct DesktopClient {
     wake: Wake,
     outbound: Option<mpsc::Sender<(u64, Option<u64>, LocalClientFrame)>>,
     content: Option<mpsc::Sender<DesktopWorkerRequest>>,
+    layout: Option<mpsc::Sender<DesktopLayoutRequest>>,
+    pub workspace: Arc<Mutex<workspace::WorkspaceFeed>>,
     content_drained: Arc<Notify>,
     retry: Option<mpsc::Sender<()>>,
     stop: Option<watch::Sender<bool>>,
@@ -416,6 +429,8 @@ impl DesktopClient {
             wake: Arc::new(wake),
             outbound: None,
             content: None,
+            layout: None,
+            workspace: Default::default(),
             content_drained: Arc::new(Notify::new()),
             retry: None,
             stop: None,
@@ -429,6 +444,7 @@ impl DesktopClient {
         }
         let (outbound, outbound_rx) = mpsc::channel(64);
         let (content, content_rx) = mpsc::channel(64);
+        let (layout, layout_rx) = mpsc::channel(64);
         let (retry, retry_rx) = mpsc::channel(1);
         let (stop, stop_rx) = watch::channel(false);
         let config = self.config.clone();
@@ -463,7 +479,7 @@ impl DesktopClient {
                         // A stalled content endpoint cannot block Host events.
                         tokio::join!(
                             run_content_worker(
-                                direct, content_rx,
+                                direct, content_rx, layout_rx,
                                 state.clone(),
                                 wake.clone(),
                                 content_drained,
@@ -489,6 +505,7 @@ impl DesktopClient {
             .context("failed to start desktop client thread")?;
         self.outbound = Some(outbound);
         self.content = Some(content);
+        self.layout = Some(layout);
         self.retry = Some(retry);
         self.stop = Some(stop);
         self.worker = Some(worker);
@@ -539,7 +556,7 @@ impl DesktopClient {
             if let LocalClientFrame::ApplicationRequest {request:polar_station_protocol::ClientApplicationMessage::SettingsV1(request)}=&mut frame {
                 if let Some(expected)=request.expected_revision {
                     if expected!=state.settings_revision {return Err(DesktopSendError::InvalidRequest);}
-                    if matches!(request.command,polar_station_protocol::SettingsCommandV1::UpdateAppearance {..}) {
+                    if matches!(request.command,polar_station_protocol::SettingsCommandV1::UpdateAppearance {..} | polar_station_protocol::SettingsCommandV1::PatchAppearance {..}) {
                         let local=request.as_ref().clone();
                         let id=state.requests.admit(&frame,tokio::time::Instant::now())?;
                         let result=self.content.as_ref().ok_or(DesktopSendError::Unavailable)?
@@ -579,7 +596,8 @@ impl DesktopClient {
             .lock()
             .unwrap_or_else(|value| value.into_inner())
             .pop_event();
-        if event.is_some() {
+        if let Some(event) = &event {
+            self.workspace.lock().unwrap_or_else(|e| e.into_inner()).accept(event);
             self.content_drained.notify_one();
         }
         event
@@ -629,24 +647,29 @@ impl DesktopClient {
         Ok(terminal)
     }
 
-    pub fn try_native_state(&self, request: DesktopNativeStateRequest) -> Result<()> {
-        if !request.path.is_absolute()
+    pub fn try_layout(&self, request: DesktopLayoutRequest) -> Result<()> {
+        if request.command.is_some() != (request.revision != 0)
+            || request.command.as_ref().is_some_and(|value| value.len()>polar_station_workspace::LAYOUT_LIMIT)
+            || !request.path.is_absolute()
             || request
                 .path
                 .file_name()
                 .is_none_or(|name| name != "native-layout.json")
-            || request
-                .document
-                .as_ref()
-                .is_some_and(|value| value.len() > 1024 * 1024)
         {
             bail!("invalid native state job");
         }
-        self.content
-            .as_ref()
-            .context("desktop client is not started")?
-            .try_send(DesktopWorkerRequest::NativeState(request))
-            .map_err(|_| anyhow::anyhow!("native state queue is busy"))
+        let sender = self.layout.as_ref().context("desktop client is not started")?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = request.revision;
+        let size = request.command.as_ref().map_or(0, String::len) + request.path.as_os_str().len();
+        if !state.admissions.reserve(revision, size) {
+            bail!("native state queue is busy");
+        }
+        if sender.try_send(request).is_err() {
+            state.admissions.release(revision);
+            bail!("native state queue is busy");
+        }
+        Ok(())
     }
 
     pub fn retry_now(&self) -> Result<()> {
@@ -685,6 +708,7 @@ impl DesktopClient {
         self.backend.lock().unwrap_or_else(|v|v.into_inner()).transitioning=true;
         self.outbound = None;
         self.content = None;
+        self.layout = None;
         self.retry = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(true);
@@ -741,6 +765,7 @@ impl DirectContentPorts {
 async fn run_content_worker(
     direct: Arc<DirectContentPorts>,
     mut incoming: mpsc::Receiver<DesktopWorkerRequest>,
+    mut layouts: mpsc::Receiver<DesktopLayoutRequest>,
     state: Arc<Mutex<DesktopClientStateMachine>>,
     wake: Wake,
     drained: Arc<Notify>,
@@ -756,7 +781,22 @@ async fn run_content_worker(
 
     let mut directory_notifications = crate::local_ipc::socket_readiness::DirectoryNotifications::default();
     let mut persistence = tokio::task::JoinSet::new();
-    let mut pending_native = std::collections::VecDeque::new();
+    let layout = Arc::new(Mutex::new(crate::native_state_file::LayoutFile::default()));
+    let native_job = |job| {
+        let layout = Arc::clone(&layout);
+        let state = Arc::clone(&state);
+        let wake = Arc::clone(&wake);
+        move || {
+            let job: DesktopLayoutRequest = job;
+            let revision = job.revision;
+            let result = std::panic::catch_unwind(|| native_state_io(job, &layout))
+                .unwrap_or_else(|_| DesktopClientEvent::NativeStateCompleted {
+                    revision, document: None, error: Some("Workspace worker failed".into()),
+                });
+            state.lock().unwrap_or_else(|v| v.into_inner()).layout_events.push_back(result);
+            wake();
+        }
+    };
     let mut current = BTreeMap::<(String, u64, u8), (u64, tokio::task::AbortHandle, Option<PaneContentRequestV1>)>::new();
     loop {
         // Do not lose a completion when the renderer is temporarily behind.
@@ -767,6 +807,9 @@ async fn run_content_worker(
         };
         tokio::select! {
             _ = stop.changed() => break,
+            Some(job) = layouts.recv(), if persistence.is_empty() => {
+                persistence.spawn_blocking(native_job(job));
+            }
             value = incoming.recv(), if room => {
                 let Some(value) = value else { break; };
                 let job = match value {
@@ -813,11 +856,6 @@ async fn run_content_worker(
                         } else {
                             jobs.spawn(async move {ContentWorkerResult::Session(crate::station_input_client::execute(job,host_socket).await)});
                         }
-                        continue;
-                    },
-                    DesktopWorkerRequest::NativeState(job) => {
-                        if persistence.is_empty() { persistence.spawn_blocking(move || native_state_io(job)); }
-                        else { pending_native.push_back(job); }
                         continue;
                     },
                 };
@@ -882,7 +920,7 @@ async fn run_content_worker(
                 match result {
                     Ok(ContentWorkerResult::Backend {request,result}) => {
                         let idle=jobs.len()==current.values().filter(|(_,_,receipt)|receipt.is_none()).count()
-                            && current.keys().all(|key|key.2==1) && persistence.is_empty() && pending_native.is_empty();
+                            && current.keys().all(|key|key.2==1) && persistence.is_empty() && layouts.is_empty();
                         let event=backend::finish(request,result,&backend,&state,&retry,idle);
                         if matches!(event,DesktopClientEvent::BackendCompleted {switched:true,..}) {
                             terminals.abort_all();
@@ -910,13 +948,7 @@ async fn run_content_worker(
                     Err(_) => {},
                 }
             }
-            Some(result) = persistence.join_next(), if !persistence.is_empty() && room => {
-                if let Ok(event) = result {
-                    state.lock().unwrap_or_else(|v| v.into_inner()).content_events.push_back(event);
-                    wake();
-                }
-                if let Some(job) = pending_native.pop_front() { persistence.spawn_blocking(move || native_state_io(job)); }
-            }
+            _ = persistence.join_next(), if !persistence.is_empty() => {}
             _ = drained.notified(), if !room => {},
             result = terminals.join_next(), if !terminals.is_empty() => {
                 if let Some(Ok(Some(key))) = result {
@@ -926,27 +958,33 @@ async fn run_content_worker(
         }
     }
     drop(terminals);
-    // Drain every already-admitted snapshot on shutdown in admission order.
+    // Drain every already-admitted command on shutdown in admission order.
     // Each accepted transaction retains its completion. Content jobs are cancelled rather than touching Sessions.
     while let Ok(request) = incoming.try_recv() {
-        match request {
-            DesktopWorkerRequest::NativeState(job)=>pending_native.push_back(job),
-            DesktopWorkerRequest::Preferences(change)=>preferences::save(change,client_state_path.clone(),&backend,&state,&wake).await,
-            _=>{},
+        if let DesktopWorkerRequest::Preferences(change) = request {
+            preferences::save(change, client_state_path.clone(), &backend, &state, &wake).await;
         }
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    // Finish the admitted disk write before the final newer snapshot. No disk
+    // Finish the current edit before draining the bounded layout channel. No disk
     // work runs on a native UI thread or blocks the Host control lane.
     while persistence.join_next().await.is_some() {}
-    while let Some(job) = pending_native.pop_front() {
-        let _ = tokio::task::spawn_blocking(move || native_state_io(job)).await;
+    layouts.close();
+    while let Ok(job) = layouts.try_recv() {
+        let _ = tokio::task::spawn_blocking(native_job(job)).await;
     }
 }
 
-fn native_state_io(job: DesktopNativeStateRequest) -> DesktopClientEvent {
-    let result = crate::native_state_file::exchange(&job.path, job.document.as_deref(), 1024 * 1024);
+fn native_state_io(
+    job: DesktopLayoutRequest,
+    layout: &Mutex<crate::native_state_file::LayoutFile>,
+) -> DesktopClientEvent {
+    let mut file = layout.lock().unwrap_or_else(|v| v.into_inner());
+    let result = match job.command {
+        Some(command) => file.apply(&job.path,&command,polar_station_workspace::LayoutFormat::Linux).map(Some),
+        None => file.load(&job.path),
+    };
     match result {
         Ok(document) => DesktopClientEvent::NativeStateCompleted {
             revision: job.revision,

@@ -382,7 +382,7 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
                 DiagnosticAction::OpenExternalInputSettings => "Open external input permissions",
                 DiagnosticAction::OpenDictationKeyboardSettings => "Open Keyboard Settings…",
                 DiagnosticAction::FocusSetup { .. } => "Show setup Pane",
-                DiagnosticAction::PrepareTools { tmux: true, .. } => "Install tmux",
+                DiagnosticAction::PrepareTools { tmux: true, .. } => "Setup",
                 DiagnosticAction::PrepareTools { codex: true, .. } => "Install Codex",
                 DiagnosticAction::PrepareTools { claude: true, .. } => "Install Claude",
                 DiagnosticAction::PrepareTools { .. } => "Set up tools",
@@ -738,6 +738,18 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, name: &str, reachable: bool
         let required = !optional || facts.requested.iter()
             .any(|r| r.target_id == target && r.capability == id);
         let (state, detail, action) = match state {
+            Some(Tool::Available) if id == "tmux" => {
+                use polar_station_protocol::TmuxSetupV1;
+                let setup = || tools.filter(|t| t.native_setup).map(|_| DiagnosticAction::PrepareTools {
+                    target_id: target.into(), tmux: true, codex: false, codex_service: false,
+                    claude: false, claude_login: false,
+                });
+                match tools.and_then(|t| t.tmux_setup) {
+                    Some(TmuxSetupV1::NeedsSetup) => (DiagnosticState::NeedsAttention, "Needs setup", setup()),
+                    Some(TmuxSetupV1::PendingSwitch) => (DiagnosticState::Ready, "Pending switch", setup()),
+                    _ => (DiagnosticState::Ready, "Ready", None),
+                }
+            }
             Some(Tool::Available) => (DiagnosticState::Ready, "Installed", None),
             Some(Tool::Missing) => (
                 if !required {
@@ -745,7 +757,9 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, name: &str, reachable: bool
                 } else {
                     DiagnosticState::Missing
                 },
-                if tools.is_some_and(|tool|tool.native_setup) && !required {
+                if id == "tmux" {
+                    "Missing"
+                } else if tools.is_some_and(|tool|tool.native_setup) && !required {
                     "Optional"
                 } else {
                     "Not installed"
@@ -847,7 +861,7 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, name: &str, reachable: bool
         } else if matches!(row.state, DiagnosticState::Missing | DiagnosticState::NotEnabled) {
             if tools.is_some_and(|tool| !tool.native_setup) {
                 row.explanation = Some("Update this Station Host to install in an interactive Shell Pane.".into());
-            } else if row.id == "tmux" {
+            } else if row.id == "tmux" && tools.is_some_and(|t|t.tmux_setup.is_none()) {
                 let size = tools.and_then(|tool| tool.setup_checks.as_ref())
                     .and_then(|checks| checks.tmux_archive_bytes)
                     .map(|bytes| format!(" · {:.1} MiB", bytes as f64 / 1_048_576.0))

@@ -83,6 +83,7 @@ pub struct AddView {
     pub key_candidate: Option<String>,
     pub hardware_form: Option<super::keys::HardwareKeyForm>,
     pub waiting_hosts: Vec<String>,
+    pub can_release_card: bool,
     pub enabled: bool,
     pub verified: bool,
     pub failed: bool,
@@ -262,6 +263,9 @@ impl ConnectionsEngine {
             }),
             can_confirm_key: picker.is_some_and(|picker| picker.transfer.is_none() && (picker.source.is_none() || picker.candidate.is_some())),
             key_candidate: picker.and_then(|picker| picker.candidate.as_ref()).map(|key| key.fingerprint.clone()),
+            can_release_card: selected_key.is_some_and(|key| key.source == polar_ssh::AgentSource::Piv
+                && self.facts.machines.iter().any(|m| m.identity.as_ref() == Some(key)
+                    && self.facts.machine_statuses.iter().any(|s| s.id == m.id && s.piv_unlocked))),
             waiting_hosts: self
                 .facts
                 .machines
@@ -318,7 +322,7 @@ impl ConnectionsEngine {
             bound_public_key: bound.map(|entry| entry.public_key.clone()),
             bound_key_description,
             key_hosts: selected_key.map_or_else(Vec::new, |key| self.facts.machines.iter()
-                .filter(|machine| machine.identity.as_ref().is_some_and(|use_key| use_key.fingerprint == key.fingerprint))
+                .filter(|machine| machine.identity.as_ref().is_some_and(|use_key| use_key.same_key(key)))
                 .map(|machine| machine.display_name.clone()).collect()),
         })
     }

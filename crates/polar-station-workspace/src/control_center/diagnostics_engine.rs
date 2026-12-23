@@ -467,7 +467,8 @@ impl DiagnosticsEngine {
                     row.detail = match (running.is_some(), row.id.as_str()) {
                         (false, _) if active.preparation.checking() => "Checking…",
                         (false, _) => "Preparing…",
-                        (true, "tmux" | "codex" | "claude") => "Installing…",
+                        (true, "tmux") => "Running",
+                        (true, "codex" | "claude") => "Installing…",
                         (true, "codex_server") => "Starting…",
                         _ => "Signing in…",
                     }.into();

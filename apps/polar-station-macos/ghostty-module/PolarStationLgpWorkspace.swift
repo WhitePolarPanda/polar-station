@@ -219,10 +219,14 @@ final class PolarStationLgpWorkspace: NSObject {
                 guard let window = panel?.window else {return []}
                 return self?.paneChoices?(window) ?? []
             }
-            panel.choosePane = { [weak self, weak panel] item, restore in
-                guard let window = panel?.window else {return}
-                self?.selectChoice?(window, item) { [weak panel] error in
+            panel.choosePane = { [weak self, weak panel] item, restore, complete in
+                guard let window = panel?.window, let select = self?.selectChoice else { complete(); return }
+                select(window, item) { [weak self, weak panel] error in
+                    defer { complete() }
                     if let error { panel?.showStatus(error.localizedDescription); return }
+                    if case .move = item.action, panel?.paneID == item.id, panel?.paneChoices?().isEmpty == true {
+                        self?.input(["type": "deselect", "window_id": windowID])
+                    }
                     if restore, panel?.paneID == item.id, !item.file { panel?.activate() }
                 }
             }

@@ -68,6 +68,7 @@ import CPolarStationDesktopClient
     }
     public struct State: Decodable {
         public let can_fork: Bool
+        public let tmux_notice:String?
         public let prepare_label:String?
         public let can_prepare:Bool
         public let diagnostics_section: String?
@@ -365,6 +366,8 @@ extension SessionEditorResultV1 {
         case .recovery(let result): value = object(result)
         case .sessionsVisibilityNoted: value = ["type":"sessions_visibility_noted"]
         case .sshSetupNoted: value = ["type":"ssh_setup_noted"]
+        case .sshStartupNoted: value = ["type":"ssh_startup_noted"]
+        case .sshCardLocked: value = ["type":"ssh_card_locked"]
         case .sshKeyReleased: value = ["type":"ssh_key_released"]
         case .sshAuthorizationChanged: value = ["type":"ssh_authorization_changed"]
         case .sshConfiguration(let summary): value = ["type":"ssh_configuration","summary":object(summary)]

@@ -1437,8 +1437,8 @@ impl AdamAgentRunner {
             .build()
             .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
         let connector: Arc<dyn AdamProviderConnector> = match local.transport {
-            LlamaTransport::OpenAiCompatibleResponses => Arc::new(OpenAiCompatibleResponsesConnector { config: local.clone(), http }),
-            LlamaTransport::OpenAiCompatibleChat => Arc::new(OpenAiCompatibleChatConnector { config: local.clone(), http }),
+            LlamaTransport::OpenAiCompatibleResponses => Arc::new(OpenAiCompatibleResponsesConnector { config: local.clone(), http, direct_api: true }),
+            LlamaTransport::OpenAiCompatibleChat => Arc::new(OpenAiCompatibleChatConnector { config: local.clone(), http, direct_api: true }),
             LlamaTransport::LlamacppSlots => return Err(AdamBackendError::Auth("Expected compatible API".into())),
         };
         Ok(Self::with_connector(config, connector))
@@ -3320,9 +3320,43 @@ fn extract_text_input(input: &str) -> String {
     }
 }
 
+async fn send_compatible_request(
+    http: &reqwest::Client,
+    url: String,
+    mut body: Value,
+    direct_api: bool,
+) -> Result<Value, AdamBackendError> {
+    if direct_api {
+        // Optional Adam session identifiers are private and some gateways reject them.
+        if let Some(object) = body.as_object_mut() {
+            object.remove("metadata");
+        }
+    }
+    let response = http.post(url).json(&body).send().await
+        .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
+    let status = response.status();
+    if direct_api && !status.is_success() {
+        // An external service may echo request data in its error body.
+        return Err(AdamBackendError::Provider {
+            status: Some(status.as_u16()),
+            message: status.canonical_reason().unwrap_or("API request failed").to_owned(),
+        });
+    }
+    let value = response.json::<Value>().await
+        .map_err(|err| AdamBackendError::Parse(err.to_string()))?;
+    if !status.is_success() {
+        return Err(AdamBackendError::Provider {
+            status: Some(status.as_u16()),
+            message: value.to_string(),
+        });
+    }
+    Ok(value)
+}
+
 struct OpenAiCompatibleResponsesConnector {
     config: crate::config::LlamaConfig,
     http: reqwest::Client,
+    direct_api: bool,
 }
 
 impl OpenAiCompatibleResponsesConnector {
@@ -3331,7 +3365,7 @@ impl OpenAiCompatibleResponsesConnector {
             .timeout(std::time::Duration::from_secs(config.request_timeout_secs))
             .build()
             .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
-        Ok(Self { config, http })
+        Ok(Self { config, http, direct_api: false })
     }
 }
 
@@ -3346,24 +3380,12 @@ impl AdamProviderConnector for OpenAiCompatibleResponsesConnector {
             .max_output_tokens
             .get_or_insert(self.config.max_output_tokens);
         let body = build_responses_request(&request, &self.config.model);
-        let response = self
-            .http
-            .post(crate::append_path(&self.config.base_url, "responses"))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
-        let status = response.status();
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|err| AdamBackendError::Parse(err.to_string()))?;
-        if !status.is_success() {
-            return Err(AdamBackendError::Provider {
-                status: Some(status.as_u16()),
-                message: value.to_string(),
-            });
-        }
+        let value = send_compatible_request(
+            &self.http,
+            crate::append_path(&self.config.base_url, "responses"),
+            body,
+            self.direct_api,
+        ).await?;
         let parsed = parse_responses_response(&value);
         if !parsed.text.is_empty() {
             sink.emit(AdamProviderEvent::AnswerDelta(parsed.text))
@@ -3388,6 +3410,7 @@ impl AdamProviderConnector for OpenAiCompatibleResponsesConnector {
 struct OpenAiCompatibleChatConnector {
     config: crate::config::LlamaConfig,
     http: reqwest::Client,
+    direct_api: bool,
 }
 
 impl OpenAiCompatibleChatConnector {
@@ -3396,7 +3419,7 @@ impl OpenAiCompatibleChatConnector {
             .timeout(std::time::Duration::from_secs(config.request_timeout_secs))
             .build()
             .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
-        Ok(Self { config, http })
+        Ok(Self { config, http, direct_api: false })
     }
 }
 
@@ -3411,27 +3434,12 @@ impl AdamProviderConnector for OpenAiCompatibleChatConnector {
             .max_output_tokens
             .get_or_insert(self.config.max_output_tokens);
         let body = build_chat_completions_request(&request, &self.config.model);
-        let response = self
-            .http
-            .post(crate::append_path(
-                &self.config.base_url,
-                "chat/completions",
-            ))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
-        let status = response.status();
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|err| AdamBackendError::Parse(err.to_string()))?;
-        if !status.is_success() {
-            return Err(AdamBackendError::Provider {
-                status: Some(status.as_u16()),
-                message: value.to_string(),
-            });
-        }
+        let value = send_compatible_request(
+            &self.http,
+            crate::append_path(&self.config.base_url, "chat/completions"),
+            body,
+            self.direct_api,
+        ).await?;
         let parsed = parse_chat_completions_response(&value);
         if !parsed.text.is_empty() {
             sink.emit(AdamProviderEvent::AnswerDelta(parsed.text))

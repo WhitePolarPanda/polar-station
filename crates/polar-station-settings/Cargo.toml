@@ -6,7 +6,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+polar-backend-profile.workspace = true
 polar-dictate.workspace = true
+polar-voice-profile.workspace = true
 polar-lgp-reader.workspace = true
 polar-connector-contract.workspace = true
 serde.workspace = true

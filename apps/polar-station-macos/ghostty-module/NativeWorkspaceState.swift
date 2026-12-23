@@ -21,9 +21,10 @@ struct PolarStationNativePane: Codable, Equatable, Sendable {
         let paneID: String
     }
     var fileOrigin: FileOrigin? = nil
+    var hidden: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, content, source
+        case id, content, source, hidden
         case executionTargetID = "execution_target_id"
         case tmuxSessionID = "tmux_session_id"
     }
@@ -38,6 +39,18 @@ struct PolarStationNativeTab: Codable, Equatable, Sendable {
     var visualPaneIDs: [String]
     var splitRatios: [Double]? = nil
     var folded: Bool? = nil
+
+    var visibleOrder: [String] {
+        visualPaneIDs.filter { id in panes.contains { $0.id == id && $0.hidden != true } }
+    }
+
+    func cycleTarget(_ direction: PolarTmuxFocusCycleDirection) -> String? {
+        let visible = panes.filter { $0.hidden != true }
+        guard mode == .focus, visible.count > 1,
+              let index = visible.firstIndex(where: { $0.id == mainPaneID }) else { return nil }
+        let step = direction == .previous ? visible.count - 1 : 1
+        return visible[(index + step) % visible.count].id
+    }
 
     /// Stable shortcut numbering follows canonical Pane order, not the
     /// Focus-only visual slot order that changes when MAIN is promoted.
@@ -92,6 +105,7 @@ public enum PolarTmuxFocusCycleDirection: Equatable, Sendable {
 /// projection fields that must not rebuild or rebind running TUI content.
 struct PolarStationNativePhysicalTreeSignature: Equatable {
     struct Pane: Equatable {
+        let hidden: Bool
         let id: String
         let executionTargetID: String?
         let tmuxSessionID: String?
@@ -389,7 +403,7 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
                     visualPaneIDs: tab.visualPaneIDs,
                     panes: tab.panes.map { pane in
                         PolarStationNativePhysicalTreeSignature.Pane(
-                            id: pane.id,
+                            hidden: pane.hidden == true, id: pane.id,
                             executionTargetID: pane.executionTargetID,
                             tmuxSessionID: pane.tmuxSessionID,
                             source: pane.source,
@@ -468,21 +482,12 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
     mutating func placeColumbus(_ sessions: [SessionRowProjectionV1.Identity], original: PolarStationNativeTab,
                                 batch: Bool, reserved: Int) throws {
         guard !sessions.isEmpty else { return }
-        let tabID = original.id
-        if !batch, let id = sessions.first {
-            let ordered = [original] + self.tabs.filter { $0.id != tabID }
-            if let pane = ordered.flatMap(\.panes).first(where: { $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID }) {
-                try self.apply(.activatePane(pane.id))
-            } else if original.panes.count + reserved < 9 {
-                try self.apply(.addSessions(tabID: tabID, sessions: sessions))
-                if let pane = self.tabs.first(where: { $0.id == tabID })?.panes.last {
-                    try self.apply(.activatePane(pane.id))
-                }
-            } else {
-                let id = UUID().uuidString.lowercased()
-                try self.apply(.addTab(id: id, title: "Columbus"))
-                try self.apply(.addSessions(tabID: id, sessions: sessions))
+        if !batch {
+            guard sessions.count == 1, selectedTabID == original.id else {
+                throw PolarStationNativeWorkspaceError.workspaceChanged
             }
+            // Direct open and preview have exactly the same Tab-local admission.
+            _ = try focusColumbusResult(sessions[0], replacing: nil, reserved: reserved)
         } else {
             var first: String?
             for start in stride(from: 0, to: sessions.count, by: 9) {
@@ -493,6 +498,23 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
             }
             if let first { try self.apply(.selectTab(first)) }
         }
+    }
+
+    // Stage the ordinary transfer and its source selection in a single edit.
+    mutating func moveFromPaneMenu(_ paneID: String, from source: String, to target: String,
+                                   active: String?, replacement: String?) throws {
+        guard source != target, let destination = tabs.first(where: { $0.id == target })
+        else { throw PolarStationNativeWorkspaceError.invalidBinding }
+        try apply(.movePane(paneID: paneID, fromTabID: source, toTabID: target, toIndex: destination.panes.count))
+        selectedTabID = source
+        let preferred = active == paneID ? replacement : active
+        let visible = selectedTab?.panes.filter { $0.hidden != true } ?? []
+        selectedPaneID = visible.first { $0.id == preferred }?.id ?? visible.first?.id
+        if let i = tabIndex(source), tabs[i].mode == .focus, let selectedPaneID,
+           active == paneID, selectedPaneID == replacement {
+            try promoteFocusPane(selectedPaneID, in: i)
+        }
+        try validateNativeLayout()
     }
 
     mutating func apply(
@@ -619,6 +641,25 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
             else { throw PolarStationNativeWorkspaceError.invalidStructure }
             let tab = tabs.remove(at: fromIndex)
             tabs.insert(tab, at: toIndex)
+        case let .setPaneHidden(tabID, paneID, hidden):
+            guard let location = paneLocation(paneID), tabs[location.tab].id == tabID else {
+                throw PolarStationNativeWorkspaceError.invalidBinding
+            }
+            let index = location.tab
+            guard (tabs[index].panes[location.pane].hidden == true) != hidden else { return }
+            let rows = StationPaneChoice.project(tab: tabID, panes: tabs[index].panes.map {
+                .init(id: $0.id, target: $0.executionTargetID, session: $0.tmuxSessionID,
+                      thread: nil, content: $0.content, hidden: $0.hidden == true)
+            })
+            guard let row = rows.first(where: { $0.id == paneID }), row.canToggle else {
+                throw PolarStationNativeWorkspaceError.invalidBinding
+            }
+            tabs[index].panes[location.pane].hidden = hidden ? true : nil
+            tabs[index].splitRatios = nil
+            if hidden {
+                if selectedTabID == tabID && selectedPaneID == paneID { selectedPaneID = row.replacement }
+                if tabs[index].mainPaneID == paneID { tabs[index].mainPaneID = row.replacement }
+            }
         case let .reorderPane(tabID, paneID, toIndex):
             guard let tabIndex = tabIndex(tabID),
                   let fromIndex = tabs[tabIndex].panes.firstIndex(
@@ -658,7 +699,8 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
                 guard try !panePlacement([], in: tabs[targetIndex], unbound: 1).full else { throw PolarStationNativeWorkspaceError.invalidBinding }
                 existing = nil
             }
-            let pane = tabs[sourceIndex].panes.remove(at: paneIndex)
+            var pane = tabs[sourceIndex].panes.remove(at: paneIndex)
+            pane.hidden = nil
             repairSelectionAfterRemoval(
                 removedPaneID: paneID,
                 tabIndex: sourceIndex,
@@ -669,6 +711,9 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
             if let existing {
                 selectedTabID = toTabID
                 selectedPaneID = existing
+                if let i = tabs[targetIndex].panes.firstIndex(where: { $0.id == existing }) {
+                    tabs[targetIndex].panes[i].hidden = nil
+                }
                 break
             }
             tabs[targetIndex].panes.insert(pane, at: toIndex)
@@ -702,35 +747,20 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
         case let .selectPane(id):
             guard let location = paneLocation(id)
             else { throw PolarStationNativeWorkspaceError.invalidBinding }
+            tabs[location.tab].panes[location.pane].hidden = nil
             selectedTabID = tabs[location.tab].id
             selectedPaneID = id
         case let .activatePane(id):
             guard let location = paneLocation(id)
             else { throw PolarStationNativeWorkspaceError.invalidBinding }
+            tabs[location.tab].panes[location.pane].hidden = nil
             selectedTabID = tabs[location.tab].id
             selectedPaneID = id
             tabs[location.tab].mode = .focus
             try promoteFocusPane(id, in: location.tab)
         case let .cycleFocus(direction):
             guard let index = tabIndex(selectedTabID),
-                  tabs[index].mode == .focus,
-                  tabs[index].panes.count > 1,
-                  let mainPaneID = tabs[index].mainPaneID,
-                  let canonicalIndex = tabs[index].panes.firstIndex(
-                      where: { $0.id == mainPaneID }
-                  )
-            else { return }
-            let targetIndex: Int
-            switch direction {
-            case .previous:
-                targetIndex = canonicalIndex == 0
-                    ? tabs[index].panes.count - 1
-                    : canonicalIndex - 1
-            case .next:
-                targetIndex = (canonicalIndex + 1)
-                    % tabs[index].panes.count
-            }
-            let targetPaneID = tabs[index].panes[targetIndex].id
+                  let targetPaneID = tabs[index].cycleTarget(direction) else { return }
             try promoteFocusPane(targetPaneID, in: index)
             selectedPaneID = targetPaneID
         case let .replaceContent(paneID, content):
@@ -930,15 +960,23 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
     }
 
     func singleWindowTerminalPresentation(
-        residentPaneIDs: Set<String>, selectedTabID: String? = nil
+        residentPaneIDs: Set<String>, selectedTabID: String? = nil, terminalsAvailable: Bool = true
     ) -> Self {
         var presentation = self
         if let selectedTabID, tabs.contains(where: { $0.id == selectedTabID }) {
             if selectedTabID != self.selectedTabID { presentation.selectedPaneID = nil }
             presentation.selectedTabID = selectedTabID
         }
-        var hidden = Set<String>()
-        for placements in sharedTerminalPlacements {
+        var hidden = Set(tabs.flatMap(\.panes).filter { $0.hidden == true }.map(\.id))
+        // Without a selected backend, terminal views cannot be created yet.
+        // Reuse the processless placeholder for empty projections. Content
+        // views remain available and no tab membership changes on disk.
+        if !terminalsAvailable {
+            hidden.formUnion(tabs.flatMap(\.panes).filter { $0.content == nil }.map(\.id))
+        }
+        for group in sharedTerminalPlacements {
+            let placements = group.filter { !hidden.contains($0.pane.id) }
+            guard !placements.isEmpty else { continue }
             let owner = placements.first { $0.tabID == presentation.selectedTabID }
                 ?? placements.first { residentPaneIDs.contains($0.pane.id) }
                 ?? placements[0]
@@ -1021,6 +1059,17 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
     private mutating func normalizeVisualBindings() {
         for index in tabs.indices {
             let canonical = tabs[index].panes.map(\.id)
+            // A removal or a move may leave only hidden siblings behind.
+            if !canonical.isEmpty && tabs[index].panes.allSatisfy({ $0.hidden == true }) {
+                tabs[index].panes[0].hidden = nil
+            }
+            let visible = tabs[index].panes.filter { $0.hidden != true }.map(\.id)
+            if tabs[index].id == selectedTabID, let selectedPaneID, !visible.contains(selectedPaneID) {
+                self.selectedPaneID = visible.first
+            }
+            if let main = tabs[index].mainPaneID, !visible.contains(main) {
+                tabs[index].mainPaneID = visible.first
+            }
             switch tabs[index].mode {
             case .monitor:
                 tabs[index].mainPaneID = nil
@@ -1139,6 +1188,14 @@ private struct RuntimeSessionKey: Hashable {
 }
 
 extension PolarStationNativePane {
+    func shouldCloseCodexPane(_ runtime: [PolarTmuxSessionKey: PolarTmuxSessionProjection]) -> Bool {
+        guard source == nil, let key = runtimeSessionKey,
+              key.tmuxSessionID.hasPrefix("station-session-"),
+              let session = runtime[.init(executionTarget: key.executionTargetID, tmuxSessionID: key.tmuxSessionID)],
+              session.closeCodexPanes == true else { return false }
+        return session.lifecycle == .ended || session.lifecycle == .unavailable
+    }
+
     var runtimeSessionIdentity: SessionRowProjectionV1.Identity? {
         guard let key = runtimeSessionKey else { return nil }
         return .init(executionTargetID: key.executionTargetID, tmuxSessionID: key.tmuxSessionID)
@@ -1161,7 +1218,6 @@ struct PolarStationNativeWorkspaceCatalog: Codable, Equatable, Sendable {
     var openWorkspaceIDs: [String]? = nil
     // Native startup routing only; never serialized into the layout document.
     var legacySettingsScopes:[String:Bool]=[:]
-    var settingsMigrationPerformed=false
 
     enum CodingKeys: String, CodingKey {
         case revision = "catalog_revision"
@@ -1221,34 +1277,6 @@ struct PolarStationNativeWorkspaceCatalog: Codable, Equatable, Sendable {
             }
         }
         return counts
-    }
-
-    mutating func retireLegacySettings() throws {
-        var changed=false
-        for index in workspaces.indices {
-            let original=workspaces[index]
-            for tab in original.tabs {
-                let legacy=tab.panes.filter {$0.content?.kind == .localDiagnostics || $0.content?.kind == .remoteHosts}
-                guard !legacy.isEmpty else {continue}
-                if tab.id == original.selectedTabID,legacySettingsScopes[original.id] == nil {
-                    legacySettingsScopes[original.id]=legacy[0].content?.kind == .remoteHosts
-                }
-                if legacy.count == tab.panes.count,workspaces[index].tabs.count>1 {
-                    try workspaces[index].apply(.deleteTab(tabID:tab.id,replacementTabID:nil))
-                } else {
-                    for pane in legacy {try workspaces[index].apply(.removePane(pane.id))}
-                }
-                changed=true
-            }
-            if workspaces[index] != original {
-                workspaces[index].structureFingerprint=workspaces[index].structureSnapshot().structureFingerprint
-            }
-        }
-        if changed {
-            try requireRevisionCapacity(if:true)
-            revision+=1
-            settingsMigrationPerformed=true
-        }
     }
 
     mutating func replaceSelected(
@@ -1403,26 +1431,17 @@ struct PolarStationNativeWorkspacePersistence {
         }
     }
 
-    private struct Envelope: Codable {
-        let schemaVersion: UInt32
-        let catalogRevision: UInt64
-        let selectedWorkspaceID: String
-        let workspaces: [PolarStationNativeWorkspace]
-        var archivedWorkspaceIDs: [String]? = nil
-        var openWorkspaceIDs: [String]? = nil
-
-        enum CodingKeys: String, CodingKey {
-            case schemaVersion = "schema_version"
-            case catalogRevision = "catalog_revision"
-            case selectedWorkspaceID = "selected_workspace_id"
-            case workspaces
-            case archivedWorkspaceIDs = "archived_workspace_ids"
-            case openWorkspaceIDs = "open_workspace_ids"
+    private struct StartupHints: Decodable {
+        struct Scope: Decodable {
+            let workspace_id: String
+            let remote: Bool
         }
+        let legacy_settings: [Scope]?
     }
 
     static let schemaVersion: UInt32 = 2
     let url: URL
+    private let file = StationLayoutFile()
 
     static func applicationDefault() throws -> Self {
         guard let root = FileManager.default.urls(
@@ -1437,121 +1456,48 @@ struct PolarStationNativeWorkspacePersistence {
         return Self(url: canonicalURL)
     }
 
-    func load(migrateSettings:Bool=true) throws -> PolarStationNativeWorkspaceCatalog? {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
-        let data = try Data(contentsOf: url)
+    func load() throws -> PolarStationNativeWorkspaceCatalog? {
+        guard let data = try file.read(at: url) else { return nil }
         let decoder = JSONDecoder()
-        let version = try decoder.decode(
-            VersionEnvelope.self,
-            from: data
-        ).schemaVersion
+        let version = try decoder.decode(VersionEnvelope.self, from: data).schemaVersion
         guard version == 1 || version == Self.schemaVersion else {
             throw PolarStationNativeWorkspacePersistenceError.unsupportedSchema(version)
         }
-        let envelope = try decoder.decode(Envelope.self, from: data)
-        var catalog = PolarStationNativeWorkspaceCatalog(
-            revision: envelope.catalogRevision, selectedWorkspaceID: envelope.selectedWorkspaceID,
-            workspaces: envelope.workspaces, archivedWorkspaceIDs: envelope.archivedWorkspaceIDs, openWorkspaceIDs: envelope.openWorkspaceIDs
-        )
-        if !catalog.workspaces.contains(where: { $0.id == catalog.selectedWorkspaceID && !(catalog.archivedWorkspaceIDs ?? []).contains($0.id) }),
-           let first = catalog.workspaces.first(where: { !(catalog.archivedWorkspaceIDs ?? []).contains($0.id) }) {
-            catalog.selectedWorkspaceID = first.id
-        }
-        if migrateSettings {
-            try catalog.retireLegacySettings()
-            // Only a cold load lacks the original PTY. Never prune a save read-back.
-            var repaired = false
-            for index in catalog.workspaces.indices {
-                let orphaned = catalog.workspaces[index].tabs.flatMap(\.panes).filter { $0.content?.kind == .toolSetup }
-                for pane in orphaned { try catalog.workspaces[index].apply(.removePane(pane.id)) }
-                if !orphaned.isEmpty {
-                    catalog.workspaces[index].structureFingerprint = catalog.workspaces[index].structureSnapshot().structureFingerprint
-                    repaired=true
-                }
-                if try catalog.workspaces[index].normalizeSessionPanes() { repaired = true }
-            }
-            if repaired {
-                guard catalog.revision < UInt64.max else { throw PolarStationNativeWorkspaceError.invalidStructure }
-                catalog.revision += 1
-                catalog.settingsMigrationPerformed = true
-            }
+        var catalog = try decoder.decode(PolarStationNativeWorkspaceCatalog.self, from: data)
+        for scope in try decoder.decode(StartupHints.self, from: data).legacy_settings ?? [] {
+            catalog.legacySettingsScopes[scope.workspace_id] = scope.remote
         }
         try catalog.validate()
         return catalog
     }
 
-    func save(_ catalog: PolarStationNativeWorkspaceCatalog) throws {
-        try catalog.validate()
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        let data = try JSONEncoder().encode(Envelope(
-            schemaVersion: Self.schemaVersion,
-            catalogRevision: catalog.revision,
-            selectedWorkspaceID: catalog.selectedWorkspaceID,
-            workspaces: catalog.workspaces, archivedWorkspaceIDs: catalog.archivedWorkspaceIDs, openWorkspaceIDs: catalog.openWorkspaceIDs
-        ))
-        try data.write(to: url, options: .atomic)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: url.path
-        )
-        guard let readBack = try load(migrateSettings:false),
-              Self.persistenceEquivalent(readBack, catalog)
-        else {
-            throw PolarStationNativeWorkspacePersistenceError
-                .readBackMismatch
+    // A receipt contains only the changed Workspaces. It is never decoded as
+    // a complete on-disk catalog or run through cold-start migration.
+    func edit(_ request: Data) throws -> PolarStationNativeWorkspaceCatalog {
+        let response = try file.edit(request, at: url)
+        do {
+            return try JSONDecoder().decode(PolarStationNativeWorkspaceCatalog.self, from: response)
+        } catch {
+            throw PolarStationNativeWorkspacePersistenceError.readBackMismatch
         }
     }
 
-    private static func persistenceEquivalent(
-        _ left: PolarStationNativeWorkspaceCatalog,
-        _ right: PolarStationNativeWorkspaceCatalog
-    ) -> Bool {
-        persistenceProjection(left) == persistenceProjection(right)
-    }
 
-    private static func persistenceProjection(
-        _ source: PolarStationNativeWorkspaceCatalog
-    ) -> PolarStationNativeWorkspaceCatalog {
-        var projected = source
-        projected.legacySettingsScopes=[:]
-        projected.settingsMigrationPerformed=false
-        for workspaceIndex in projected.workspaces.indices {
-            for tabIndex in projected.workspaces[workspaceIndex].tabs.indices {
-                for paneIndex in projected.workspaces[workspaceIndex]
-                    .tabs[tabIndex].panes.indices
-                {
-                    // Only compare the fields encoded by PolarStationNativePane.CodingKeys.
-                    var pane = projected.workspaces[workspaceIndex].tabs[tabIndex].panes[paneIndex]
-                    pane.transportStatus = .offline
-                    pane.fileOrigin = nil
-                    projected.workspaces[workspaceIndex].tabs[tabIndex].panes[paneIndex] = pane
-                }
-            }
-        }
-        return projected
-    }
 }
 
 enum PolarStationNativeWorkspacePersistenceError: LocalizedError, Equatable {
     case applicationSupportUnavailable
-    case unsupportedSchema(UInt32)
     case readBackMismatch
+    case unsupportedSchema(UInt32)
 
     var errorDescription: String? {
         switch self {
+        case .readBackMismatch:
+            return "The saved workspace layout did not match the requested change. Polar Station kept the current window layout."
         case .applicationSupportUnavailable:
             return "Polar Station could not locate the Application Support folder for the workspace layout."
         case .unsupportedSchema(let version):
             return "Polar Station cannot read workspace layout version \(version)."
-        case .readBackMismatch:
-            return "The saved workspace layout did not match the requested change. Polar Station kept the current window layout."
         }
     }
 }
@@ -1566,6 +1512,7 @@ enum PolarStationNativeWorkspaceMutation: Equatable {
     case deleteTab(tabID: String, replacementTabID: String?)
     case reorderTab(tabID: String, toIndex: Int)
     case tabGroup(NativeTabGroupOperation, tabID: String?, placement: NativeTabGroupPlacement? = nil)
+    case setPaneHidden(tabID: String, paneID: String, hidden: Bool)
     case reorderPane(tabID: String, paneID: String, toIndex: Int)
     case movePane(
         paneID: String,
@@ -1589,6 +1536,50 @@ enum PolarStationNativeWorkspaceMutation: Equatable {
         paneID: String,
         focusCreated: Bool = false
     )
+}
+
+extension ControlCenterIntentOperationV1 {
+    var requiresNativeWorkspaceMutation: Bool {
+        nativeWorkspaceArgumentBytes != nil
+    }
+
+    // Queue entries already include the enum's fixed storage. Count its variable
+    // arguments here, including local operations forbidden on the Host wire.
+    var nativeWorkspaceArgumentBytes: Int? {
+        switch self {
+        case let .invokeConfirmedAction(actionID, confirmationID)
+            where ["workspace.restore", "workspace.archive", "workspace.unarchive"].contains(actionID):
+            return actionID.utf8.count + confirmationID.utf8.count
+        case .setManagedTerminalFontSize:
+            return 0
+        case let .createWorkspace(value), let .selectWorkspace(value),
+             let .renameWorkspace(value), let .deleteWorkspace(value),
+             let .selectTab(value), let .reorderTab(value, _), let .toggleDisplayMode(value),
+             let .selectPane(value), let .activatePane(value), let .removePane(value):
+            return value.utf8.count
+        case let .addTab(title, tabID):
+            return title.utf8.count + (tabID?.utf8.count ?? 0)
+        case let .renameTab(tabID, value), let .reorderPane(tabID, value, _),
+             let .setPaneHidden(tabID, value, _):
+            return tabID.utf8.count + value.utf8.count
+        case let .deleteTab(tabID, confirmationID, replacement):
+            return tabID.utf8.count + confirmationID.utf8.count + (replacement?.utf8.count ?? 0)
+        case let .nativeTabGroup(_, tabID, placement):
+            return (tabID?.utf8.count ?? 0) + (placement?.neighbor.utf8.count ?? 0)
+        case let .movePane(paneID, from, to, _):
+            return paneID.utf8.count + from.utf8.count + to.utf8.count
+        case let .toggleSessionAssignment(identity, tabID, paneID):
+            let session = identity.executionTargetID.utf8.count + identity.tmuxSessionID.utf8.count
+            return session + (tabID?.utf8.count ?? 0) + (paneID?.utf8.count ?? 0)
+        case let .addSessionAssignments(tabID, sessions):
+            return sessions.reduce(tabID.utf8.count) { bytes, identity in
+                bytes + MemoryLayout<SessionRowProjectionV1.Identity>.stride
+                    + identity.executionTargetID.utf8.count + identity.tmuxSessionID.utf8.count
+            }
+        default:
+            return nil
+        }
+    }
 }
 
 extension PolarStationNativeWorkspace {
@@ -1618,6 +1609,8 @@ extension PolarStationNativeWorkspace {
                 tabID: tabID,
                 replacementTabID: replacementTabID
             )
+        case let .setPaneHidden(tabID, paneID, hidden):
+            return .setPaneHidden(tabID: tabID, paneID: paneID, hidden: hidden)
         case let .nativeTabGroup(operation, tabID, placement):
             return .tabGroup(operation, tabID: tabID, placement: placement)
         case let .reorderTab(tabID, toIndex):
@@ -1675,7 +1668,7 @@ enum PolarStationNativeWorkspaceError: Error, Equatable, LocalizedError {
     case sessionDestinationFull
     var errorDescription: String? {
         switch self {
-        case .columbusTabFull: "This tab is full. Double-click to open the session."
+        case .columbusTabFull: "This Tab is full. Free a Pane or choose another Tab."
         case .workspaceChanged: "The selected Workspace changed. Choose the Session again."
         case .sessionDestinationUnavailable: "The Tab that opened Add Session is unavailable."
         case .sessionDestinationFull: "The original Tab has insufficient room for the selected Sessions."
@@ -1691,6 +1684,8 @@ enum PolarStationNativeWorkspaceError: Error, Equatable, LocalizedError {
 }
 
 struct NativeWorkspaceOperationLog {
+    // Admission metadata only. Operation messages never include the payload.
+    var payloadBytes = 0
     let operation: String
     let workspaceID: String?
     var tabID: String? = nil

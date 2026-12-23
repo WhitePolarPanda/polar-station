@@ -63,6 +63,7 @@ pub enum SessionEditorRequestV1 {
     ResumeSelected { execution_target_id: String, operation_id: String, selections: Vec<RecoverySelectionV1> },
     ReadRecoveryReceipt { execution_target_id: String, operation_id: String },
     SessionsVisible,
+    BeginSshStartup {},
     ListSshAliases,
     ListSshSetups,
     NoteSshSetup { setup_id: String, phase: SshSetupPhaseV1 },
@@ -77,6 +78,7 @@ pub enum SessionEditorRequestV1 {
     },
     SaveFidoHandle { identity: polar_ssh::DeviceKey },
     RestoreFidoHandle,
+    LockPivCard { identity: polar_ssh::DeviceKey },
     ReleaseSshKey { identity: polar_ssh::DeviceKey },
     InspectTools { execution_target_id:String },
     DiscoverSshHostKey { destination: String, route_profile: crate::SshRouteProfileV1 },
@@ -134,7 +136,7 @@ impl SessionEditorRequestV1 {
     pub fn ssh_probe_timeout(source: Option<polar_ssh::AgentSource>, jump: bool) -> std::time::Duration {
         use polar_ssh::AgentSource;
         let base = match source {
-            Some(AgentSource::PasswordFido2) => 120,
+            Some(AgentSource::PasswordFido2 | AgentSource::Piv) => 120,
             Some(_) => 45,
             None => 15,
         };
@@ -151,10 +153,11 @@ impl SessionEditorRequestV1 {
                 // Two password dialogs, device PIN, touch and encrypted storage.
                 HardwareKeySource::PasswordFido2 => 240,
                 HardwareKeySource::PrivateFido2 => 105,
+                HardwareKeySource::Piv => 150,
                 _ => return None,
             },
             Self::SaveFidoHandle { .. } | Self::RestoreFidoHandle => 180,
-            Self::ReleaseSshKey { identity } if identity.source == AgentSource::PasswordFido2 => 90,
+            Self::ReleaseSshKey { identity } if matches!(identity.source, AgentSource::PasswordFido2 | AgentSource::Piv) => 90,
             Self::DiscoverSshHostKey { route_profile, .. } if route_profile.0.uses_jump_hosts() =>
                 Self::ssh_probe_timeout(None, true).as_secs() + 5,
             Self::ProbeSshDestination { identity, route_profile, .. } =>
@@ -172,7 +175,7 @@ impl SessionEditorRequestV1 {
             Self::InstallReplacementSshKey { .. } | Self::RevokePreviousSshKey { .. } | Self::InspectSshConfiguration { .. } => false,
             Self::ListRecoverable { .. } | Self::ReadRecoveryReceipt { .. } => true,
             Self::ResumeSelected { .. } | Self::UpgradeHistory { .. } => false,
-            Self::SessionsVisible | Self::NoteSshSetup { .. } | Self::ListSshSetups | Self::ReleaseSshKey { .. } | Self::PrepareDeviceKey { .. } | Self::ReadCreatedHardwareKey { .. } | Self::PrepareHardwareKey { .. } | Self::ListSshKeys { .. } | Self::SetCreationYolo { .. } | Self::PrepareTools { .. } | Self::EnsureLocalCodex { .. } | Self::DiscoverSshHostKey { .. } | Self::ProbeSshDestination { .. } | Self::ApplySshHost { .. } | Self::PrepareSshLogin { .. } | Self::SaveCodexTemplate { .. } => false,
+            Self::BeginSshStartup {} | Self::SessionsVisible | Self::NoteSshSetup { .. } | Self::ListSshSetups | Self::LockPivCard { .. } | Self::ReleaseSshKey { .. } | Self::PrepareDeviceKey { .. } | Self::ReadCreatedHardwareKey { .. } | Self::PrepareHardwareKey { .. } | Self::ListSshKeys { .. } | Self::SetCreationYolo { .. } | Self::PrepareTools { .. } | Self::EnsureLocalCodex { .. } | Self::DiscoverSshHostKey { .. } | Self::ProbeSshDestination { .. } | Self::ApplySshHost { .. } | Self::PrepareSshLogin { .. } | Self::SaveCodexTemplate { .. } => false,
             Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases | Self::InspectTools { .. } | Self::CheckEndpoint { .. } | Self::HistoryDetail { .. }
             | Self::History { .. } | Self::ReadRunProfiles { .. } | Self::ReadRunCatalog { .. } | Self::ListCodexTemplates
             | Self::LaunchContext { .. }
@@ -212,7 +215,7 @@ impl SessionEditorRequestV1 {
             }
             Self::PrepareTools { execution_target_id,tmux,codex,codex_service,claude,claude_login,.. } => { if (!codex && !tmux && !claude) || (*codex_service && !codex) || (*claude_login && !claude) {return Err(ProtocolValidationError::InvalidControlCenterCommand)} execution_target_id },
             Self::InspectTools { execution_target_id } => execution_target_id,
-            Self::SessionsVisible | Self::ListSshSetups | Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases => return Ok(()),
+            Self::BeginSshStartup {} | Self::SessionsVisible | Self::ListSshSetups | Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases => return Ok(()),
             Self::PrepareDeviceKey { tpm_key } => return if tpm_key.as_ref().is_none_or(|key| key.kind.source() == polar_ssh::HardwareKeySource::Tpm && key.valid_name()) {
                 Ok(())
             } else {
@@ -226,6 +229,9 @@ impl SessionEditorRequestV1 {
             Self::NoteSshSetup { setup_id, .. } => return crate::validate_stable_identifier(setup_id,"SSH setup"),
             Self::RestoreFidoHandle => return Ok(()),
             Self::SaveFidoHandle { identity } => return if identity.validate() && identity.source == polar_ssh::AgentSource::PasswordFido2 && !identity.wait_for_unlock {
+                Ok(())
+            } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
+            Self::LockPivCard { identity } => return if identity.validate() && identity.source == polar_ssh::AgentSource::Piv {
                 Ok(())
             } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
             Self::ReleaseSshKey { identity } => return if identity.validate() && (identity.wait_for_unlock || identity.source == polar_ssh::AgentSource::PasswordFido2) { Ok(()) } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
@@ -396,6 +402,11 @@ pub const CODEX_RESTART_DEFERRED_MESSAGE: &str =
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum SessionToolStateV1 { Available, Missing, Unavailable }
+
+/// Advisory state is independent of whether terminal creation is possible.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum TmuxSetupV1 { Ready, NeedsSetup, PendingSwitch }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupAuthenticationV1 {
@@ -417,6 +428,8 @@ pub struct SessionSetupChecksV1 {
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct SessionTargetToolsV1 {
+ #[serde(default,skip_serializing_if="Option::is_none")]
+ pub tmux_setup: Option<TmuxSetupV1>,
  #[serde(default,skip_serializing_if="is_false")]
  pub native_setup:bool,
  pub execution_target_id:String, pub tmux:SessionToolStateV1, pub codex:SessionToolStateV1, pub codex_control_enabled:bool,
@@ -433,7 +446,9 @@ pub enum SessionEditorResultV1 {
     RecoverablePage { items: Vec<RecoveryCandidateV1>, next_cursor: Option<String> },
     RecoveryReceipt { operation_id: String, items: Vec<RecoveryItemResultV1> },
     Tools { tools:Vec<SessionTargetToolsV1> },
+    SshCardLocked,
     SshKeyReleased,
+    SshStartupNoted,
     SshAuthorizationChanged,
     SshConfiguration { summary: polar_ssh::SshConfigurationSummary },
     SessionsVisibilityNoted,
@@ -576,7 +591,7 @@ impl SessionEditorResultV1 {
                 crate::validate_stable_identifier(operation_id, "operation ID")
             }
             Self::History { .. } | Self::HistoryDetail { .. } | Self::RunProfiles { .. } | Self::RunCatalog { .. } | Self::CreationYolo { .. }
-            | Self::SessionsVisibilityNoted | Self::SshSetupNoted | Self::SshKeyReleased | Self::SshAuthorizationChanged | Self::EndpointReady | Self::EndpointLoginRequired => Ok(()),
+            | Self::SessionsVisibilityNoted | Self::SshSetupNoted | Self::SshStartupNoted | Self::SshCardLocked | Self::SshKeyReleased | Self::SshAuthorizationChanged | Self::EndpointReady | Self::EndpointLoginRequired => Ok(()),
             Self::LaunchContext { directory, .. } | Self::Directory { directory } => {
                 crate::validate_stable_identifier(
                     &directory.execution_target_id,

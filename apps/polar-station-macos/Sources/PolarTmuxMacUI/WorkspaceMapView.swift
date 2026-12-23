@@ -81,6 +81,7 @@ public struct NativePaneLayoutView: Equatable, Sendable {
     public let executionTargetID: String?
     public let tmuxSessionID: String?
     public let content: StationPaneContentV1?
+    public let hidden: Bool
     public let originalAgentID: String?
     public let placement: TabPanePlacement
 
@@ -90,12 +91,14 @@ public struct NativePaneLayoutView: Equatable, Sendable {
         tmuxSessionID: String?,
         content: StationPaneContentV1? = nil,
         originalAgentID: String? = nil,
+        hidden: Bool = false,
         placement: TabPanePlacement
     ) {
         self.paneID = paneID
         self.executionTargetID = executionTargetID
         self.tmuxSessionID = tmuxSessionID
         self.content = content
+        self.hidden = hidden
         self.originalAgentID = originalAgentID
         self.placement = placement
     }
@@ -126,6 +129,13 @@ public struct NativeTabLayoutView: Equatable, Sendable {
         self.mainPaneID = mainPaneID
         self.panes = panes
         self.folded = folded
+    }
+
+    // visualPaneIDs only describes the tiles that Ghostty lays out.
+    // Restore controls need the saved placements, in their original order.
+    func hiddenChoices(in rows: [String: StationPaneChoice]?) -> [StationPaneChoice] {
+        guard let rows else { return [] }
+        return panes.compactMap { $0.hidden ? rows[$0.paneID] : nil }
     }
 }
 
@@ -168,6 +178,7 @@ public struct NativeWorkspaceLayoutView: Equatable, Sendable {
     public let otherOpenSessionTabs: [SessionRowProjectionV1.Identity: String]
     public let tabs: [NativeTabLayoutView]
     public let foldedTabsExpanded: Bool
+    fileprivate let tabIndices: [String: Int]
     public let tabNumbers: [String: Int]
 
     public var showsFoldedTabs: Bool {
@@ -196,6 +207,7 @@ public struct NativeWorkspaceLayoutView: Equatable, Sendable {
         self.otherOpenSessionTabs = otherOpenSessionTabs
         self.otherOpenSessionLocations = otherOpenSessionLocations
         self.tabs = tabs
+        self.tabIndices = Dictionary(uniqueKeysWithValues: tabs.indices.map { (tabs[$0].tabID, $0) })
         self.foldedTabsExpanded = foldedTabsExpanded
         let numbers = nativeTabNumbers(folded: tabs.map(\.folded),
             expanded: foldedTabsExpanded || tabs.contains { $0.tabID == selectedTabID && $0.folded })
@@ -205,31 +217,72 @@ public struct NativeWorkspaceLayoutView: Equatable, Sendable {
     }
 
     public func tab(_ tabID: String) -> NativeTabLayoutView? {
-        tabs.first { $0.tabID == tabID }
+        tabIndices[tabID].map { tabs[$0] }
+    }
+}
+
+/// One consumer per mounted map. Cached tabs contain presentation values only.
+public final class WorkspaceMapRows {
+    let reader = StationWorkspaceRows()
+    var layout: NativeWorkspaceLayoutView?
+    var bindings = [(String, [StationPaneChoice.Binding])]()
+    var projected = [String: WorkspaceTabProjectionV1]()
+    public init() {}
+    public func close() {
+        reader.close()
+        layout = nil
+        bindings = []
+        projected = [:]
+    }
+    func choices(_ native: NativeWorkspaceLayoutView?, source: StationWorkspaceSource?)
+        -> [String: [String: StationPaneChoice]] {
+        if layout != native {
+            let previous = layout
+            layout = native
+            if let native, let previous, native.workspaceID == previous.workspaceID {
+                // A fold, rename or focus change does not invalidate sibling cards.
+                let selectedPaneChanged = previous.selectedPaneID != native.selectedPaneID
+                projected = projected.filter { id, _ in
+                    guard let tab = native.tab(id), previous.tab(id) == tab else { return false }
+                    if tab.folded && previous.showsFoldedTabs != native.showsFoldedTabs { return false }
+                    if (previous.selectedTabID == id) != (native.selectedTabID == id) { return false }
+                    if selectedPaneChanged && tab.panes.contains(where: {
+                        $0.paneID == previous.selectedPaneID || $0.paneID == native.selectedPaneID
+                    }) { return false }
+                    return true
+                }
+            } else {
+                projected.removeAll()
+            }
+            if previous?.tabs != native?.tabs || previous?.showsFoldedTabs != native?.showsFoldedTabs {
+                bindings = (native?.tabs ?? []).compactMap { tab in
+                    guard !tab.folded || native?.showsFoldedTabs == true else { return nil }
+                    return (tab.tabID, tab.panes.map {
+                        StationPaneChoice.Binding(id: $0.paneID, target: $0.executionTargetID,
+                            session: $0.tmuxSessionID, thread: $0.originalAgentID, content: $0.content, hidden: $0.hidden)
+                    })
+                }
+            }
+        }
+        let result = reader.read(bindings, source: source)
+        for id in reader.changed { projected[id] = nil }
+        return result
     }
 }
 
 public enum NativeWorkspaceLayoutProjection {
     public static func tabs(
         nativeView: NativeWorkspaceLayoutView?,
-        sessions: [SessionRowProjectionV1],
-        liveSessions: [PolarTmuxSessionProjection] = []
+        choices: [String: [String: StationPaneChoice]] = [:],
+        liveRuntime: [PolarTmuxSessionKey: PolarTmuxSessionProjection] = [:],
+        cache: WorkspaceMapRows? = nil
     ) -> [WorkspaceTabProjectionV1] {
-        let liveRuntime = Dictionary(
-            uniqueKeysWithValues: liveSessions.map { ($0.key, $0) }
-        )
         guard let nativeView else { return [] }
-        let sessionRows = Dictionary(
-            uniqueKeysWithValues: sessions.map {
-                (SessionRowProjectionV1.Identity(
-                    executionTargetID: $0.identity.executionTargetID,
-                    tmuxSessionID: $0.identity.tmuxSessionID
-                ), $0)
-            }
-        )
         return nativeView.tabs.map { nativeTab in
+            if liveRuntime.isEmpty, let existing = cache?.projected[nativeTab.tabID] { return existing }
+            let visible = !nativeTab.folded || nativeView.showsFoldedTabs
             let panesByID = Dictionary(
-                uniqueKeysWithValues: nativeTab.panes.map {
+                uniqueKeysWithValues: (visible ? nativeTab.panes : []).map {
                     ($0.paneID, $0)
                 }
             )
@@ -245,38 +298,19 @@ public enum NativeWorkspaceLayoutProjection {
                             transportStatus: .offline, selected: nativeView.selectedPaneID == nativePane.paneID)
                     }
                     guard let target = nativePane.executionTargetID, let session = nativePane.tmuxSessionID else { return nil }
-                    let identity = SessionRowProjectionV1.Identity(
-                        executionTargetID: target,
-                        tmuxSessionID: session
-                    )
-                    let row = sessionRows[identity]
-                    let runtime = liveRuntime[PolarTmuxSessionKey(
-                        executionTarget: target,
-                        tmuxSessionID: session
-                    )]
-                    return WorkspacePaneProjectionV1(
-                        id: nativePane.paneID,
-                        executionTargetID: target,
-                        tmuxSessionID: session,
-                        targetLabel: row?.targetLabel
-                            ?? target,
-                        targetKind: row?.section == .remote ? .ssh : .local,
-                        sessionName: runtime?.displayName ?? row?.displayName
-                            ?? session,
-                        transportStatus: runtime.map {
-                            transportStatus($0.lifecycle)
-                        } ?? row?.transportStatus ?? .recovering,
-                        sessionPresence: runtime.map {
-                            $0.lifecycle == .ended ? .ended : $0.lifecycle == .ready ? .present : .unknown
-                        } ?? .unknown,
+                    let row = choices[nativeTab.tabID]?[paneID]
+                    let pane = WorkspacePaneProjectionV1(
+                        id: nativePane.paneID, executionTargetID: target, tmuxSessionID: session,
+                        targetLabel: row?.host ?? target,
+                        targetKind: row?.remote == true ? .ssh : .local,
+                        sessionName: row?.sessionName ?? session,
+                        transportStatus: row?.status ?? .recovering,
                         selected: nativeView.selectedPaneID == nativePane.paneID,
-                        attention: runtime?.attention ?? SessionAttentionProjectionV1(
-                            executionTargetID: target,
-                            tmuxSessionID: session
-                        )
+                        attention: SessionAttentionProjectionV1(executionTargetID: target, tmuxSessionID: session)
                     )
+                    return applyingRuntime(to: pane, from: liveRuntime)
                 }
-            return WorkspaceTabProjectionV1(
+            let result = WorkspaceTabProjectionV1(
                 id: nativeTab.tabID,
                 title: nativeTab.title,
                 selected: nativeView.selectedTabID == nativeTab.tabID,
@@ -286,33 +320,29 @@ public enum NativeWorkspaceLayoutProjection {
                 deleteAction: nativeDeleteAction(tabID: nativeTab.tabID),
                 panes: panes
             )
+            if liveRuntime.isEmpty { cache?.projected[nativeTab.tabID] = result }
+            return result
         }
     }
 
-    private static func overlay(
-        _ pane: WorkspacePaneProjectionV1,
-        with runtime: [PolarTmuxSessionKey: PolarTmuxSessionProjection]
+    // The MainActor can publish a Session update after the Rust reader has already
+    // drained its change. Never store this overlay in the structural tab cache.
+    static func applyingRuntime(
+        to pane: WorkspacePaneProjectionV1,
+        from sessions: [PolarTmuxSessionKey: PolarTmuxSessionProjection]
     ) -> WorkspacePaneProjectionV1 {
-        guard pane.content == nil, let target = pane.executionTargetID, let sessionID = pane.tmuxSessionID else { return pane }
-        let key = PolarTmuxSessionKey(executionTarget: target, tmuxSessionID: sessionID)
-        guard let session = runtime[key] else { return pane }
+        guard !sessions.isEmpty, let target = pane.executionTargetID, let session = pane.tmuxSessionID,
+              let runtime = sessions[.init(executionTarget: target, tmuxSessionID: session)] else { return pane }
         return WorkspacePaneProjectionV1(
-            id: pane.id,
-            executionTargetID: pane.executionTargetID,
-            tmuxSessionID: pane.tmuxSessionID,
-            targetLabel: pane.targetLabel,
-            targetKind: pane.targetKind,
-            sessionName: session.displayName,
-            transportStatus: transportStatus(session.lifecycle),
-            selected: pane.selected,
-            attention: session.attention ?? SessionAttentionProjectionV1(
-                executionTargetID: target,
-                tmuxSessionID: sessionID
-            )
+            id: pane.id, executionTargetID: target, tmuxSessionID: session, targetLabel: pane.targetLabel,
+            targetKind: pane.targetKind, sessionName: runtime.displayName,
+            transportStatus: transportStatus(runtime.lifecycle),
+            sessionPresence: runtime.lifecycle == .ended ? .ended : runtime.lifecycle == .ready ? .present : .unknown,
+            selected: pane.selected, attention: runtime.attention ?? pane.attention
         )
     }
 
-    private static func transportStatus(
+    public static func transportStatus(
         _ lifecycle: PolarTmuxSessionLifecycle
     ) -> SessionRowProjectionV1.TransportStatus {
         switch lifecycle {
@@ -432,12 +462,13 @@ public enum TabCardLayoutPolicy {
         guard !tab.panes.isEmpty else { return [:] }
         if let nativeView {
             let paneIDs = Set(tab.panes.map(\.id))
-            let nativeIDs = Set(nativeView.panes.map(\.paneID))
+            let visible = nativeView.panes.filter { !$0.hidden }
+            let nativeIDs = Set(visible.map(\.paneID))
             if paneIDs == nativeIDs,
-               nativeView.panes.count == tab.panes.count
+               visible.count == tab.panes.count
             {
                 return Dictionary(
-                    uniqueKeysWithValues: nativeView.panes.map {
+                    uniqueKeysWithValues: visible.map {
                         ($0.paneID, $0.placement)
                     }
                 )
@@ -539,21 +570,99 @@ public enum TabCardLayoutPolicy {
     }
 }
 
-private struct WorkspaceMapCardFrames: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
+// The workspace is bounded. Keep the same card hosts as the viewport moves
+// and as a window crosses a column breakpoint.
+private struct WorkspaceMapGrid: Layout {
+    let columns: Int
+    private let gap: CGFloat = 12
 
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    private func arrange(width: CGFloat, views: Subviews, origin: CGPoint?) -> CGFloat {
+        let cell = max(0, (width - gap * CGFloat(columns - 1)) / CGFloat(columns))
+        let proposal = ProposedViewSize(width: cell, height: nil)
+        var y: CGFloat = 0
+        for start in stride(from: 0, to: views.count, by: columns) {
+            if start > 0 { y += gap }
+            var height: CGFloat = 0
+            for i in start..<min(start + columns, views.count) {
+                if let origin {
+                    views[i].place(at: CGPoint(x: origin.x + CGFloat(i - start) * (cell + gap),
+                                               y: origin.y + y), anchor: .topLeading, proposal: proposal)
+                }
+                height = max(height, views[i].sizeThatFits(proposal).height)
+            }
+            y += height
+        }
+        return y
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 320
+        return CGSize(width: width, height: arrange(width: width, views: subviews, origin: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        _ = arrange(width: bounds.width, views: subviews, origin: bounds.origin)
+    }
+}
+
+// Scroll offsets and card frames are inputs to explicit fold actions only.
+// Publishing them to SwiftUI invalidated the entire map during scrolling.
+private final class MapGeometry {
+    var rows: Range<CGFloat> = 0..<0
+    var frames: [String: CGRect] = [:]
+}
+
+private struct TabActionsButton: NSViewRepresentable {
+    let rename: () -> Void
+    let deleteTitle: String?
+    let canDelete: Bool
+    let delete: () -> Void
+
+    final class Button: NSButton {
+        var actions: TabActionsButton?
+        @objc func openMenu() {
+            guard let actions else { return }
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.addItem(withTitle: "Rename…", action: #selector(renameTab), keyEquivalent: "").target = self
+            if let title = actions.deleteTitle {
+                let item = menu.addItem(withTitle: title, action: #selector(deleteTab), keyEquivalent: "")
+                item.target = self
+                item.isEnabled = actions.canDelete
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY), in: self)
+        }
+        @objc func renameTab() { actions?.rename() }
+        @objc func deleteTab() { actions?.delete() }
+    }
+
+    func makeNSView(context: Context) -> Button {
+        let button = Button(frame: .zero)
+        button.isBordered = false
+        button.title = ""
+        button.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Tab actions")
+        button.setAccessibilityLabel("Tab actions")
+        button.toolTip = "Tab actions"
+        button.target = button
+        button.action = #selector(Button.openMenu)
+        return button
+    }
+
+    func updateNSView(_ button: Button, context: Context) {
+        button.actions = self
+        button.isEnabled = context.environment.isEnabled
     }
 }
 
 public struct WorkspaceMapView: View {
     public let controlRevision: UInt64
     public let nativeView: NativeWorkspaceLayoutView?
-    public let sessions: [SessionRowProjectionV1]
-    public let liveSessions: [PolarTmuxSessionProjection]
     public let emitIntent: @MainActor (ControlCenterIntentV1) -> Void
 
+    private let liveRuntime: [PolarTmuxSessionKey: PolarTmuxSessionProjection]
+    private let renderedTabs: [WorkspaceTabProjectionV1]
+    private let ordinary: [WorkspaceTabProjectionV1]
+    private let folded: [WorkspaceTabProjectionV1]
     private let choices: [String: [String: StationPaneChoice]]
     private let expanded: Bool
     private let readOnly: Bool
@@ -561,9 +670,10 @@ public struct WorkspaceMapView: View {
     private let restartCodex: (@MainActor (SessionRowProjectionV1.Identity) -> Void)?
     @State private var mapID = UUID()
     @State private var columnsThatFit = 1
-    @State private var scrollPosition = ScrollPosition()
-    @State private var visibleRows: Range<CGFloat> = 0..<0
-    @State private var cardFrames: [String: CGRect] = [:]
+    @State private var localScrollPosition = ScrollPosition()
+    private let sharedScrollPosition: Binding<ScrollPosition>?
+    private var position: Binding<ScrollPosition> { sharedScrollPosition ?? $localScrollPosition }
+    @State private var geometry = MapGeometry()
     @State private var foldScrollAnchor: FoldScrollAnchor?
 
     private struct FoldScrollAnchor {
@@ -585,30 +695,28 @@ public struct WorkspaceMapView: View {
     public init(
         controlRevision: UInt64,
         nativeView: NativeWorkspaceLayoutView? = nil,
-        sessions: [SessionRowProjectionV1] = [],
-        agents: [AgentSessionCatalogRowV1] = [],
-        liveSessions: [PolarTmuxSessionProjection] = [],
+        source: StationWorkspaceSource? = nil,
+        rows: WorkspaceMapRows = .init(),
+        liveRuntime: [PolarTmuxSessionKey: PolarTmuxSessionProjection] = [:],
         draftBindings: [String: String]? = nil,
         expanded: Bool = false,
         readOnly: Bool = false,
+        scrollPosition: Binding<ScrollPosition>? = nil,
         restartCodex: (@MainActor (SessionRowProjectionV1.Identity) -> Void)? = nil,
         emitIntent: @escaping @MainActor (ControlCenterIntentV1) -> Void
     ) {
         self.controlRevision = controlRevision
         self.nativeView = nativeView
-        self.sessions = sessions
-        var choices: [String: [String: StationPaneChoice]] = [:]
-        for tab in nativeView?.tabs ?? [] {
-            let projected = StationPaneChoice.project(tab: tab.tabID, panes: tab.panes.map {
-                .init(id: $0.paneID, target: $0.executionTargetID, session: $0.tmuxSessionID,
-                      thread: $0.originalAgentID, content: $0.content)
-            }, sessions: sessions, agents: agents)
-            choices[tab.tabID] = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
-        }
+        let choices = rows.choices(nativeView, source: source)
         self.choices = choices
-        self.liveSessions = liveSessions
+        self.liveRuntime = liveRuntime
+        let tabs = NativeWorkspaceLayoutProjection.tabs(nativeView: nativeView, choices: choices, cache: rows)
+        self.renderedTabs = tabs
+        self.ordinary = tabs.filter { nativeView?.tab($0.id)?.folded != true }
+        self.folded = tabs.filter { nativeView?.tab($0.id)?.folded == true }
         self.expanded = expanded
         self.readOnly = readOnly
+        self.sharedScrollPosition = scrollPosition
         self.draftBindings = draftBindings
         self.restartCodex = restartCodex
         self.emitIntent = emitIntent
@@ -617,9 +725,8 @@ public struct WorkspaceMapView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                tabGrid(renderedTabs.filter { nativeView?.tab($0.id)?.folded != true })
+                tabGrid(ordinary)
                 if let nativeView {
-                    let folded = renderedTabs.filter { nativeView.tab($0.id)?.folded == true }
                     if !folded.isEmpty {
                         Button {
                             changeFoldGroup(tabID: nil)
@@ -637,17 +744,16 @@ public struct WorkspaceMapView: View {
             .padding(12)
             .coordinateSpace(name: mapID)
         }
-        .scrollPosition($scrollPosition)
+        .scrollPosition(position)
         .onScrollGeometryChange(for: Range<CGFloat>.self) { geometry in
             let top = geometry.contentOffset.y
             return top..<(top + geometry.containerSize.height)
         } action: { _, rows in
-            visibleRows = rows
+            self.geometry.rows = rows
         }
         .onScrollPhaseChange { _, phase in
             if phase == .interacting { foldScrollAnchor = nil }
         }
-        .onPreferenceChange(WorkspaceMapCardFrames.self, perform: updateCardFrames)
         .onGeometryChange(for: Int.self) { geometry in
             // The ScrollView content owns two 12-point insets.
             max(1, Int((geometry.size.width - 24 + 12) / (320 + 12)))
@@ -676,13 +782,14 @@ public struct WorkspaceMapView: View {
                 emitIntent: emitIntent
             )
         }
-        .onChange(of: nativeView?.selectedTabID) { selectedTabID in
+        .onChange(of: nativeView?.selectedTabID) { _, selectedTabID in
             if let pane = summaryPane,
                !renderedTabs.contains(where: { $0.id == selectedTabID && $0.panes.contains(where: { $0.id == pane.id }) }) {
                 summaryPane = nil
             }
         }
         .onChange(of: nativeView) { previous, current in
+            if previous?.workspaceID != current?.workspaceID { foldScrollAnchor = nil }
             // A Tab switch can expose a different MAIN without changing it.
             // Preserve the summary just opened in that Tab; an actual MAIN
             // change within the same Tab still dismisses the old summary.
@@ -721,12 +828,7 @@ public struct WorkspaceMapView: View {
     }
 
     private func tabGrid(_ tabs: [WorkspaceTabProjectionV1]) -> some View {
-        LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 12, alignment: .topLeading),
-                           count: columnCount),
-            alignment: .leading,
-            spacing: 12
-        ) {
+        WorkspaceMapGrid(columns: columnCount) {
             ForEach(tabs) { tab in
                 tabCard(tab)
                     .disabled(readOnly)
@@ -739,19 +841,21 @@ public struct WorkspaceMapView: View {
     @ViewBuilder
     private func measureCard(_ id: String) -> some View {
         if !readOnly && draftBindings == nil {
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: WorkspaceMapCardFrames.self,
-                    value: [id: proxy.frame(in: .named(mapID))]
-                )
-            }
-            .allowsHitTesting(false)
+            Color.clear
+                .allowsHitTesting(false)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(mapID)) } action: { frame in
+                    geometry.frames[id] = frame
+                    restoreAnchor(id, frame: frame)
+                }
+                .onDisappear { geometry.frames.removeValue(forKey: id) }
         }
     }
 
     private func changeFoldGroup(tabID: String?) {
         guard let nativeView else { return }
         let wasFolded = tabID.flatMap { nativeView.tab($0)?.folded }
+        let cardFrames = geometry.frames
+        let visibleRows = geometry.rows
         let origin = cardFrames[tabID ?? foldedHeadingID]?.minY ?? visibleRows.lowerBound
         let nearest = nativeView.tabs.compactMap { tab -> (id: String, top: CGFloat)? in
             guard tab.tabID != tabID,
@@ -774,9 +878,8 @@ public struct WorkspaceMapView: View {
         emit(.nativeTabGroup(operation, tabID: tabID))
     }
 
-    private func updateCardFrames(_ frames: [String: CGRect]) {
-        cardFrames = frames
-        guard let anchor = foldScrollAnchor, let nativeView else { return }
+    private func restoreAnchor(_ id: String, frame: CGRect) {
+        guard let anchor = foldScrollAnchor, anchor.cardID == id, let nativeView else { return }
         guard nativeView.workspaceID == anchor.workspaceID else {
             foldScrollAnchor = nil
             return
@@ -784,33 +887,27 @@ public struct WorkspaceMapView: View {
         let folded = anchor.tabID.flatMap { nativeView.tab($0)?.folded } ?? nativeView.showsFoldedTabs
         guard folded == anchor.folded else { return }
         foldScrollAnchor = nil
-        guard let frame = frames[anchor.cardID] else { return }
         let target = max(0, frame.minY - anchor.viewportOffset)
-        guard abs(target - visibleRows.lowerBound) > 0.5 else { return }
-        scrollPosition.scrollTo(y: target)
+        guard abs(target - geometry.rows.lowerBound) > 0.5 else { return }
+        position.wrappedValue.scrollTo(y: target)
     }
 
     private var columnCount: Int {
         draftBindings == nil && !expanded ? 1 : min(columnsThatFit, max(1, nativeView?.tabs.count ?? 0))
     }
 
-    private var renderedTabs: [WorkspaceTabProjectionV1] {
-        NativeWorkspaceLayoutProjection.tabs(
-            nativeView: nativeView,
-            sessions: sessions,
-            liveSessions: liveSessions
-        )
+    private func renderedTab(_ id: String) -> WorkspaceTabProjectionV1? {
+        nativeView?.tabIndices[id].map { renderedTabs[$0] }
     }
 
     private func tabCard(
         _ tab: WorkspaceTabProjectionV1
     ) -> some View {
         let nativeTab = nativeView?.tab(tab.id)
+        let hidden = nativeTab?.hiddenChoices(in: choices[tab.id]) ?? []
         let displayMode = nativeTab?.displayMode ?? tab.displayMode
         let acceptsPane: (PaneTabMoveDragPayload) -> Bool = { payload in
-            guard payload.mapID == mapID, let source = renderedTabs.first(where: {
-                      $0.id == payload.sourceTabID
-                  }),
+            guard payload.mapID == mapID, let source = renderedTab(payload.sourceTabID),
                   source.panes.contains(where: {
                       $0.id == payload.paneID
                   })
@@ -854,14 +951,14 @@ public struct WorkspaceMapView: View {
                     }
                 }
 
-                Text("\(tab.panes.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                if let index = renderedTabs.firstIndex(where: { $0.id == tab.id }) {
+                Text(hidden.isEmpty ? "\(tab.panes.count)" : "\(tab.panes.count) / \(tab.panes.count + hidden.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if let index = nativeView?.tabIndices[tab.id] {
                     Button { emit(.reorderTab(tabID: tab.id, toIndex: index - 1)) } label: { Image(systemName: "arrow.up") }
                         .buttonStyle(.borderless).disabled(index == 0).accessibilityLabel("Move Up").help("Move Up")
                     Button { emit(.reorderTab(tabID: tab.id, toIndex: index + 1)) } label: { Image(systemName: "arrow.down") }
                         .buttonStyle(.borderless).disabled(index + 1 == renderedTabs.count).accessibilityLabel("Move Down").help("Move Down")
                 }
-                if draftBindings == nil, let nativeTab, let nativeView {
+                if draftBindings == nil, let nativeTab {
                     let label = nativeTab.folded ? "Restore Tab" : "Move to Folded"
                     Button {
                         changeFoldGroup(tabID: tab.id)
@@ -869,19 +966,18 @@ public struct WorkspaceMapView: View {
                         Image(systemName: nativeTab.folded ? "tray.and.arrow.up" : "tray.and.arrow.down")
                     }
                     .buttonStyle(.borderless)
-                    .disabled(!nativeTab.folded && nativeView.tabs.filter { !$0.folded }.count < 2)
+                    .disabled(!nativeTab.folded && ordinary.count < 2)
                     .accessibilityLabel(label)
                     .help(label)
                 }
-                Menu {
-                    Button("Rename…") { startRename(tab) }
-                    if draftBindings == nil, let action = tab.deleteAction {
-                        Button(action.label, role: .destructive) {
-                            if let id = action.confirmation?.id { emit(.deleteTab(tabID: tab.id, confirmationID: id)) }
-                        }.disabled(!action.enabled)
+                TabActionsButton(rename: { startRename(tab) },
+                                 deleteTitle: draftBindings == nil ? tab.deleteAction?.label : nil,
+                                 canDelete: tab.deleteAction?.enabled == true) {
+                    if let id = tab.deleteAction?.confirmation?.id {
+                        emit(.deleteTab(tabID: tab.id, confirmationID: id))
                     }
-                } label: { Image(systemName: "ellipsis").frame(width: 28, height: 28) }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Tab actions").help("Tab actions")
+                }
+                .frame(width: 28, height: 28)
             }
             .padding(.horizontal, 1)
             .frame(
@@ -915,6 +1011,20 @@ public struct WorkspaceMapView: View {
                 .clipped()
             } else {
                 projectedGeometry(for: tab, nativeView: nativeTab)
+                if !hidden.isEmpty {
+                    Divider()
+                    ForEach(hidden, id: \.id) { choice in
+                        HStack(spacing: 6) {
+                            Text("Hidden").font(.caption).foregroundStyle(.secondary)
+                            Text(String(choice.number)).monospacedDigit()
+                            if let image = choice.image { Image(nsImage: image) }
+                            Text(choice.title).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            if let host = choice.host { Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            visibilityButton(choice)
+                        }.help(choice.label)
+                    }
+                }
             }
         }
         .padding(11)
@@ -958,11 +1068,11 @@ public struct WorkspaceMapView: View {
                     onDrop: { _, _ in },
                     horizontalTabOrder: columnCount > 1,
                     canAcceptTab: { payload in
-                        payload.mapID == mapID && payload.workspaceID == nativeView?.workspaceID && payload.tabID != tab.id && renderedTabs.contains(where: { $0.id == payload.tabID })
+                        payload.mapID == mapID && payload.workspaceID == nativeView?.workspaceID && payload.tabID != tab.id && nativeView?.tabIndices[payload.tabID] != nil
                     },
                     onTabDrop: { payload, after in
-                        guard let index = renderedTabs.firstIndex(where: { $0.id == tab.id }) else { return }
-                        let source = renderedTabs.firstIndex(where: { $0.id == payload.tabID }) ?? index
+                        guard let index = nativeView?.tabIndices[tab.id] else { return }
+                        let source = nativeView?.tabIndices[payload.tabID] ?? index
                         let insertion = index + (after ? 1 : 0)
                         emit(.reorderTab(tabID: payload.tabID, toIndex: insertion - (source < insertion ? 1 : 0)))
                     }
@@ -996,9 +1106,7 @@ public struct WorkspaceMapView: View {
                 .disabled(!deleteAction.enabled)
             }
             Divider()
-            if let tabIndex = renderedTabs.firstIndex(
-                where: { $0.id == tab.id }
-            ) {
+            if let tabIndex = nativeView?.tabIndices[tab.id] {
                 Button("Move Tab Earlier") {
                     emit(.reorderTab(
                         tabID: tab.id,
@@ -1018,6 +1126,17 @@ public struct WorkspaceMapView: View {
         }
     }
 
+    private func visibilityButton(_ choice: StationPaneChoice) -> some View {
+        Button {
+            emit(.setPaneHidden(tabID: choice.tab, paneID: choice.id, hidden: !choice.hidden))
+        } label: {
+            Image(systemName: choice.hidden ? "eye.slash" : "eye").frame(width: 24, height: 22)
+        }
+        .buttonStyle(.borderless).disabled(!choice.canToggle || readOnly || draftBindings != nil)
+        .accessibilityLabel(choice.visibilityLabel + " " + choice.label)
+        .help(choice.visibilityLabel + " · " + choice.label)
+    }
+
     private func projectedGeometry(
         for tab: WorkspaceTabProjectionV1,
         nativeView: NativeTabLayoutView?
@@ -1031,7 +1150,16 @@ public struct WorkspaceMapView: View {
         ) {
             ForEach(tab.panes) { pane in
                 if let placement = placements[pane.id] {
-                    paneTile(pane, in: tab)
+                    paneTile(NativeWorkspaceLayoutProjection.applyingRuntime(to: pane, from: liveRuntime), in: tab)
+                        .overlay {
+                            if draftBindings == nil, !readOnly, let choice = choices[tab.id]?[pane.id],
+                               hoveredPaneID == pane.id || focusedPaneID == pane.id {
+                                visibilityButton(choice)
+                                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
+                                    .padding(3).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                                    .onHover { if $0 { hoveredPaneID = pane.id } }
+                            }
+                        }
                         .layoutValue(
                             key: PanePlacementLayoutValueKey.self,
                             value: placement
@@ -1163,7 +1291,7 @@ public struct WorkspaceMapView: View {
                     visualFrame: geometry.frame(in: .global),
                     canAccept: { payload in
                         guard payload.mapID == mapID, payload.paneID != pane.id,
-                              let source = renderedTabs.first(where: { $0.id == payload.sourceTabID })
+                              let source = renderedTab(payload.sourceTabID)
                         else { return false }
                         return source.panes.contains { $0.id == payload.paneID }
                     },
@@ -1187,9 +1315,8 @@ public struct WorkspaceMapView: View {
             if draftBindings == nil {
                 if !readOnly, let restartCodex, let clicked = nativeView?.tab(tab.id)?.panes.first(where: { $0.paneID == pane.id }),
                    clicked.content == nil, let target = clicked.executionTargetID, let session = clicked.tmuxSessionID,
-                   let row = sessions.first(where: { $0.identity.executionTargetID == target && $0.identity.tmuxSessionID == session }),
-                   row.canRestartCodex == true {
-                    Button("Restart Codex…") { restartCodex(row.identity) }
+                   choices[tab.id]?[pane.id]?.canRestart == true {
+                    Button("Restart Codex…") { restartCodex(.init(executionTargetID: target, tmuxSessionID: session)) }
                 }
                 Button(role: .destructive) {
                     emit(.removePane(paneID: pane.id))

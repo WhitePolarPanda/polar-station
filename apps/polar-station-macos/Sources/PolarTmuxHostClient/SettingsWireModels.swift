@@ -206,12 +206,48 @@ public struct ColumbusPromptProjection: Codable, Equatable, Sendable {
     public let default_instruction: String
     public let output_schema: PolarTmuxJSONValue
 }
+public enum AppearancePatchV1: Encodable, Equatable, Sendable {
+    case layoutMapWidth(UInt16?)
+    case theme(ThemeSettingsV1)
+    case chatSendMode(ChatSendModeV1)
+    case lgpCache(ChatCachePolicy)
+    case controls(width: UInt16?, scale: UInt16, delivery: TerminalDeliveryModeV1)
+
+    private enum Keys: String, CodingKey { case field, value }
+    private enum Controls: String, CodingKey {
+        case width = "layout_map_width", scale = "interface_text_scale_percent", delivery = "terminal_delivery_mode"
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: Keys.self)
+        switch self {
+        case .layoutMapWidth(let width):
+            try container.encode("layout_map_width", forKey: .field)
+            try container.encode(width, forKey: .value)
+        case .theme(let theme):
+            try container.encode("theme", forKey: .field)
+            try container.encode(theme, forKey: .value)
+        case .chatSendMode(let mode):
+            try container.encode("chat_send_mode", forKey: .field)
+            try container.encode(mode, forKey: .value)
+        case .lgpCache(let cache):
+            try container.encode("lgp_cache", forKey: .field)
+            try container.encode(cache, forKey: .value)
+        case .controls(let width, let scale, let delivery):
+            try container.encode("controls", forKey: .field)
+            var values = container.nestedContainer(keyedBy: Controls.self, forKey: .value)
+            try values.encode(width, forKey: .width)
+            try values.encode(scale, forKey: .scale)
+            try values.encode(delivery, forKey: .delivery)
+        }
+    }
+}
+
 public enum SettingsCommandV1: Encodable, Equatable, Sendable {
     case getColumbusPrompt
     case updateColumbusPrompt(String?)
     case getProjection
     case previewTmuxStatusBar(PolarTmuxPaneContentBinding, workspaceName: String?)
-    case updateAppearance(AppearanceSettingsV1)
+    case patchAppearance(AppearancePatchV1)
     case updateAttention(AttentionSettingsV1)
     case updateMonitoring(MonitoringSettingsV1)
     case updateSessionSummary(SessionSummarySettingsV1)
@@ -219,7 +255,7 @@ public enum SettingsCommandV1: Encodable, Equatable, Sendable {
     case testSessionSummaryProvider(SessionSummarySettingsV1)
     case getCodexNotifyStatus(executionTargetID: String)
     enum CodingKeys: String, CodingKey {
-        case kind, value, instruction
+        case kind, value, instruction, patch
         case executionTargetID = "execution_target_id"
         case workspaceSessions = "workspace_sessions"
         case tmuxPreview = "tmux_preview"
@@ -238,7 +274,7 @@ public enum SettingsCommandV1: Encodable, Equatable, Sendable {
             try c.encode("get_projection", forKey: .kind)
             try c.encode(binding, forKey: .tmuxPreview)
             try c.encodeIfPresent(workspaceName, forKey: .workspaceName)
-        case .updateAppearance(let value): try c.encode("update_appearance", forKey: .kind); try c.encode(value, forKey: .value)
+        case .patchAppearance(let patch): try c.encode("patch_appearance", forKey: .kind); try c.encode(patch, forKey: .patch)
         case .updateAttention(let value): try c.encode("update_attention", forKey: .kind); try c.encode(value, forKey: .value)
         case .updateMonitoring(let value): try c.encode("update_monitoring", forKey: .kind); try c.encode(value, forKey: .value)
         case .updateSessionSummary(let value): try c.encode("update_session_summary", forKey: .kind); try c.encode(value, forKey: .value)

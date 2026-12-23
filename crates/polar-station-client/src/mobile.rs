@@ -48,9 +48,11 @@ pub fn message_blocks(source: &str) -> Vec<serde_json::Value> {
 }
 
 pub mod cache;
+pub mod files;
 pub use crate::pairing_frames;
 pub mod routes;
 pub mod runtime;
+pub use crate::keyboard;
 pub mod reader;
 pub mod terminal_cache;
 
@@ -205,7 +207,11 @@ pub struct MobileConnection {
     detail: Option<MobileSessionLocatorV1>,
     history_token: Option<Uuid>,
     history_scope: Option<String>,
+    keyboard_update: Option<Value>,
+    keyboard_subscribed: bool,
     conversation_dirty: bool,
+    feed: runtime::feeds::Attached,
+    probe_deadline: Option<tokio::time::Instant>,
     unusable: bool,
     host_node_id: String,
 }
@@ -394,7 +400,11 @@ impl MobileConnection {
                 detail: None,
                 history_token: None,
                 history_scope: None,
+                keyboard_update: None,
+                keyboard_subscribed: false,
                 conversation_dirty: false,
+                feed: Default::default(),
+                probe_deadline: None,
                 unusable: false,
                 host_node_id: profile.host.host_node_id.clone(),
             }, timings))
@@ -412,6 +422,24 @@ impl MobileConnection {
         .await
     }
 
+    // Read the reply through the existing stream consumer. A probe must never
+    // steal an output frame, keyboard update or grant revocation.
+    async fn probe_path(&mut self) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        self.probe_deadline = Some(deadline);
+        tokio::time::timeout_at(deadline, self.wire.send(Message::Ping(Vec::new()))).await??;
+        Ok(())
+    }
+
+    async fn next_frame(&mut self) -> Result<Message> {
+        let frame = match self.probe_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, self.wire.next()).await?,
+            None => self.wire.next().await,
+        };
+        self.probe_deadline = None;
+        Ok(frame.context("Station disconnected")??)
+    }
+
     pub async fn open_terminal(&mut self, params: Value) -> Result<Value> {
         self.retire_terminal("subscription_replaced");
         let locator: MobileSessionLocatorV1 = serde_json::from_value(params["locator"].clone())?;
@@ -423,7 +451,8 @@ impl MobileConnection {
             ensure!(details["capabilities"]["terminal"] == true, "The original Pane is unavailable");
         }
         let mut size: polar_station_protocol::TerminalSizeV1 = serde_json::from_value(params["size"].clone())?;
-        let result = self.call(MOBILE_TERMINAL_OPEN_METHOD, json!({"size":size})).await?;
+        let mut result = self.call(MOBILE_TERMINAL_OPEN_METHOD, json!({"size":size})).await?;
+        result["keyboard_subscribed"] = json!(self.keyboard_subscribed);
         size.columns = serde_json::from_value(result["columns"].clone())?;
         size.rows = serde_json::from_value(result["rows"].clone())?;
         let id = result["subscription_id"].as_u64().context("Station terminal subscription missing")?;
@@ -461,20 +490,22 @@ impl MobileConnection {
     // Only a receive. The short local wait leaves the same connection available
     // to user actions without emitting a network poll or keeping a second socket.
     pub async fn terminal_next(&mut self) -> Result<Value> {
+        if let Some(update) = self.keyboard_update.take() { return Ok(update); }
         let Some(output) = self.terminal_output() else {
             return Ok(json!({"closed":true,"reason":"terminal_retired"}));
         };
         if let Some(value) = output.pop() { return Ok(value); }
-        let received = timeout(Duration::from_millis(250), self.wire.next()).await;
+        let received = timeout(Duration::from_millis(250), self.next_frame()).await;
         let frame = match received {
             Err(_) => return Ok(Value::Null),
-            Ok(frame) => frame.context("Station disconnected")??,
+            Ok(frame) => frame?,
         };
         match frame {
             Message::Binary(packet) => {
                 self.accept_terminal_output(&packet).await?;
                 Ok(output.pop().unwrap_or(Value::Null))
             }
+            Message::Text(text) if self.receive_keyboard(&text) => Ok(self.keyboard_update.take().unwrap()),
             Message::Text(text) if Self::conversation_changed(&text) => Ok(Value::Null),
             Message::Text(text) if Self::retired(&text).is_some() => {
                 self.retire_terminal(Self::retired(&text).unwrap_or("terminal_retired"));
@@ -489,6 +520,14 @@ impl MobileConnection {
         }
     }
 
+    fn receive_keyboard(&mut self, text: &str) -> bool {
+        if !text.contains("keyboard.changed") { return false; }
+        let Ok(mut v) = serde_json::from_str::<Value>(text) else { return false };
+        if v["version"] != MOBILE_VERSION || v["kind"] != "keyboard.changed" { return false; }
+        self.keyboard_update = Some(json!({"keyboard_pack":v["pack"].take()}));
+        true
+    }
+
     fn conversation_changed(text: &str) -> bool {
         serde_json::from_str::<Value>(text).is_ok_and(|v| v["version"] == MOBILE_VERSION && v["kind"] == "conversation.changed")
     }
@@ -496,10 +535,11 @@ impl MobileConnection {
     /// Wait locally on the detail socket. The timeout releases it for other detail operations.
     pub async fn conversation_next(&mut self) -> Result<Value> {
         if std::mem::take(&mut self.conversation_dirty) { return Ok(Value::Bool(true)); }
-        let Ok(frame) = timeout(Duration::from_millis(350), self.wire.next()).await else {
+        let Ok(frame) = timeout(Duration::from_millis(350), self.next_frame()).await else {
             return Ok(Value::Bool(false));
         };
-        match frame.context("Station disconnected")?? {
+        match frame? {
+            Message::Text(text) if self.receive_keyboard(&text) => return Ok(Value::Bool(false)),
             Message::Text(text) if Self::conversation_changed(&text) => return Ok(Value::Bool(true)),
             Message::Text(text) if Self::retired(&text).is_some() => self.retire_terminal(Self::retired(&text).unwrap_or("terminal_retired")),
             Message::Binary(packet) => self.accept_terminal_output(&packet).await?,
@@ -572,11 +612,12 @@ impl MobileConnection {
         let reply = timeout(CONNECT_TIMEOUT, async {
             self.wire.send(Message::Binary(request)).await?;
             loop {
-                match self.wire.next().await.context("Station disconnected")?? {
+                match self.next_frame().await? {
                     Message::Binary(packet) if packet.first() == Some(&terminal_wire::TERMINAL_OUTPUT) => {
                         self.accept_terminal_output(&packet).await?;
                     }
                     Message::Binary(packet) => return Ok::<_, anyhow::Error>(packet),
+                    Message::Text(text) if self.receive_keyboard(&text) => {},
                     Message::Text(text) if Self::conversation_changed(&text) => self.conversation_dirty = true,
                     Message::Text(text) if Self::retired(&text).is_some() => self.retire_terminal(Self::retired(&text).unwrap_or("terminal_retired")),
                     Message::Ping(bytes) => self.wire.send(Message::Pong(bytes)).await?,
@@ -692,6 +733,12 @@ impl MobileConnection {
             return Ok(reply);
         }
         if method == MOBILE_TERMINAL_INPUT_METHOD {
+            if let Some(chord) = params["event"]["key"].get("chord") {
+                ensure!(
+                    chord.as_str().and_then(terminal_chord).is_some(),
+                    "invalid_input: Unsupported key combination"
+                );
+            }
             if let Some(scroll) = params["event"].get("scroll") {
                 let active = self.terminal.as_ref().filter(|active| params["subscription_id"].as_u64() == Some(active.id))
                     .context("terminal_retired: The original Live subscription ended")?;
@@ -733,11 +780,13 @@ impl MobileConnection {
         let RpcReply::Catalog(mut result) = self.rpc(MOBILE_LIST_METHOD, params).await? else {
             anyhow::bail!("Expected a binary Station catalog");
         };
-        if since.is_none() && page.is_none() && result.page.next_page_cursor.is_some() {
+        // A replacement may stop at the visible window. A delta must reach
+        // its final sync cursor before any change is committed.
+        if page.is_none() && result.page.next_page_cursor.is_some() {
             let previous_count = cache.lock().expect("Station cache lock")
                 .catalog(&self.host_node_id)?.sessions.len();
             let mut seen = std::collections::BTreeSet::new();
-            while result.page.changes.len() < previous_count {
+            while since.is_some() || result.page.changes.len() < previous_count {
                 let Some(next) = result.page.next_page_cursor.take() else { break };
                 ensure!(seen.insert(next.clone()), "Invalid repeating catalog cursor");
                 let RpcReply::Catalog(next) = self.rpc(MOBILE_LIST_METHOD,
@@ -754,7 +803,12 @@ impl MobileConnection {
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> Result<RpcReply> {
-        timeout(CONNECT_TIMEOUT, async {
+        use polar_station_protocol::mobile_file_wire::{MOBILE_FILE_BROWSER_METHOD, MOBILE_FILE_METHOD, MOBILE_FILE_LIVE_METHOD, MOBILE_FILE_REFERENCE_METHOD};
+        // Resolving a remote entry may include a complete Host-side download.
+        let budget = if matches!(method, MOBILE_FILE_METHOD | MOBILE_FILE_BROWSER_METHOD | MOBILE_FILE_LIVE_METHOD | MOBILE_FILE_REFERENCE_METHOD) {
+            Duration::from_secs(30 * 60)
+        } else { CONNECT_TIMEOUT };
+        timeout(budget, async {
             let request_id = polar_identity::generation::new_uuid_v7().to_string();
             let request = serde_json::to_string(&MobileRpcRequestV1 {
                 version: MOBILE_VERSION,
@@ -768,7 +822,7 @@ impl MobileConnection {
             );
             self.wire.send(Message::Text(request)).await?;
             loop {
-                match self.wire.next().await.context("Station disconnected")?? {
+                match self.next_frame().await? {
                     Message::Binary(packet) if is_mobile_catalog_frame(&packet) => {
                         ensure!(method == MOBILE_LIST_METHOD, "Unexpected Station binary catalog");
                         let result = MobileCatalogResultV1::decode_binary(
@@ -780,6 +834,8 @@ impl MobileConnection {
                         return Ok(RpcReply::Catalog(result));
                     }
                     Message::Binary(packet) => self.accept_terminal_output(&packet).await?,
+                    Message::Text(text) if self.feed.receive(&text)? => {},
+                    Message::Text(text) if self.receive_keyboard(&text) => {},
                     Message::Text(text) if Self::conversation_changed(&text) => self.conversation_dirty = true,
                     Message::Text(text) if Self::retired(&text).is_some() => {
                         self.retire_terminal(Self::retired(&text).unwrap_or("terminal_retired"));

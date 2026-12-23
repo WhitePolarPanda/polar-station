@@ -169,7 +169,7 @@ pub fn prepare_private_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to protect local IPC directory {}", path.display()))
 }
 
-fn open_private_lock_file(path: &Path) -> Result<File> {
+pub(crate) fn open_private_lock_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

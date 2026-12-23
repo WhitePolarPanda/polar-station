@@ -10,10 +10,12 @@ crate-type = ["rlib"]
 
 [features]
 default = ["codex-control", "telegram-channel"]
-codex-control = ["dep:caseless", "dep:codex-app-server-protocol"]
+codex-control = ["dep:lru", "dep:caseless", "dep:codex-app-server-protocol"]
 telegram-channel = ["codex-control", "dep:polar-connector-runtime", "dep:polar-telegram", "dep:polar-vault"]
 
 [dependencies]
+lru = { workspace = true, optional = true }
+polar-backend-profile.workspace = true
 polar-voice-provider-openai-compatible.workspace = true
 polar-voice-profile.workspace = true
 polar-inhouse-model.workspace = true
@@ -60,6 +62,7 @@ polar-dictate = { workspace = true, features = ["runtime"] }
 polar-dictate-store-sqlite.workspace = true
 polar-transcreation.workspace = true
 polar-inhouse-contract.workspace = true
+polar-inhouse-prompt.workspace = true
 polar-inhouse-backend-adam.workspace = true
 codex-login.workspace = true
 codex-config.workspace = true

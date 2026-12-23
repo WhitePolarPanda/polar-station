@@ -60,6 +60,9 @@ mod enrollment {
     pub async fn supported_hardware_key_types(
         source: HardwareKeySource,
     ) -> io::Result<Vec<HardwareKeyType>> {
+        if source == HardwareKeySource::Piv {
+            return crate::manager::piv::enroll::supported().await;
+        }
         if source == HardwareKeySource::PrivateFido2 {
             #[cfg(target_os = "linux")]
             return crate::private_tpm::fido_types().await;
@@ -99,15 +102,16 @@ pub enum HardwareKeySource {
     Fido2,
     PrivateFido2,
     PasswordFido2,
+    Piv,
     SecureEnclave,
     StationPrivate,
 }
 
 impl HardwareKeySource {
     #[cfg(target_os = "macos")]
-    pub const LOCAL: &'static [Self] = &[Self::SecureEnclave, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Fido2];
+    pub const LOCAL: &'static [Self] = &[Self::SecureEnclave, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Piv, Self::Fido2];
     #[cfg(target_os = "linux")]
-    pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Fido2];
+    pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Piv, Self::Fido2];
     #[cfg(not(any(target_os = "linux",target_os = "macos")))]
     pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::Fido2];
 
@@ -133,6 +137,7 @@ impl HardwareKeySource {
             Self::Tpm => "TPM · this computer",
             Self::PrivateFido2 => "FIDO2 · System protection",
             Self::PasswordFido2 => "FIDO2 · Password protection",
+            Self::Piv => "PIV smart card",
             Self::Fido2 => "FIDO2 security key",
         }
     }
@@ -143,6 +148,7 @@ impl HardwareKeySource {
             Self::StationPrivate | Self::PrivateFido2 => AgentSource::StationPrivate,
             Self::Tpm => AgentSource::Tpm,
             Self::PasswordFido2 => AgentSource::PasswordFido2,
+            Self::Piv => AgentSource::Piv,
             Self::Fido2 => AgentSource::Fido2,
         }
     }
@@ -166,10 +172,18 @@ pub enum HardwareKeyType {
     Ed25519Sk,
     PrivateFidoP384,
     PasswordFidoP384,
+    Piv9aP384,
+    Piv9aP256,
+    Piv9cP384,
+    Piv9cP256,
 }
 
 impl HardwareKeyType {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
+        Self::Piv9aP384,
+        Self::Piv9aP256,
+        Self::Piv9cP384,
+        Self::Piv9cP256,
         Self::SecureEnclaveP384,
         Self::StationPrivateP384,
         Self::PrivateFidoP384,
@@ -189,6 +203,7 @@ impl HardwareKeyType {
 
     pub fn source(self) -> HardwareKeySource {
         match self {
+            Self::Piv9aP384 | Self::Piv9aP256 | Self::Piv9cP384 | Self::Piv9cP256 => HardwareKeySource::Piv,
             Self::SecureEnclaveP384 => HardwareKeySource::SecureEnclave,
             Self::StationPrivateP384 => HardwareKeySource::StationPrivate,
             Self::PasswordFidoP384 | Self::PasswordFidoP256 | Self::PasswordFidoEd25519 => HardwareKeySource::PasswordFido2,
@@ -202,6 +217,10 @@ impl HardwareKeyType {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Piv9aP384 => "9A · ECDSA P-384",
+            Self::Piv9aP256 => "9A · ECDSA P-256",
+            Self::Piv9cP384 => "9C · ECDSA P-384",
+            Self::Piv9cP256 => "9C · ECDSA P-256",
             Self::SecureEnclaveP384 | Self::StationPrivateP384 => "ECDSA P-384",
             Self::EcdsaP256 => "ECDSA P-256",
             Self::EcdsaP384 => "ECDSA P-384",
@@ -228,9 +247,13 @@ impl HardwareKeyRequest {
         "Enter 1–48 characters using letters, numbers, spaces, hyphens or underscores.";
 
     pub fn valid_name(&self) -> bool {
-        let name = self.name.trim_matches(' ');
         (!self.require_biometry || matches!(self.kind, HardwareKeyType::SecureEnclaveP384 | HardwareKeyType::StationPrivateP384))
-            && !name.is_empty()
+            && Self::valid_label(&self.name)
+    }
+
+    pub(crate) fn valid_label(name: &str) -> bool {
+        let name = name.trim_matches(' ');
+        !name.is_empty()
             && name.chars().count() <= 48
             && name
                 .chars()

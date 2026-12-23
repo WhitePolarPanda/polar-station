@@ -1473,6 +1473,8 @@ public struct AgentSessionCatalogRowV1: Codable, Equatable, Sendable, Identifiab
 }
 
 public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
+    // Local only. Never decoded from the Host.
+    public internal(set) var workspaceSource: StationWorkspaceSource?
     public let terminalAliases: [SessionTerminalAliasV1]
     public let checkSessionStructure: Bool
     public let targetToolsInspection: Bool
@@ -1676,6 +1678,7 @@ public enum ControlCenterIntentOperationV1: Equatable, Sendable {
         replacementTabID: String? = nil
     )
     case reorderTab(tabID: String, toIndex: Int)
+    case setPaneHidden(tabID: String, paneID: String, hidden: Bool)
     case nativeTabGroup(NativeTabGroupOperation, tabID: String?, placement: NativeTabGroupPlacement? = nil)
     case reorderPane(tabID: String, paneID: String, toIndex: Int)
     case movePane(
@@ -2108,7 +2111,7 @@ extension ControlCenterIntentOperationV1: Codable {
                 replacementTabID,
                 forKey: .replacementTabID
             )
-        case .nativeTabGroup:
+        case .nativeTabGroup, .setPaneHidden:
             throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath, debugDescription: "Tab group actions are local to the native Workspace"))
         case .reorderTab(let tabID, let toIndex):
             try container.encode(Kind.reorderTab, forKey: .type)

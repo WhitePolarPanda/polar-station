@@ -30,6 +30,10 @@ extern fn polar_station_desktop_terminal_read(*Handle, [*]u8, usize) usize;
 extern fn polar_station_desktop_terminal_read_revision(*Handle) u64;
 extern fn polar_station_desktop_terminal_write(*Handle, [*]const u8, usize) bool;
 extern fn polar_station_desktop_terminal_viewport(*Handle, u16, u16, u16, u16, bool) bool;
+const Reading = extern struct { footer: u16, prompt: u16, target: u16, delay_ms: u16 };
+extern fn polar_station_desktop_terminal_is_codex(*Handle) bool;
+extern fn polar_station_desktop_reading_row([*]const u32, u16) u8;
+extern fn polar_station_desktop_reading(*const [17]u8, u16, u16, u16, bool, bool) Reading;
 extern fn polar_station_desktop_terminal_close(*Handle) void;
 
 allocator: std.mem.Allocator,
@@ -49,6 +53,21 @@ reader: ?std.Thread = null,
 grid: renderer.GridSize = .{ .columns = 80, .rows = 24 },
 pixels: renderer.ScreenSize = .{ .width = 0, .height = 0 },
 focused: bool = false,
+reading: ReadingState = .{},
+read_timeout: std.Io.Timeout = .none, // Reader thread only.
+
+// Protected by handle_lock. The reader takes the renderer mutex before
+// handle_lock, the same ordering as Termio.resize.
+const ReadingState = struct {
+    tail: [17]u8 = @splat(0),
+    hidden: u16 = 0,
+    prompt: u16 = 0,
+    pending: ?u16 = null,
+    deadline: std.Io.Timestamp = .zero,
+    toward_bottom: bool = false,
+    enabled: bool = false,
+    inspect_all: bool = true,
+};
 
 pub fn init(
     alloc: std.mem.Allocator,
@@ -235,16 +254,27 @@ fn wake(context: ?*anyopaque) callconv(.c) void {
 fn readLoop(self: *Self, io: *termio.Termio) void {
     var bytes: [16 * 1024]u8 = undefined;
     while (true) {
-        self.event.waitUncancelable(global.io());
+        if (self.read_timeout == .none) {
+            self.event.waitUncancelable(global.io());
+        } else {
+            self.event.waitTimeout(global.io(), self.read_timeout) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+        }
         self.event.reset();
         while (!self.stopping.load(.acquire)) {
             self.handle_lock.lockUncancelable(global.io());
             const count = polar_station_desktop_terminal_read(self.handle.?, &bytes, bytes.len);
             self.source_revision.store(polar_station_desktop_terminal_read_revision(self.handle.?), .release);
             self.handle_lock.unlock(global.io());
-            if (count == 0) break;
-            // Parsing can enqueue replies in the Termio mailbox. Its consumer
-            // runs independently and remains live while this reader is joined.
+            if (count == 0) {
+                io.renderer_state.mutex.lockUncancelable(global.io());
+                self.read_timeout = self.updateReading(io, false);
+                io.renderer_state.mutex.unlock(global.io());
+                break;
+            }
+            // Keep native parsing, trace spans and shared renderer wakeups intact.
             io.processOutput(bytes[0..count]);
             self.notifyPreviews();
             io.renderer_state.yieldToDemand(global.io());
@@ -253,35 +283,149 @@ fn readLoop(self: *Self, io: *termio.Termio) void {
     }
 }
 
+// Called by Termio under its renderer mutex before dirty rows are consumed.
+pub fn parsed(self: *Self, io: *termio.Termio) void {
+    self.read_timeout = self.updateReading(io, true);
+}
+
+pub fn revealInput(self: *Self) void {
+    self.handle_lock.lockUncancelable(global.io());
+    defer self.handle_lock.unlock(global.io());
+    if (!self.reading.enabled) return;
+    self.reading.enabled = false;
+    self.event.set(global.io());
+}
+
+fn updateReading(self: *Self, io: *termio.Termio, output: bool) std.Io.Timeout {
+    self.handle_lock.lockUncancelable(global.io());
+    defer self.handle_lock.unlock(global.io());
+    const r = &self.reading;
+    const terminal = &io.terminal;
+    const screen = terminal.screens.active;
+    if (!r.enabled and r.hidden == 0) {
+        r.pending = null;
+        r.inspect_all = true;
+        return .none;
+    }
+    const active = polar_station_desktop_terminal_is_codex(self.handle.?);
+    if (!active or !r.enabled or terminal.cols > 512 or screen.pages.viewport != .active) {
+        if (r.hidden != 0) self.applyReading(io, 0);
+        r.pending = null;
+        r.inspect_all = true;
+        if (!active) r.enabled = false;
+        return .none;
+    }
+    // Enlarging the parser moves the old footer relative to its new bottom.
+    // Do not treat those stale cells as a second resize before the PTY replies.
+    if (!output and r.hidden != 0 and r.inspect_all) return .none;
+    if (output or r.inspect_all) {
+        var line: [512]u32 = undefined;
+        const limit = @min(r.tail.len, terminal.rows / 2 + terminal.rows % 2);
+        for (r.tail[0..limit], 0..) |*fact, i| {
+            const pin = screen.pages.pin(.{ .active = .{ .y = @intCast(terminal.rows - i - 1) } }) orelse continue;
+            if (!r.inspect_all and !pin.node.page().dirty and !pin.rowAndCell().row.dirty) continue;
+            const cells = pin.cells(.all);
+            for (cells, 0..) |cell, x| line[x] = cell.codepoint();
+            fact.* = polar_station_desktop_reading_row(&line, terminal.cols);
+        }
+        r.inspect_all = false;
+    }
+    const result = polar_station_desktop_reading(&r.tail, terminal.rows, r.hidden, r.prompt, r.toward_bottom, false);
+    if (result.target == r.hidden or self.grid.rows > 300 - result.target) {
+        r.pending = null;
+        return .none;
+    }
+    const now = std.Io.Timestamp.now(global.io(), .awake);
+    if (r.pending != result.target) {
+        if (global.environ().getPosix("POLAR_STATION_TRACE_DIR") != null)
+            log.info("reading grid candidate rows={} extra={}", .{ terminal.rows, result.target });
+        r.pending = result.target;
+        r.deadline = now.addDuration(.fromMilliseconds(result.delay_ms));
+    }
+    if (now.nanoseconds < r.deadline.nanoseconds) return .{ .deadline = .{ .raw = r.deadline, .clock = .awake } };
+    r.pending = null;
+    self.applyReading(io, result.target);
+    r.prompt = result.prompt;
+    if (result.target == 0) r.enabled = false;
+    return .none;
+}
+
+// The renderer keeps its physical bounds and top origin. Only the shared
+// parser and its one PTY gain rows. No second Surface or extra scroll input.
+fn applyReading(self: *Self, io: *termio.Termio, hidden: u16) void {
+    const r = &self.reading;
+    io.terminal.resize(io.alloc, .{
+        .cols = self.grid.columns,
+        .rows = self.grid.rows + hidden,
+        .cell_size_px = .{ .width = io.terminal.width_px / io.terminal.cols, .height = io.terminal.height_px / io.terminal.rows },
+    }) catch {
+        r.enabled = false;
+        return;
+    };
+    r.hidden = hidden;
+    r.inspect_all = true;
+    if (!self.publishViewport() and hidden != 0) {
+        r.enabled = false;
+        self.applyReading(io, 0);
+    }
+    io.wakeRenderer() catch {};
+}
+
 pub fn resize(self: *Self, grid: renderer.GridSize, pixels: renderer.ScreenSize) void {
+    self.handle_lock.lockUncancelable(global.io());
+    defer self.handle_lock.unlock(global.io());
     self.grid = grid;
     self.pixels = pixels;
-    self.publishViewport();
+    self.reading = .{ .enabled = self.reading.enabled };
+    _ = self.publishViewport();
 }
 
 pub fn focus(self: *Self, focused: bool) void {
-    self.focused = focused;
-    self.publishViewport();
-}
-
-fn publishViewport(self: *Self) void {
-    const handle = self.handle orelse return;
     self.handle_lock.lockUncancelable(global.io());
     defer self.handle_lock.unlock(global.io());
-    _ = polar_station_desktop_terminal_viewport(
+    self.focused = focused;
+    _ = self.publishViewport();
+    self.event.set(global.io());
+}
+
+fn publishViewport(self: *Self) bool {
+    const handle = self.handle orelse return false;
+    return polar_station_desktop_terminal_viewport(
         handle,
-        @intCast(@min(self.grid.columns, std.math.maxInt(u16))),
-        @intCast(@min(self.grid.rows, std.math.maxInt(u16))),
+        self.grid.columns,
+        self.grid.rows + self.reading.hidden,
         @intCast(@min(self.pixels.width, std.math.maxInt(u16))),
         @intCast(@min(self.pixels.height, std.math.maxInt(u16))),
         self.focused,
     );
 }
 
+fn readingInput(self: *Self, bytes: []const u8) void {
+    const r = &self.reading;
+    if (bytes.len == 0) return;
+    if (std.mem.startsWith(u8, bytes, "\x1b[<64;") or std.mem.eql(u8, bytes, "\x1b[5~")) {
+        const active = polar_station_desktop_terminal_is_codex(self.handle.?);
+        if (!active) return;
+        r.enabled = true;
+        r.toward_bottom = false;
+    } else if (!r.enabled) {
+        return;
+    } else if (std.mem.startsWith(u8, bytes, "\x1b[<65;") or std.mem.eql(u8, bytes, "\x1b[6~") or
+        std.mem.eql(u8, bytes, "\x1b[F") or std.mem.eql(u8, bytes, "\x1bOF") or
+        std.mem.eql(u8, bytes, "\x1b") or std.mem.startsWith(u8, bytes, "\x1b[<0;"))
+    {
+        r.toward_bottom = true;
+    } else if (bytes[0] != 0x1b or std.mem.startsWith(u8, bytes, "\x1b[200~")) {
+        r.enabled = false;
+    } else return;
+    self.event.set(global.io());
+}
+
 pub fn write(self: *Self, bytes: []const u8, linefeed: bool) void {
     const handle = self.handle orelse return;
     self.handle_lock.lockUncancelable(global.io());
     defer self.handle_lock.unlock(global.io());
+    self.readingInput(bytes);
     if (!linefeed) {
         if (!send(handle, bytes)) log.warn("Station terminal input unavailable", .{});
         return;

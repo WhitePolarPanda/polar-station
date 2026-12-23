@@ -151,6 +151,10 @@ impl Requests {
             LocalClientFrame::ApplicationRequest {
                 request: ClientApplicationMessage::ControlCenterV1(request),
             } => match &request.command {
+                // The Host allows 90 s for a manual PIV unlock, then checks the connection.
+                ControlCenterCommandV1::SubmitIntent {
+                    intent: ControlCenterIntentV1::CheckConnection { polar: false, .. },
+                } => (Duration::from_secs(110), false),
                 ControlCenterCommandV1::SessionEditor {
                     request: SessionEditorRequestV1::UpgradeHistory { .. },
                 } => (Duration::from_secs(120), false),

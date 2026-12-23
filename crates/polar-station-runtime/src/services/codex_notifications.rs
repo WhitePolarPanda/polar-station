@@ -603,6 +603,7 @@ impl CodexControlService {
             .record_completion_with_inbox(checkpoint, notifications, Some(completion))
             .map_err(|_| "ledger_unavailable")?;
         if !admitted {return Ok(());}
+        self.publisher.publish(ApplicationStateApiV1::InboxV1);
         for channel in channels {
             self.publisher.work(channel);
         }

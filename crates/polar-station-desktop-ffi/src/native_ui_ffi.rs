@@ -159,6 +159,7 @@ pub struct StationShortcutView {
     pub action: u32,
     pub number: u8,
     pub repeatable: bool,
+    pub shows_pane_identity: bool,
     pub key: *const c_char,
     pub label: *const c_char,
 }
@@ -224,6 +225,7 @@ pub extern "C" fn polar_station_shortcut_at(index: usize) -> StationShortcutView
             action: 0,
             number: 0,
             repeatable: false,
+            shows_pane_identity: false,
             key: c"".as_ptr(),
             label: c"".as_ptr(),
         };
@@ -233,6 +235,7 @@ pub extern "C" fn polar_station_shortcut_at(index: usize) -> StationShortcutView
         action: entry.action as u32,
         number: entry.number,
         repeatable: entry.repeatable,
+        shows_pane_identity: entry.action.shows_pane_identity(),
         key: text.0.as_ptr(),
         label: text.1.as_ptr(),
     }
@@ -794,7 +797,7 @@ pub extern "C" fn polar_station_shortcut_hint_count(context:StationShortcutHintC
 #[unsafe(no_mangle)]
 pub extern "C" fn polar_station_shortcut_hint_at(context:StationShortcutHintContext,index:usize)->StationShortcutView {
     let entries=shortcut_hints(context.into());
-    match entries.into_iter().nth(index) {Some(entry)=>StationShortcutView{action:entry.action as u32,number:entry.number,repeatable:entry.repeatable,key:static_c_string(entry.key),label:static_c_string(entry.label)},None=>StationShortcutView{action:0,number:0,repeatable:false,key:std::ptr::null(),label:std::ptr::null()}}
+    match entries.into_iter().nth(index) {Some(entry)=>StationShortcutView{action:entry.action as u32,number:entry.number,repeatable:entry.repeatable,shows_pane_identity:entry.action.shows_pane_identity(),key:static_c_string(entry.key),label:static_c_string(entry.label)},None=>StationShortcutView{action:0,number:0,repeatable:false,shows_pane_identity:false,key:std::ptr::null(),label:std::ptr::null()}}
 }
 
 /// Shared native setup copy; free with `polar_station_desktop_string_free`.

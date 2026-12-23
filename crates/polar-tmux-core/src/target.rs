@@ -4,18 +4,21 @@ use tokio::process::Command;
 
 fn local_execution_path() -> String {
     match std::env::var("HOME") {
-        Ok(home) => format!("{TMUX_EXECUTION_PATH}:{home}/.local/bin"),
+        Ok(home) => format!("{home}/.local/share/tmux/bin:{TMUX_EXECUTION_PATH}:{home}/.local/bin"),
         Err(_) => TMUX_EXECUTION_PATH.to_owned(),
     }
 }
 pub(crate) fn local_executable(executable: &str) -> String {
-    if executable == "tmux"
-        && !std::env::split_paths(TMUX_EXECUTION_PATH).any(|dir| dir.join("tmux").is_file())
-    {
+    if executable == "tmux" {
         if let Ok(home) = std::env::var("HOME") {
-            let path = std::path::Path::new(&home).join(".local/bin/tmux");
-            if path.is_file() {
-                return path.to_string_lossy().into_owned();
+            let home = std::path::Path::new(&home);
+            let managed = home.join(".local/share/tmux/bin/tmux");
+            if managed.is_file() {
+                return managed.to_string_lossy().into_owned();
+            }
+            let fallback = home.join(".local/bin/tmux");
+            if fallback.is_file() && !std::env::split_paths(TMUX_EXECUTION_PATH).any(|dir| dir.join("tmux").is_file()) {
+                return fallback.to_string_lossy().into_owned();
             }
         }
     }

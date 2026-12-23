@@ -17,7 +17,17 @@
      // Termio can still post to the renderer's mailbox while shutting down.
      self.terminal_io.stop();
      self.stopRenderer();
-@@ -3469,6 +3472,16 @@
+@@ -2681,6 +2684,9 @@
+     // 2. We have preedit text
+     if (self.renderer_state.preedit != null or
+         preedit_ != null)
+     {
++        if (preedit_ != null and self.io.backend == .station and
++            self.terminal_io.input_owner == self.id) self.io.backend.station.revealInput();
++
+         if (self.config.selection_clear_on_typing) {
+             self.setSelection(null) catch {};
+@@ -3469,6 +3475,16 @@
      try self.completeClipboardPaste(text, true);
  }
  
@@ -86,7 +96,7 @@
  }
  
  /// Called when focus is gained or lost (when focus events are enabled)
-@@ -778,9 +776,13 @@
+@@ -778,9 +776,14 @@
 +pub fn wakeRenderer(self: *Termio) !void {
 +    if (self.backend != .station) try self.renderer_wakeup.notify();
 +    self.station_render_wakeup.notify();
@@ -101,6 +111,7 @@
 -
 -    // Notify the other visible views after parsing the shared terminal state.
      defer self.station_render_wakeup.notify();
++    defer if (self.backend == .station) self.backend.station.parsed(self);
  
      // Whenever a character is typed, we ensure the cursor is in the
 @@ -789,6 +791,7 @@

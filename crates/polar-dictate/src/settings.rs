@@ -136,7 +136,7 @@ impl VoiceSettings {
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         self.profiles.validate()?;
-        anyhow::ensure!(self.profiles.asr.is_none() || self.transcription_mode==TranscriptionMode::Segmented,"Direct audio transcription requires segmented mode");
+        anyhow::ensure!(!self.profiles.has_asr() || self.transcription_mode==TranscriptionMode::Segmented,"Direct audio transcription requires segmented mode");
         self.retention.validate()?;
         self.prompts.validate()?;
         anyhow::ensure!(self.realtime_instruction.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 8192 && !s.contains('\0')), "voice.invalid_realtime_instruction");

@@ -15,10 +15,16 @@ struct NativeAuthOptions {
 }
 impl NativeAuthOptions {
     fn parse(text: &str, home: &Path) -> Result<Self> {
-        // Use the pinned Codex schema and its path resolution; do not duplicate
-        // auth-home parsing or depend on the complete Codex runtime for config.
+        // Keep Station's existing account override outside the upstream schema.
+        // Both fields use Codex's native path resolution, including relative paths.
+        #[derive(serde::Deserialize)]
+        struct AccountConfig {
+            auth_home: Option<codex_config::AbsolutePathBuf>,
+            #[serde(flatten)]
+            config: codex_config::config_toml::ConfigToml,
+        }
         let _guard = codex_config::AbsolutePathBufGuard::new(home);
-        let config: codex_config::config_toml::ConfigToml = toml::from_str(text)
+        let AccountConfig { auth_home, config } = toml::from_str(text)
             .context("Codex config.toml is invalid; fix it before using the account")?;
         let store = config.cli_auth_credentials_store.unwrap_or_default();
         anyhow::ensure!(
@@ -35,8 +41,7 @@ impl NativeAuthOptions {
             None => AuthKeyringBackendKind::default(),
         };
         Ok(Self {
-            home: config
-                .auth_home
+            home: auth_home
                 .map(|path| path.to_path_buf())
                 .unwrap_or_else(|| home.into()),
             store,

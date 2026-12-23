@@ -1,3 +1,5 @@
+mod ai_services;
+use polar_station_settings::ai_services::ServiceScope;
 use polar_station_settings::{SettingsSectionUpdateV1, SettingsV1, ValidationError};
 use crate::{read_document, write_document, HostDatabase, HostDocument};
 use rusqlite::{Connection, TransactionBehavior};
@@ -6,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct SettingsRepository {
     database: HostDatabase,
+    service_scope: Option<ServiceScope>,
 }
 
 impl SettingsRepository {
@@ -130,6 +133,7 @@ impl SettingsRepository {
                             current_revision: current.revision(),
                         });
                     }
+                    value.validate_update(&current)?;
                     value.set_revision(
                         expected_revision
                             .checked_add(1)
@@ -156,12 +160,10 @@ impl SettingsRepository {
             .map_err(RepositoryError::from)?
     }
     pub fn new(path: PathBuf) -> Self {
-        Self {
-            database: HostDatabase::new(path),
-        }
+        Self::from_database(HostDatabase::new(path))
     }
     pub fn from_database(database: HostDatabase) -> Self {
-        Self { database }
+        Self { database, service_scope: None }
     }
     pub fn shared_database(&self) -> HostDatabase {
         self.database.clone()
@@ -224,11 +226,12 @@ impl SettingsRepository {
         expected_revision: u64,
         update: SettingsSectionUpdateV1,
     ) -> Result<SettingsV1, UpdateError> {
+        let scope = self.service_scope.clone();
         self.database
             .runtime()
             .map_err(RepositoryError::from)?
             .write_blocking(move |connection| {
-                Ok(update_settings(connection, expected_revision, update))
+                Ok(update_settings(connection, expected_revision, update, scope.as_ref()))
             })
             .map_err(RepositoryError::from)?
     }
@@ -239,6 +242,7 @@ trait ControlDocument:
     serde::Serialize + serde::de::DeserializeOwned + Default + Send + 'static
 {
     fn normalize_legacy(&mut self) {}
+    fn validate_update(&self, _previous: &Self) -> Result<(), ValidationError> { Ok(()) }
     fn validate(&self) -> Result<(), ValidationError>;
     fn revision(&self) -> u64;
     fn set_revision(&mut self, revision: u64);
@@ -254,6 +258,12 @@ impl ControlDocument for polar_station_settings::ColumbusPromptSettings {
 }
 
 impl ControlDocument for polar_dictate::VoiceSettings {
+    fn validate_update(&self, previous: &Self) -> Result<(), ValidationError> {
+        if (self.profiles.bindings.is_some() || previous.profiles.bindings.is_some()) && self.profiles != previous.profiles {
+            return Err(ValidationError::Services("Select a profile through AI services".into()));
+        }
+        Ok(())
+    }
     fn validate(&self) -> Result<(), ValidationError> {
         self.validate()
             .map_err(|e| ValidationError::Voice(e.to_string()))
@@ -343,6 +353,7 @@ fn update_settings(
     connection: &mut Connection,
     expected_revision: u64,
     update: SettingsSectionUpdateV1,
+    scope: Option<&ServiceScope>,
 ) -> Result<SettingsV1, UpdateError> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -352,6 +363,13 @@ fn update_settings(
         return Err(UpdateError::RevisionConflict {
             current_revision: settings.revision,
         });
+    }
+    if let SettingsSectionUpdateV1::SessionSummary(next) = &update {
+        if next.enabled || next.model != settings.session_summary.model {
+            if let Some(model)=&next.model {
+                ai_services::validate_summary(&transaction,model,scope)?;
+            }
+        }
     }
     update.apply(&mut settings)?;
     settings.revision = settings

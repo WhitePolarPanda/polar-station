@@ -37,7 +37,7 @@
         }
     }
 
-    private struct QuickCreatedSession {
+    private struct QuickCreatedSession: Encodable {
         let workspaceID: String
         let tabID: String
         let paneID: String
@@ -45,7 +45,13 @@
         var focusSingle = false
     }
 
+    private final class LayoutAdmissions {
+        let pointer = polar_station_layout_admissions_new()
+        deinit { polar_station_layout_admissions_free(pointer) }
+    }
+
     private struct PendingLocalWorkspaceOperation {
+        var token: UInt64 = 0
         let window: PolarStationWindowContext
         let generation: UInt64
         let operation: ControlCenterIntentOperationV1?
@@ -120,14 +126,22 @@
         }
 
         func finishPreviewBeforeOpening(_ source: ColumbusHit.Source?) async throws -> Bool {
-            cancelPreviewRequest()
-            guard executor.enqueueMutation != nil else { throw PolarStationNativeExecutorError.workspaceUnavailable }
-            var kept = false
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                executor.enqueueWork({ [executor] in kept = try await executor.finishColumbusFocus(keeping: source) }, true, { error in
-                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-                })
+            let retaining = source != nil && previewed == source
+            if !retaining { cancelPreviewRequest() }
+            let request = previewRequest
+            // The preview task queues its mount before returning. Keep must run
+            // behind that mount, including when Open is still resolving the hit.
+            if retaining { await previewTask?.value }
+            guard request == previewRequest else { throw CancellationError() }
+            let kept = try await executor.finishColumbusFocus(keeping: source) { [weak self] in
+                self?.previewRequest == request
             }
+            guard request == previewRequest else { throw CancellationError() }
+            if retaining && !kept {
+                throw NSError(domain: "Columbus", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    previewStatus ?? PolarStationNativeWorkspaceError.workspaceChanged.localizedDescription])
+            }
+            cancelPreviewRequest()
             return kept
         }
 
@@ -256,17 +270,39 @@
         let performLocalWorkspaceOperation:
             @MainActor (ControlCenterIntentOperationV1) -> Void
 
+        private func columbusAgent(_ hit: ColumbusHit, in projection: ControlCenterProjectionV1) -> AgentSessionCatalogRowV1? {
+            projection.agentSessions.first {
+                $0.owner_host_id == hit.source.owner && $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread
+            }
+        }
+
+        private func columbusBinding(_ hit: ColumbusHit, in projection: ControlCenterProjectionV1)
+            -> (live: SessionRowProjectionV1.Identity?, alreadyPlaced: Bool) {
+            let agent = columbusAgent(hit, in: projection)
+            let layout = windowContext.layout
+            let current = layout?.tabs.first { $0.tabID == layout?.selectedTabID }
+            func placed(_ id: SessionRowProjectionV1.Identity) -> Bool {
+                current?.panes.contains {
+                    $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID
+                } == true
+            }
+            // An offline binding may reuse a slot but still needs Host Open.
+            return (agent?.live_terminals?.first(where: placed) ?? agent?.live_terminals?.first,
+                    agent?.terminals?.contains(where: placed) == true)
+        }
+
         var body: some View {
             VStack(spacing: 0) {
                     if let projection = model.projection {
                         ControlCenterView(
+                            hideControlCenter: { PolarStationRuntime.shared.hideControlCenter(in: windowContext) },
                             previewWorkspace: { PolarStationRuntime.shared.previewWorkspace($0, in: windowContext) },
                             workspacePreviewOnly: workspaceManager.isPreview,
                             projection: projection,
                             nativeLayoutView: windowContext.layout,
                             presentation: presentation.body,
                             backendAvailability: model.backendAvailability,
-                            liveSessions: Array(model.sessionRuntime.values),
+                            liveSessions: model.sessionRuntime,
                             inboxMessages: model.inboxMessages,
                             inboxLoading: model.isInboxLoading,
                             inboxError: model.inboxError,
@@ -284,8 +320,7 @@
                             requestCodex: model.requestCodex,
                             searchColumbus: model.searchColumbus,
                             columbusActions: .init(previewed: windowContext.previewed, previewStatus: windowContext.previewStatus, location: { hit in
-                                let agent = projection.agentSessions.first { $0.owner_host_id == hit.source.owner &&
-                                    $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }
+                                let agent = columbusAgent(hit, in: projection)
                                 guard let terminals = agent?.live_terminals, !terminals.isEmpty else { return "History" }
                                 let tab = windowContext.layout?.tabs.firstIndex { tab in
                                     tab.panes.contains { pane in terminals.contains {
@@ -295,16 +330,8 @@
                                 return tab.map { "Tab \($0 + 1)" } ?? "Live"
                             }, preview: { hit in
                                 guard let hit else { windowContext.closePreview(); return }
-                                let agent = projection.agentSessions.first { $0.owner_host_id == hit.source.owner &&
-                                    $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }
-                                let current = windowContext.layout?.tabs.first { $0.tabID == windowContext.layout?.selectedTabID }
-                                func placed(_ id: SessionRowProjectionV1.Identity) -> Bool {
-                                    current?.panes.contains {
-                                        $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID
-                                    } == true
-                                }
-                                let terminal = agent?.live_terminals?.first(where: placed) ?? agent?.live_terminals?.first
-                                windowContext.preview(hit, terminal: terminal, alreadyPlaced: agent?.terminals?.contains(where: placed) == true) {
+                                let binding = columbusBinding(hit, in: projection)
+                                windowContext.preview(hit, terminal: binding.live, alreadyPlaced: binding.alreadyPlaced) {
                                     let result = try await model.columbusResult(.init(open: [hit.source]))
                                     guard let opened = result.sessions?.first, opened.source == hit.source,
                                           let identity = opened.terminal else {
@@ -315,36 +342,32 @@
                                     return identity
                                 }
                             }, open: { rows, batch in
+                                guard let layout = windowContext.layout else { throw CocoaError(.featureUnsupported) }
+                                let workspaceID = layout.workspaceID
+                                let tabID = layout.selectedTabID
                                 if try await windowContext.finishPreviewBeforeOpening(batch ? nil : rows.first?.id) {
                                     handlePresentationAction(.showCompactLayout)
                                     return [:]
                                 }
-                                guard let layout = windowContext.layout else { throw CocoaError(.featureUnsupported) }
-                                if !batch, let hit = rows.first, let ids = projection.agentSessions.first(where: {
-                                    $0.owner_host_id == hit.source.owner && $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread
-                                })?.live_terminals {
-                                    let tabs = layout.tabs.sorted { $0.tabID == layout.selectedTabID && $1.tabID != layout.selectedTabID }
-                                    if let pane = tabs.flatMap(\.panes).first(where: { pane in ids.contains { $0.executionTargetID == pane.executionTargetID && $0.tmuxSessionID == pane.tmuxSessionID } }) {
-                                        windowContext.closeColumbus()
+                                if !batch, let hit = rows.first {
+                                    guard let current = windowContext.layout, current.workspaceID == workspaceID,
+                                          current.selectedTabID == tabID else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+                                    let binding = columbusBinding(hit, in: projection)
+                                    if let live = binding.live {
+                                        try await windowContext.executor.placeColumbus([live], workspaceID: workspaceID, tabID: tabID, batch: false)
                                         handlePresentationAction(.showCompactLayout)
-                                        navigateToSessionPane(pane.paneID)
                                         return [:]
                                     }
-                                }
-                                if !batch, let hit = rows.first,
-                                   let agent = projection.agentSessions.first(where: { $0.owner_host_id == hit.source.owner && $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }),
-                                   let location = agent.live_terminals?.compactMap({ layout.otherOpenSessionLocations[$0]?.first }).first {
-                                    windowContext.closeColumbus()
-                                    handlePresentationAction(.showCompactLayout)
-                                    navigateToSessionPane(location.paneID)
-                                    return [:]
+                                    if !binding.alreadyPlaced {
+                                        try windowContext.executor.checkColumbusResumeCapacity(tabID: tabID)
+                                    }
                                 }
                                 let response = try await model.columbusResult(.init(open: rows.map(\.source)))
                                 guard let sessions = response.sessions else { throw CocoaError(.coderInvalidValue) }
                                 let terminals = sessions.compactMap(\.terminal)
                                 let errors = Dictionary(uniqueKeysWithValues: sessions.compactMap { row in row.error.map { (row.source, $0) } })
                                 if !terminals.isEmpty {
-                                    try await windowContext.executor.placeColumbus(terminals, workspaceID: layout.workspaceID, tabID: layout.selectedTabID, batch: batch)
+                                    try await windowContext.executor.placeColumbus(terminals, workspaceID: workspaceID, tabID: tabID, batch: batch)
                                     if errors.isEmpty { handlePresentationAction(.showCompactLayout) }
                                 }
                                 return errors
@@ -652,7 +675,7 @@
                 guard !self.lgpWorkspace.dictate.backendSwitchBlocked, self.lgpWorkspace.flushDrafts() else {
                     throw NSError(domain:"Backend",code:1,userInfo:[NSLocalizedDescriptionKey:"Finish Dictate and save drafts before switching backends."])
                 }
-                try await self.primaryWindow.executor.manageBackendCatalog(data)
+                try await self.primaryWindow.executor.commitBackendReferences(data)
             }
             backendWindow.suspend = { [weak self] in
                 guard let self else { throw PolarStationNativeExecutorError.workspaceUnavailable }
@@ -745,6 +768,7 @@
         }
 
         private var pendingUnboundWindows = 0
+        private var closingGroups = Set<ObjectIdentifier>()
         private let closingWindows = NSHashTable<NSWindow>.weakObjects()
         private func ensureContext(for controller: TerminalController) -> PolarStationWindowContext? {
             if let context = allWindows.first(where: { $0.executor.owns(controller) }) { return context }
@@ -793,6 +817,9 @@
                 }
             }
             model.setNativeLayoutView(activeWindow.layout)
+            if let id = activeWindow.executor.workspaceID, let revision = activeWindow.executor.managementCatalog?.revision {
+                model.publishTabLayout(id: id, revision: revision)
+            }
             if rememberWindows { rememberOpenWorkspaceWindows() }
             for context in allWindows {
                 context.workspaceManager.refresh(primaryWindow.executor.managementCatalog, current: context.executor.workspaceID,
@@ -858,8 +885,13 @@
             dispatch: { [weak self] action in
                 self?.performShortcut(action) ?? false
             },
-            badgesVisible: { [weak self] visible in
-                self?.executor.setNumberBadgesVisible(visible)
+            setBadges: { [weak self] mode in
+                guard let self else { return }
+                if mode != .hidden {
+                    self.executor.setPaneBadgeMode(mode)
+                } else {
+                    for context in self.allWindows { context.executor.setPaneBadgeMode(.hidden) }
+                }
             },
             context: { [weak self] in
                 guard let self, let window = NSApp.keyWindow, let context = self.context(for: window) else {
@@ -882,6 +914,8 @@
         private var quitRequested = false
         private var quitSaveInFlight = false
         private var quitSaveCompleted = false
+        private let layoutAdmissions = LayoutAdmissions()
+        private var nextLayoutToken: UInt64 = 0
         private var pendingLocalWorkspaceOperations:
             [PendingLocalWorkspaceOperation] = []
 
@@ -926,8 +960,9 @@
             configureWorkspaceBridge()
             GlobalDictationAccess.shared.recheckShortcut = { GlobalEventTap.shared.enableStationDictate() }
             GlobalEventTap.shared.enableStationDictate()
-            model.setSettingsProjectionSink { [weak self] projection in
-                self?.applySettingsProjection(projection)
+            StationTheme.shared.reloadTerminal = { [weak self] in self?.startupGhostty?.reloadConfig(soft: false) }
+            model.setSettingsProjectionSink { [weak self] projection, previous in
+                self?.applySettingsProjection(projection, previous: previous)
             }
             installNativeEntries()
             shortcuts.install(
@@ -1044,20 +1079,23 @@
         }
 
         func requestManagedNewTab() {
-            performLocalWorkspaceOperation(.addTab(
-                title: nextManagedTabTitle(),
-                tabID: nil
-            ))
+            addManagedTab(in: activeWindow)
         }
 
-        private func nextManagedTabTitle() -> String {
-            let nativeCount = model.nativeLayoutView?.tabs.count
-                ?? 0
-                ?? 1
+        private func addManagedTab(in context: PolarStationWindowContext) {
+            performLocalWorkspaceOperation(.addTab(title: nextManagedTabTitle(in: context)), in: context)
+        }
+
+        private func nextManagedTabTitle(in context: PolarStationWindowContext) -> String {
+            let tabs = context.executor.layoutView()?.tabs ?? []
+            let titles = Set(tabs.map(\.title))
             nextManagedTabOrdinal = max(
                 nextManagedTabOrdinal,
-                nativeCount + 1
+                tabs.count + 1
             )
+            while titles.contains("Tab \(nextManagedTabOrdinal)") {
+                nextManagedTabOrdinal += 1
+            }
             defer { nextManagedTabOrdinal += 1 }
             return "Tab \(nextManagedTabOrdinal)"
         }
@@ -1090,6 +1128,21 @@
             toggleControlCenter(sender)
         }
 
+        fileprivate func hideControlCenter(in context: PolarStationWindowContext) {
+            guard let container = context.activeContainer, container.isPolarStationPaneVisible,
+                  let window = container.window, context.executor.owns(window),
+                  let controller = window.windowController as? TerminalController else { return }
+            if context.presentation.body.sessionsVisible {
+                _ = context.presentation.send(.pressLayout)
+                context.workspaceManager.selected = context.executor.workspaceID
+            }
+            container.hidePolarStationPane()
+            context.activeContainer = nil
+            if let focused = controller.focusedSurface, window.firstResponder !== focused {
+                Ghostty.moveFocus(to: focused)
+            }
+        }
+
         private func toggleControlCenter(for controller: TerminalController) {
             guard let window = controller.window,
                   let container = controller.terminalViewContainer
@@ -1104,17 +1157,7 @@
             }
 
             if activeContainer === container, container.isPolarStationPaneVisible {
-                if presentation.body.sessionsVisible {
-                    _ = presentation.send(.pressLayout)
-                    activeWindow.workspaceManager.selected = activeWindow.executor.workspaceID
-                }
-                container.hidePolarStationPane()
-                activeContainer = nil
-                if let focused = controller.focusedSurface,
-                   window.firstResponder !== focused
-                {
-                    Ghostty.moveFocus(to: focused)
-                }
+                hideControlCenter(in: activeWindow)
                 return
             }
 
@@ -1385,21 +1428,29 @@
 
         private func recordNativeTabSelection(_ controller: TerminalController, in context: PolarStationWindowContext) {
             if let selection = context.executor.observeNativeTabSelection(controller) {
-                performLocalWorkspaceOperation(.selectTab(tabID: selection.tabID), in: context) { [weak context] error in
-                    if error == nil { context?.executor.completeNativeTabSelection(selection) }
+                performLocalWorkspaceOperation(.selectTab(tabID: selection.tabID), in: context) { [weak context] _ in
+                    // Release this override even when the committed selection did not change.
+                    context?.executor.completeNativeTabSelection(selection)
                 }
             }
         }
 
-        func closeNativeSurfaces(_ surfaces: [Ghostty.SurfaceView], controller: BaseTerminalController) -> Bool {
-            guard let window = controller.window, let context = context(for: window),
-                  !context.executor.isMutatingNativeTabs else { return false }
-            let ids = surfaces.compactMap { context.executor.nativePaneID($0) }
-            if surfaces.contains(where: { $0 is PolarStationSetupTerminalView }) && ids.count != surfaces.count { return true }
-            if ids.isEmpty { return nativeAction("close_tab", controller: controller) }
-            context.executor.enqueueWork({ [executor = context.executor] in
-                for id in ids { try await executor.closeContentPane(id) }
-            }, true) { _ in }
+        func closeNativeSurfaces(
+            _ surfaces: [Ghostty.SurfaceView], controller: BaseTerminalController, requested: Bool = true
+        ) -> Bool {
+            guard let window = controller.window, let context = context(for: window) else { return false }
+            // Managed PTY exit belongs to Session lifecycle. A missing target
+            // (including the empty Tab placeholder) cannot authorize deleting a Tab.
+            let executor = context.executor
+            guard requested, !executor.isMutatingNativeTabs, surfaces.count == 1,
+                  let controller = controller as? TerminalController,
+                  let tabID = executor.nativeTabID(controller),
+                  let id = executor.nativePaneID(surfaces[0], tabID: tabID) else { return true }
+            executor.enqueueWork({
+                try await executor.closeContentPane(id)
+            }, true, tabID: tabID) { [weak self] error in
+                if let error { self?.model.presentLocalError(error) }
+            }
             return true
         }
 
@@ -1473,7 +1524,10 @@
             do {
                 let decision = try executor.nativeActionDecision(action, tabID: tabID)
                 if decision.effect == "unhandled" { return false }
-                if action == "new_tab" { performLocalWorkspaceOperation(.addTab(title: nextManagedTabTitle()), in: context); return true }
+                if action == "new_tab" {
+                    if decision.effect == "new_tab" { addManagedTab(in: context) }
+                    return true
+                }
                 guard let tabID else { return true }
                 if action == "move_tab" {
                     presentTabDestination(tabID, in: context, window: window)
@@ -1594,8 +1648,12 @@
             if closingWindows.contains(window) { return true }
             guard let context = context(for: window),
                   !context.executor.isMutatingNativeTabs else { return false }
+            let group = ObjectIdentifier(context)
+            guard closingGroups.insert(group).inserted else { return true }
             NSLog("Station lifecycle: user close for bound=%@", context.executor.workspaceID ?? "unbound")
-            performLocalWorkspaceOperation(.invokeProjectedAction(actionID: "window.close"), in: context)
+            performLocalWorkspaceOperation(.invokeProjectedAction(actionID: "window.close"), in: context) { [weak self] _ in
+                self?.closingGroups.remove(group)
+            }
             return true
         }
 
@@ -1772,6 +1830,12 @@
             window: NSWindow
         ) -> Bool {
             guard let context = ensureContext(for: controller) else { return false }
+            // AppKit can deliver a single windowShouldClose even for a red
+            // button press. Bind the known window action before arbitration.
+            if let close = window.standardWindowButton(.closeButton) {
+                close.target = controller
+                close.action = #selector(TerminalController.closeWindow(_:))
+            }
             let isInitialController = context.executor.attach(controller)
             if let content = window.contentView {
                 let host = context.shortcutEditorHost ?? NSHostingView(
@@ -1806,10 +1870,12 @@
 
         private func configureExecutor(_ context: PolarStationWindowContext) {
             let executor = context.executor
+            executor.badgeProjection = { [weak self] in self?.model.projection }
             executor.backendSocket = { [weak self] in self?.model.selectedBackendSocket }
+            executor.sessionSource = model
             executor.enqueueMutation = { [weak self, weak context] work, requireWindow, log, completion in
                 guard let self, let context, !self.quitSaveInFlight else { completion(PolarStationNativeExecutorError.workspaceUnavailable); return }
-                pendingLocalWorkspaceOperations.append(.init(window: context, generation: context.executor.windowGeneration,
+                admitLayoutOperation(.init(window: context, generation: context.executor.windowGeneration,
                     operation: nil, log: log, work: work, requireWindow: requireWindow, workCompletion: completion, completion: nil))
                 sendNextLocalWorkspaceOperation()
             }
@@ -1989,9 +2055,7 @@
                 try await context.executor.openConversation(content, replacing: paneID)
             }
             lgpWorkspace.saveSendMode = { [weak self] mode in
-                guard let self, var appearance = self.model.settingsProjection?.appearance else { return }
-                appearance.chatSendMode = mode
-                self.model.updateAppearanceSettings(appearance)
+                self?.model.updateAppearanceSettings(.chatSendMode(mode))
             }
             Task { [weak self] in
                 guard let self else { return }
@@ -2040,8 +2104,21 @@
             }
             model.setSessionFeedSink { [weak self] update in
                 guard let self else { return }
-                for context in allWindows { context.executor.apply(update) }
-                refreshWindowLayouts()
+                // ControlCenterStore already publishes live facts. Only an
+                // explicit terminal retirement can require a structural edit.
+                let retired: Bool
+                switch update {
+                case let .snapshot(snapshot):
+                    retired = snapshot.sessions.contains { $0.closeCodexPanes == true }
+                case let .event(event):
+                    retired = event.changes.contains { change in
+                        if case let .upsert(session) = change { return session.closeCodexPanes == true }
+                        return false
+                    }
+                }
+                if retired {
+                    for context in allWindows { context.executor.retireClosedCodexPanes() }
+                }
             }
             model.frontendActionSink = { [weak self] dispatch in
                 guard let self, case let .unsupported(type, payload) = dispatch.action,
@@ -2106,7 +2183,7 @@
                 }
             }
             model.setInboxPageSink { [weak self] page in
-                for context in self?.allWindows ?? [] { context.executor.captureInboxRecoverySnapshots(page) }
+                for context in self?.allWindows ?? [] { context.executor.captureInboxOrigins(page) }
             }
         }
 
@@ -2349,7 +2426,7 @@
                 completion?("The originating Workspace is unavailable.")
                 return
             }
-            pendingLocalWorkspaceOperations.append(.init(window: context, generation: context.executor.windowGeneration, operation: nil,
+            admitLayoutOperation(.init(window: context, generation: context.executor.windowGeneration, operation: nil,
                 log: .init(operation: "append_created_sessions", workspaceID: workspaceID, tabID: tabID, paneID: paneID),
                 creation: .init(workspaceID: workspaceID, tabID: tabID, paneID: paneID, sessions: sessions, focusSingle: focusSingle),
                 completion: { [weak self] error in
@@ -2461,12 +2538,41 @@
                 return
             }
             let hydrated = model.prepareNativeWorkspaceOperation(operation, layout: window.executor.layoutView())
-            pendingLocalWorkspaceOperations.append(.init(
+            admitLayoutOperation(.init(
                 window: window, generation: window.executor.windowGeneration, operation: hydrated,
                 log: .init(operation: "workspace_intent", workspaceID: window.executor.workspaceID),
                 completion: completion
             ))
             sendNextLocalWorkspaceOperation()
+        }
+
+        private func admitLayoutOperation(_ value: PendingLocalWorkspaceOperation) {
+            var pending = value
+            nextLayoutToken &+= 1
+            pending.token = nextLayoutToken
+            let size: Int
+            do {
+                if let bytes = pending.operation?.nativeWorkspaceArgumentBytes { size = bytes }
+                else if let intent = pending.operation { size = try JSONEncoder().encode(intent).count }
+                else if let created = pending.creation { size = try JSONEncoder().encode(created).count }
+                else { size = pending.log.payloadBytes }
+            } catch {
+                pending.workCompletion?(error)
+                pending.completion?(error.localizedDescription)
+                model.presentLocalError(error)
+                return
+            }
+            let ids = [pending.log.operation, pending.log.workspaceID, pending.log.tabID, pending.log.paneID]
+                .compactMap { $0 }.reduce(0) { $0 + $1.utf8.count }
+            let (total, overflow) = size.addingReportingOverflow(ids + MemoryLayout<PendingLocalWorkspaceOperation>.stride)
+            guard !overflow, polar_station_layout_reserve(layoutAdmissions.pointer, pending.token, total) else {
+                let error = PolarStationNativeExecutorError.workspaceQueueFull
+                pending.workCompletion?(error)
+                pending.completion?(error.localizedDescription)
+                model.presentLocalError(error)
+                return
+            }
+            pendingLocalWorkspaceOperations.append(pending)
         }
 
         private func sendNextLocalWorkspaceOperation() {
@@ -2479,6 +2585,7 @@
             guard !pending.requireWindow || (executor.initialControllerIsAttached && executor.windowGeneration == pending.generation) else {
                 pending.workCompletion?(PolarStationNativeExecutorError.workspaceChanged)
                 pending.completion?("The originating window has closed.")
+                polar_station_layout_ack(layoutAdmissions.pointer, pending.token)
                 sendNextLocalWorkspaceOperation()
                 return
             }
@@ -2544,6 +2651,7 @@
                     }
                 }
                 pending.completion?(failure)
+                polar_station_layout_ack(layoutAdmissions.pointer, pending.token)
                 localWorkspaceOperationInFlight = false
                 sendNextLocalWorkspaceOperation()
             }
@@ -2641,17 +2749,7 @@
                 shouldPersist = false
             }
             if shouldPersist {
-                let current = model.settingsProjection?.appearance
-                model.updateAppearanceSettings(.init(
-                    layoutMapWidth: UInt16(presentation.body.mapWidth),
-                    layoutMapVisible: presentation.body.layoutMapVisible,
-                    inboxVisible: presentation.body.inboxVisible,
-                    inboxWidth: nil,
-                    terminalDeliveryMode: current?.terminalDeliveryMode ?? .insert,
-                    interfaceTextScalePercent: current?.interfaceTextScalePercent ?? 100,
-                    chatSendMode: current?.chatSendMode ?? .enter,
-                    lgpCache: current?.lgpCache ?? .init()
-                ))
+                model.saveMapWidth(UInt16(presentation.body.mapWidth))
             }
             context.activeContainer?.updatePolarStationPaneWidth(
                 presentation.body.preferredWidth
@@ -2675,12 +2773,21 @@
             widthPreferenceLoaded = true
         }
 
-        private func applySettingsProjection(_ projection: SettingsProjectionV1) {
-            StationTheme.shared.reloadTerminal = { [weak self] in self?.startupGhostty?.reloadConfig(soft: false) }
-            StationTheme.shared.update(projection)
-            lgpWorkspace.setSendMode(projection.appearance.chatSendMode)
-            lgpWorkspace.setCachePolicy(projection.appearance.lgpCache)
-            guard let window = selectedControllerForControlCenter()?.window else {
+        private func applySettingsProjection(
+            _ projection: SettingsProjectionV1, previous: SettingsProjectionV1?
+        ) {
+            if previous?.appearance.theme != projection.appearance.theme ||
+                previous?.themeProjection != projection.themeProjection {
+                StationTheme.shared.update(projection)
+            }
+            if previous?.appearance.chatSendMode != projection.appearance.chatSendMode {
+                lgpWorkspace.setSendMode(projection.appearance.chatSendMode)
+            }
+            if previous?.appearance.lgpCache != projection.appearance.lgpCache {
+                lgpWorkspace.setCachePolicy(projection.appearance.lgpCache)
+            }
+            guard previous == nil || previous?.appearance.layoutMapWidth != projection.appearance.layoutMapWidth,
+                  let window = selectedControllerForControlCenter()?.window else {
                 return
             }
             let visibleWidth = max(

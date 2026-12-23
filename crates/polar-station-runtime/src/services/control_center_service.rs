@@ -2,6 +2,7 @@
 pub(crate) mod attempt;
 pub use attempt::with_desktop_deadline;
 mod editor;
+mod key_authorization;
 mod transfer;
 use super::{
     application_state::ApplicationStatePublisher,
@@ -62,6 +63,7 @@ pub struct ControlCenterService {
     connection_dependencies: std::sync::OnceLock<ConnectionDependencies>,
     #[cfg(unix)]
     remote_setups: super::target_tools::RemoteSetupTerminals,
+    tmux_checks: super::target_tools::TmuxChecks,
     lifecycle: Arc<SessionLifecycle>,
     revisions: Mutex<HashMap<(String, String), u64>>,
     session_fact_provider: Arc<dyn SessionFactProvider>,
@@ -72,6 +74,7 @@ pub struct ControlCenterService {
     state_events: ApplicationStatePublisher,
     targets: TargetRegistry,
     ssh_connections: SshConnectionManager,
+    key_authorization: Arc<key_authorization::KeyAuthorization>,
 }
 fn is_codex_resume(command: &ControlCenterCommandV1) -> bool {
     matches!(command, ControlCenterCommandV1::SubmitIntent { intent:ControlCenterIntentV1::CreateAgentSession {
@@ -94,6 +97,7 @@ impl ControlCenterService {
             connection_dependencies: std::sync::OnceLock::new(),
             #[cfg(unix)]
             remote_setups: Default::default(),
+            tmux_checks: Default::default(),
             lifecycle,
             revisions: Mutex::default(),
             session_fact_provider,
@@ -111,6 +115,7 @@ impl ControlCenterService {
             remote_projection_refresh: Arc::default(),
             state_events,
             targets,
+            key_authorization: Arc::default(),
             ssh_connections,
         }
     }
@@ -147,6 +152,28 @@ impl ControlCenterService {
     }
 
     async fn check_connection(&self, id: &str, polar: bool, request_id: &str) -> ConnectionCheckV1 {
+        // The editor already verified the requesting desktop. A manual host joins
+        // the grant only on Connect. Waiting for the PIN is outside the network deadline.
+        if !polar {
+            if let Some(target) = self.targets.get(id) {
+                target.request_ssh_connection();
+            }
+            if let Some(host) = self.targets.ssh_targets().into_iter().find(|host| host.target_id == id) {
+                if let Some(key) = host.identity.filter(|key| key.source == polar_ssh::AgentSource::Piv
+                    && self.ssh_connections.waiting_for_host(key, id, &host.destination,
+                        host.route_profile.as_ref().and_then(|p| p.managed_host_key()))) {
+                    let unlock = self.key_authorization.release(&self.targets, &self.ssh_connections, key);
+                    let problem = match tokio::time::timeout(std::time::Duration::from_secs(90), unlock).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error.message),
+                        Err(_) => Some("Card unlock timed out. Connect again to retry.".to_owned()),
+                    };
+                    if let Some(summary) = problem {
+                        return ConnectionCheckV1 { request_id: request_id.into(), target_id: id.into(), polar, ready: false, summary };
+                    }
+                }
+            }
+        }
         let checked = tokio::time::timeout(std::time::Duration::from_secs(12), async {
             if polar {
                 let gateway = self.connection_dependencies.get().and_then(|d| d.gateway.as_ref())
@@ -155,7 +182,6 @@ impl ControlCenterService {
                 return Ok("Polar socket, pinned identity and Vault chat authorization verified. No message was sent.".to_owned());
             }
             let target = self.targets.get(id).ok_or_else(|| "Machine is no longer configured.".to_owned())?;
-            target.request_ssh_connection();
             let lease = target.resource_ssh_lease(&self.ssh_connections).await
                 .map_err(|_| "SSH connection failed. Check the destination, host key and authenticated account.".to_owned())?;
             let client = match &lease {
@@ -1022,8 +1048,12 @@ impl ControlCenterService {
             };
             let manual = status != ControlConnectionStatusV1::Connected
                 && self.targets.get(&machine.id).is_some_and(|target| !target.ssh_connection_requested());
-            let waiting_for_key = !manual && status != ControlConnectionStatusV1::Connected
-                && machine.identity.as_ref().is_some_and(|key| self.ssh_connections.waiting_for_key(key));
+            let needs_key = machine.identity.as_ref().is_some_and(|key| self.ssh_connections.waiting_for_host(
+                key, &machine.id, &machine.destination,
+                machine.route_profile.as_ref().and_then(|profile| profile.0.managed_host_key()),
+            ));
+            let piv_unlocked = !needs_key && machine.identity.as_ref().is_some_and(|key| key.source == polar_ssh::AgentSource::Piv);
+            let waiting_for_key = !manual && status != ControlConnectionStatusV1::Connected && needs_key;
             let label = match status {
                 _ if manual => "Automatic connection is off",
                 _ if waiting_for_key => "Waiting for key unlock",
@@ -1048,7 +1078,7 @@ impl ControlCenterService {
                 ssh_algorithm_rows(&algorithms)
             });
             connections.machine_statuses.push(polar_station_protocol::MachineConnectionStatusV1 {
-                waiting_for_key, active_address,address_errors,
+                waiting_for_key, piv_unlocked, active_address,address_errors,
                 negotiated_algorithms,
                 id: machine.id.clone(),
                 connection: ControlConnectionProjectionV1 {

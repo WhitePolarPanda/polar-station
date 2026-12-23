@@ -90,7 +90,7 @@ pub const MachineConnection = struct { auto_connect: ?bool = null, identity:?Dev
 };
 pub const PolarConnection = struct { id: []const u8, display_name: []const u8, execution_target_id: []const u8, socket_path: []const u8, expected_node_id: []const u8, expected_peer_uid: ?u32 = null };
 pub const ConnectionCheck = struct { request_id: []const u8 = "", target_id: []const u8, polar: bool, ready: bool, summary: []const u8 };
-pub const MachineConnectionStatus = struct { waiting_for_key: bool = false, active_address:?usize=null, address_errors:[]const []const u8=&.{}, negotiated_algorithms:?[]const u8=null, id: []const u8, connection: Connection };
+pub const MachineConnectionStatus = struct { piv_unlocked: bool = false, waiting_for_key: bool = false, active_address:?usize=null, address_errors:[]const []const u8=&.{}, negotiated_algorithms:?[]const u8=null, id: []const u8, connection: Connection };
 pub const NamedHost = struct { id: []const u8, display_name: []const u8 };
 pub const PreviousSshKey = struct { host_id: []const u8, destination: []const u8, fingerprint: []const u8 };
 pub const Connections = struct { named_hosts: ?[]const NamedHost = null, ssh_address_lists:bool=false, workspace_transfer_supported: bool = false, host_transfer_supported: bool = false, machine_statuses: []const MachineConnectionStatus = &.{}, last_check: ?ConnectionCheck = null, previous_ssh_keys: []const PreviousSshKey = &.{}, revision: []const u8 = "", machines: []const MachineConnection = &.{}, polar_instances: []const PolarConnection = &.{} };
@@ -275,6 +275,15 @@ pub const AttentionBadge = struct {
 };
 
 pub const PaneChoice = struct {
+    session_name: ?[]const u8 = null,
+    remote: bool = false,
+    transport: ?TransportStatus = null,
+    hidden: bool = false,
+    can_toggle: bool = false,
+    visibility_label: [:0]const u8 = "Hide Pane",
+    replacement: ?[]const u8 = null,
+    up: ?usize = null,
+    down: ?usize = null,
     icon_path: [:0]const u8,
     id: []const u8,
     number: usize,
@@ -667,6 +676,7 @@ pub const RecoveryView = extern struct {
 pub extern "c" fn polar_station_recovery_view(connected: bool, target_known: bool, pending: bool) RecoveryView;
 
 pub const Model = struct {
+    workspace_source: ?*@import("polar_station_c").StationWorkspaceSource = null,
     allocator: std.mem.Allocator,
     connection: ConnectionState = .connecting,
     host_id: ?[]u8 = null,
@@ -800,7 +810,7 @@ pub const Model = struct {
     }
 };
 
-fn transportStatus(
+pub fn transportStatus(
     lifecycle: session_runtime.Lifecycle,
 ) TransportStatus {
     return switch (lifecycle) {

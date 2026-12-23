@@ -486,11 +486,11 @@ const Group = struct {
             const optional_card = if (sections.map.get(view.id)) |title| try self.findOrCreateCard(page, title) else null;
             const is_dictate = optional_card != null and std.mem.eql(u8, optional_card.?.title, "Dictate");
             const parent = if (optional_card) |card| card.rows else self.rows_box;
-            // Keep the short CLI and tmux install buttons beside the check.
-            // The running Pane action and longer repair labels use the next line.
+            // Keep the tmux action beside its single result, including Show setup Pane.
+            // Other long repair labels use the next line.
             const inline_install = optional_card != null and !is_dictate and view.action_label != null and
                 (std.mem.eql(u8, view.state, "not_enabled") or
-                (std.mem.eql(u8, view.id, "tmux") and std.mem.eql(u8, view.state, "missing")));
+                std.mem.eql(u8, view.id, "tmux"));
             const existing: ?*Row = for (self.rows.items) |row| {
                 if (row.inline_install == inline_install and std.mem.eql(u8, row.id, view.id)) break row;
             } else null;

@@ -224,11 +224,10 @@ impl TmuxTerminalCommand {
                 attach_command,
             ]);
         }
-        // Servers may ignore SSH environment requests. The outer tmux client
-        // owns the output encoding, including when if-shell guards the attach.
-        let utf8 = if matches!(client.target, TmuxTarget::Ssh { .. }) { "-u " } else { "" };
+        // GUI Hosts may lack a locale and SSH servers may ignore it. The
+        // outer tmux client owns the encoding even for a guarded attach.
         let command = format!(
-            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} {utf8}{}",
+            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} -u {}",
             polar_ssh::shell_arguments(&tmux_args)
         );
         Ok(Self {

@@ -118,3 +118,32 @@ public func planPanePlacement(panes: [PanePlacementMember],
         return try JSONDecoder().decode(PanePlacementDecision.self, from: Data(String(cString: result).utf8))
     }
 }
+
+/// Local-only file access from the executor's serial persistence lane.
+/// Rust protects the observed version, atomic replacement and read-back.
+public final class StationLayoutFile: @unchecked Sendable {
+    private let handle = polar_station_layout_new()
+    public init() {}
+    deinit { polar_station_layout_free(handle) }
+
+    public func read(at url: URL) throws -> Data? {
+        var output: UnsafeMutablePointer<CChar>?
+        guard polar_station_layout_read(handle, url.path, &output) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard let output else { return nil }
+        defer { polar_station_desktop_string_free(output) }
+        return Data(bytes: output, count: strlen(output))
+    }
+
+    public func edit(_ data: Data, at url: URL) throws -> Data {
+        let result = data.withUnsafeBytes { buffer in
+            polar_station_layout_edit(handle, url.path, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+        }
+        guard let result else { throw CocoaError(.fileWriteUnknown) }
+        defer { polar_station_desktop_string_free(result) }
+        return Data(bytes: result, count: strlen(result))
+    }
+
+
+}

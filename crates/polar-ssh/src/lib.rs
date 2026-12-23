@@ -4,7 +4,7 @@ pub mod execution_identity;
 #[cfg(any(test, feature = "runtime"))]
 mod sftp;
 #[cfg(any(test, feature = "runtime"))]
-pub use sftp::{CreateRemoteFileError, RemoteDirectory, RemoteDirectoryEntry, RemoteEntryKind, SftpFiles};
+pub use sftp::{EntryInfo as SftpEntryInfo, CreateRemoteFileError, RemoteDirectory, RemoteDirectoryEntry, RemoteEntryKind, SftpFiles};
 #[cfg(feature = "runtime")]
 mod lease;
 #[cfg(feature = "runtime")]
@@ -36,7 +36,7 @@ use managed::ManagedSshConnection;
 #[cfg(feature = "runtime")]
 pub use lease::*;
 mod identity;
-pub use identity::{AgentKey, AgentSource, DeviceKey, PrivateKeyBinding, SshConfigurationSummary, SshPublicKey};
+pub use identity::{AgentKey, AgentSource, DeviceKey, DeviceKeyId, PrivateKeyBinding, SshConfigurationSummary, SshPublicKey};
 #[cfg(feature = "runtime")]
 pub use identity::agent::{configuration_summary, list_keys};
 mod profile;
@@ -47,6 +47,8 @@ pub use command::{prepared_terminal_script, quote_posix, shell_arguments};
 use command::{direct_command, RemotePty, SshEndpoint};
 #[cfg(feature = "runtime")]
 pub use manager::*;
+#[cfg(all(feature = "runtime", any(target_os = "linux", target_os = "macos")))]
+pub use manager::piv::enroll::create_piv_key;
 #[cfg(feature = "runtime")]
 mod setup;
 #[cfg(feature = "runtime")]

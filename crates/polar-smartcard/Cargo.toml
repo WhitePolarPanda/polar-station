@@ -1,0 +1,21 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-smartcard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+aes = { version = "=0.9.3", features = ["zeroize"] }
+des = { version = "=0.9.0", features = ["zeroize"] }
+subtle = "=2.6.1"
+hex = "=0.4.3"
+getrandom = "=0.3.4"
+flate2 = "1"
+libloading = "=0.8.9"
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+sha2.workspace = true
+thiserror.workspace = true
+x509-cert = { version = "=0.2.5", default-features = false, features = ["std"] }
+zeroize = "1"

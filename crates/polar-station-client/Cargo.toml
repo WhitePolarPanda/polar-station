@@ -7,12 +7,15 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
+desktop = ["dep:polar-station-workspace", "dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
 desktop-pairing = ["desktop", "dep:qrcode", "polar-station-protocol/mobile-pairing"]
 pairing-frames = ["polar-station-protocol/mobile-pairing"]
+keyboard = ["dep:toml", "dep:sha2", "dep:tempfile", "polar-station-protocol/mobile-terminal"]
 station-mobile = [
+    "dep:polar-tunnel", "dep:russh-sftp",
+    "keyboard",
     "pairing-frames",
-    "dep:polar-connect-race",
+    "dep:polar-connect-recovery", "dep:polar-system-events", "dep:polar-connect-race",
     "dep:polar-edge-presentation",
     "dep:polar-pki",
     "dep:rand_core",
@@ -26,7 +29,13 @@ station-mobile = [
 ]
 
 [dependencies]
+polar-tunnel = { workspace = true, features = ["wss"], optional = true }
+russh-sftp = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 polar-edge-presentation = { workspace = true, optional = true }
+polar-connect-recovery = { workspace = true, optional = true }
+polar-system-events = { workspace = true, optional = true }
 polar-connect-race = { workspace = true, optional = true }
 anyhow.workspace = true
 async-trait = { workspace = true, optional = true }
@@ -37,6 +46,7 @@ polar-runtime-paths = { workspace = true, optional = true }
 polar-station-protocol.workspace = true
 polar-tmux-types = { workspace = true, optional = true }
 polar-station-session.workspace = true
+polar-station-workspace = { workspace = true, optional = true }
 polar-dictate = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true

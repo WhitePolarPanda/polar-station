@@ -147,7 +147,7 @@ fn take_by_id(rows: &[Value]) -> Result<BTreeMap<String, Value>, String> {
     Ok(by_id)
 }
 
-fn label(value: &str) -> Result<&str, String> {
+pub(crate) fn label(value: &str) -> Result<&str, String> {
     let value = value.trim();
     if value.is_empty() || value.chars().any(char::is_control) || value.len() > 256 {
         return Err("Enter a name of 1–256 bytes without control characters".into());
@@ -261,7 +261,7 @@ impl Layout {
     }
 }
 
-fn apply_layout(workspace: &mut Value, layout: Layout) -> Result<(), String> {
+pub(crate) fn apply_layout(workspace: &mut Value, layout: Layout) -> Result<(), String> {
     let name = if workspace["name"] == layout.name {
         layout.name.as_str()
     } else {

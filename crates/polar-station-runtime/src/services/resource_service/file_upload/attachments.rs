@@ -30,6 +30,13 @@ fn source_key(row: &FileDownloadRecord) -> Option<String> {
     row.codex_session.as_ref().and_then(origin_key)
 }
 
+struct AttachmentSource {
+    id: String,
+    local_path: String,
+    remote: Option<RemoteFileLocation>,
+    origin: Option<String>,
+}
+
 fn host_label(service: &ResourceService, id: &str) -> String {
     service
         .target_registry
@@ -183,15 +190,23 @@ impl ResourceService {
     async fn attachment_sources(
         &self,
         ids: Vec<String>,
-    ) -> Result<Vec<FileDownloadRecord>, String> {
+    ) -> Result<Vec<AttachmentSource>, String> {
         let store = self.downloads.as_ref().ok_or(UNAVAILABLE)?.history.clone();
         let rows = tokio::task::spawn_blocking(move || {
             ids.into_iter()
                 .map(|id| {
-                    store
-                        .get(&id)
-                        .map_err(|_| UNAVAILABLE)?
-                        .ok_or("The original download is missing.")
+                    if let Some(receipt) = id.strip_prefix("received/") {
+                        let row = store.received(receipt).map_err(|_| UNAVAILABLE)?
+                            .ok_or("The received file is missing.")?;
+                        if !Path::new(&row.local_path).is_file() { return Err("The received file is missing."); }
+                        return Ok(AttachmentSource { id, local_path: row.local_path, remote: None, origin: None });
+                    }
+                    let row = store.get(&id).map_err(|_| UNAVAILABLE)?
+                        .ok_or("The original download is missing.")?;
+                    Ok(AttachmentSource {
+                        id, origin: source_key(&row), local_path: row.local_path,
+                        remote: Some(RemoteFileLocation { target_id: row.target_id, path: row.remote_path }),
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
@@ -260,12 +275,13 @@ impl ResourceService {
                 if route.target_id == "local" {
                     return Ok(row.local_path);
                 }
-                if row.target_id != route.target_id
-                    || source_key(&row).as_ref() != Some(&route.recipient)
+                let remote = row.remote.ok_or("Upload the received copy to the selected Host before quoting it.")?;
+                if remote.target_id != route.target_id
+                    || row.origin.as_ref() != Some(&route.recipient)
                 {
                     return Err("Only the original Thread can quote this remote path.".into());
                 }
-                Ok(row.remote_path)
+                Ok(remote.path)
             })
             .collect()
     }
@@ -395,10 +411,7 @@ impl ResourceService {
         };
         let files = downloads
             .into_iter()
-            .map(|d| {
-                let origin = source_key(&d);
-                (d.local_path, d.download_id, origin)
-            })
+            .map(|d| (d.local_path, d.id, d.origin))
             .chain(paths.into_iter().map(|p| (p, String::new(), None)))
             .collect::<Vec<_>>();
         let group = polar_identity::generation::new_uuid_v7().to_string();
@@ -506,7 +519,7 @@ impl ResourceService {
             .attachment_sources(downloads.iter().map(|r| r.0.clone()).collect())
             .await?;
         for (record, (_, path, origin)) in records.into_iter().zip(downloads) {
-            if record.local_path != path || source_key(&record) != origin {
+            if record.local_path != path || record.origin != origin {
                 return Err("Download changed. Refresh History.".into());
             }
         }

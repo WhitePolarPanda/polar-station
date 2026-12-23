@@ -61,6 +61,10 @@ impl fmt::Display for TerminalConsumerRegistrationError {
 impl std::error::Error for TerminalConsumerRegistrationError {}
 
 impl TerminalConsumerRegistry {
+    pub(super) async fn is_selected(&self,id:&str)->bool {
+        self.active.lock().await.get(id).is_some_and(|item| *item.selected.borrow())
+    }
+
     pub async fn register(
         &self,
         consumer_id: &str,

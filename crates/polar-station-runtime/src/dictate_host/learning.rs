@@ -31,18 +31,14 @@ impl LearningModel for AdamLearning {
         let mut direct;
         let mut account;
         let (runner, model) = if let Some((id, revision)) = &sample.refinement.editor {
-            let settings = self.settings.load_voice().map_err(|e| e.to_string())?;
             let binding = polar_voice_profile::Binding {
                 id: id.clone(),
                 revision: *revision,
             };
-            let (provider, profile) = settings
-                .profiles
-                .resolve(&binding, false)
-                .map_err(|e| e.to_string())?;
-            direct = profiles::runner(provider, profile, "transcreation-learning")
-                .map_err(|e| e.to_string())?;
-            (&mut direct, profile.model.clone())
+            let (runner,model)=crate::ai_services::text(&self.settings,&binding,"transcreation-learning")
+                .map_err(|e|e.to_string())?;
+            direct=runner;
+            (&mut direct,model)
         } else {
             account = self.state.lock().await;
             (&mut *account, self.model.clone())

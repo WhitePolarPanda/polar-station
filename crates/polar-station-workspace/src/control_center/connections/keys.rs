@@ -14,6 +14,7 @@ pub(in crate::control_center) fn source_label(source: Option<AgentSource>) -> &'
     match source {
         Some(AgentSource::SecureEnclave) => "Secure Enclave",
         Some(AgentSource::StationPrivate) => "Polar SSH · System keys",
+        Some(AgentSource::Piv) => "PIV smart card",
         Some(AgentSource::PasswordFido2) => "FIDO2 · Password protection",
         Some(AgentSource::Tpm) => "TPM · this computer",
         Some(AgentSource::Fido2) => "FIDO2 security key",
@@ -56,6 +57,7 @@ pub(super) fn source_groups(station_ssh: bool) -> [Vec<KeySourceOption>; 2] {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         groups[0].insert(0, option(Some(AgentSource::StationPrivate)));
         groups[0].insert(1, option(Some(AgentSource::PasswordFido2)));
+        groups[0].insert(2, option(Some(AgentSource::Piv)));
     }
     for group in &mut groups {
         group.retain(|option| accepts_key_source(station_ssh, option.source));
@@ -552,6 +554,7 @@ impl ConnectionsEngine {
         form.pending = None;
         form.checking = false;
         let recommended = match form.source {
+            HardwareKeySource::Piv => HardwareKeyType::Piv9aP384,
             HardwareKeySource::SecureEnclave => HardwareKeyType::SecureEnclaveP384,
             HardwareKeySource::StationPrivate => HardwareKeyType::StationPrivateP384,
             _ => HardwareKeyType::EcdsaP384,
@@ -567,6 +570,7 @@ impl ConnectionsEngine {
         form.message = error.or_else(|| form.options.is_empty().then(|| "This device reports no supported SSH key types.".into()));
         if !form.options.is_empty() {
             form.authorization = Some(match form.source {
+                HardwareKeySource::Piv => "Unlock once · PIN once, no touch",
                 HardwareKeySource::PasswordFido2 | HardwareKeySource::PrivateFido2 | HardwareKeySource::Fido2 => "Touch the security key",
                 _ => "Automatic",
             }.into());
@@ -575,6 +579,9 @@ impl ConnectionsEngine {
             option.kind, HardwareKeyType::PrivateFidoP384 | HardwareKeyType::PasswordFidoP384
         )) {
             form.message = Some("Server support unverified. Test the connection before relying on FIDO2 P-384.".into());
+        }
+        if form.message.is_none() && form.source == HardwareKeySource::Piv {
+            form.message = Some("Only empty slots are listed. You will need the card’s management key.".into());
         }
         if form.message.is_none() && form.source == HardwareKeySource::Tpm {
             form.message = Some("Choose the strongest key type the destination supports.".into());
@@ -596,7 +603,9 @@ impl ConnectionsEngine {
         }
         self.next_token += 1;
         if key.kind.source().agent_source().requires_station_ssh() {
-            form.message = Some(if form.source == HardwareKeySource::PasswordFido2 {
+            form.message = Some(if form.source == HardwareKeySource::Piv {
+                "Confirm the slot and enter the management key in the Polar SSH dialog."
+            } else if form.source == HardwareKeySource::PasswordFido2 {
                 "Choose a local password, then follow the instructions on your key."
             } else if form.source == HardwareKeySource::PrivateFido2 {
                 "Follow the instructions on your security key…"

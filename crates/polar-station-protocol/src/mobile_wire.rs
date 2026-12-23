@@ -16,6 +16,7 @@ pub const MOBILE_INBOX_PAGE_SIZE: usize = 20;
 pub use polar_station_inbox::RETENTION_MS as NOTICE_RETENTION_MS;
 pub const MOBILE_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MOBILE_MAX_PAIR_FRAME_BYTES: usize = 16 * 1024;
+pub const MOBILE_KEYBOARD_METHOD: &str = "station.mobile.keyboard.pack";
 pub const MOBILE_LIST_METHOD: &str = "station.mobile.sessions.list";
 pub const MOBILE_ADDRESSES_METHOD: &str = "station.mobile.host.addresses";
 pub const MOBILE_DESKTOP_TABS_METHOD: &str = "station.mobile.sessions.tabs";
@@ -36,6 +37,7 @@ pub const MOBILE_TERMINAL_CLOSE_METHOD: &str = "station.mobile.terminal.close";
 pub const MOBILE_TERMINAL_RESIZE_METHOD: &str = "station.mobile.terminal.resize";
 pub const MOBILE_TERMINAL_INPUT_METHOD: &str = "station.mobile.terminal.input";
 pub const MOBILE_TERMINAL_HISTORY_METHOD: &str = "station.mobile.terminal.history";
+pub const MOBILE_QUERY_ANSWER_METHOD: &str = "station.mobile.session.query.answer";
 pub const MOBILE_SEND_METHOD: &str = "station.mobile.session.send";
 pub const MOBILE_RECEIPT_METHOD: &str = "station.mobile.session.receipt";
 pub const MOBILE_ACTIVATE_METHOD: &str = "pair.activate";
@@ -147,6 +149,10 @@ impl MobileInboxPositionV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MobileInboxItemV1 {
+    /// Event identity survives terminal retirement and never grants access.
+    pub execution_target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
     pub id: String,
     pub title: String,
     pub summary: String,
@@ -335,7 +341,7 @@ pub struct MobileTerminalResizeV1 {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MobileTerminalKeyV1 {
-    Enter, Backspace, Escape, Tab, Up, Down, Left, Right, Control(char),
+    Enter, Backspace, Escape, Tab, Up, Down, Left, Right, Control(char), Chord(String),
 }
 
 impl MobileTerminalKeyV1 {
@@ -351,8 +357,53 @@ impl MobileTerminalKeyV1 {
             Self::Right => "Right".into(),
             Self::Control(letter) if letter.is_ascii_lowercase() => format!("C-{letter}"),
             Self::Control(_) => return None,
+            Self::Chord(value) => return terminal_chord(&value),
         })
     }
+}
+
+/// Map a closed vocabulary to tmux names. Never pass arbitrary command text.
+pub fn terminal_chord(value: &str) -> Option<String> {
+    let (prefix, base) = value.rsplit_once('+').unwrap_or(("", value));
+    if prefix.is_empty() && value.contains('+') {
+        return None;
+    }
+    let key = match (prefix, base) {
+        ("Shift", "Tab") => "BTab",
+        ("Shift", "Enter") => "S-Enter",
+        ("Alt", "Enter") => "M-Enter",
+        ("Alt", "Backspace") => "M-BSpace",
+        ("", "PageUp") => "PPage",
+        ("", "PageDown") => "NPage",
+        ("", "Insert") => "IC",
+        ("", "Delete") => "DC",
+        ("", "Backspace") => "BSpace",
+        ("", "Esc") => "Escape",
+        (
+            "",
+            "Home" | "End" | "Space" | "Tab" | "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7"
+            | "F8" | "F9" | "F10" | "F11" | "F12",
+        ) => base,
+        (_, "Up" | "Down" | "Left" | "Right") => {
+            let modifier = match prefix {
+                "" => "",
+                "Shift" => "S-",
+                "Alt" => "M-",
+                "Ctrl" => "C-",
+                "Ctrl+Shift" => "C-S-",
+                "Alt+Shift" => "M-S-",
+                "Ctrl+Alt" => "C-M-",
+                _ => return None,
+            };
+            return Some(format!("{modifier}{base}"));
+        }
+        ("Ctrl" | "Alt", _) if base.len() == 1 && base.as_bytes()[0].is_ascii_alphabetic() => {
+            let modifier = if prefix == "Ctrl" { "C" } else { "M" };
+            return Some(format!("{modifier}-{}", base.to_ascii_lowercase()));
+        }
+        _ => return None,
+    };
+    Some(key.to_owned())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -360,6 +411,7 @@ impl MobileTerminalKeyV1 {
 pub enum MobileTerminalEventV1 {
     Text(String),
     Key(MobileTerminalKeyV1),
+    Click { column: u16, row: u16, right: bool, drag_to: Option<(u16, u16)> },
     Scroll { steps: i8, column: u16, row: u16, mode: Option<MobileScrollMode> },
 }
 
@@ -399,6 +451,14 @@ pub struct MobileTerminalInputV1 {
 pub struct MobileTerminalHistoryCursorV1 {
     pub offset: u32,
     pub anchor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileQueryAnswerV1 {
+    pub locator: MobileSessionLocatorV1,
+    pub token: String,
+    pub answers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -596,4 +656,59 @@ impl MobilePairHostOfferV1 {
             &self.authorization,
         ))
     }
+}
+
+
+
+/// Optional on mobile v7. Authority always comes from the activated WSS peer.
+pub const MOBILE_FEEDS_METHOD: &str = "station.mobile.feeds.watch";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileFeedV1 {
+    None,
+    Inbox,
+    Sessions,
+    DesktopTabs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileFeedWatchV1 {
+    pub subscription_id: u64,
+    pub visible: MobileFeedV1,
+    pub constrained: bool,
+    #[serde(default)]
+    pub extended: bool,
+    pub view: Option<crate::MobileCatalogViewV1>,
+    pub status_filter: Option<String>,
+    pub inbox_since: Option<String>,
+    pub since_cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileFeedWatchAckV1 {
+    pub subscription_id: u64,
+    pub grant_id: String,
+    pub grant_revision: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileFeedEventV1 {
+    pub version: u16,
+    pub kind: String,
+    pub subscription_id: u64,
+    pub seq: u64,
+    pub feed: MobileFeedV1,
+    pub update: MobileFeedUpdateV1,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MobileFeedUpdateV1 {
+    Inbox { base: Option<String>, page: MobileInboxPageV1 },
+    Sessions { base: Option<String>, host_label: String, page: crate::MobileCatalogPageV1 },
+    Resync,
 }

@@ -146,6 +146,15 @@ impl AttachmentRuntime {
         if consumer.binding().is_none() || self.pending_attach.is_some() {
             return;
         }
+        if let Some(status) = consumer.binding().and_then(|b| {
+            services.ssh_connections.supervised_status(b.execution_target.as_str())
+        }) {
+            if status.status != SshConnectionStatus::Connected {
+                self.retry.wait_for_ssh(status.waiting_for);
+                return;
+            }
+        }
+        if self.retry.ssh_wait.is_some() { self.retry.reset(); }
         self.retry.pause();
         self.redraw_deadline = None;
         self.last_probe_unix_ms = Some(
@@ -269,7 +278,7 @@ pub async fn serve_mobile_bridge(
     can_resize: bool,
 ) -> Result<()> {
     reference.validate()?;
-    serve_bridge_mode(stream, state, hello, false, Some(reference), can_resize, None).await
+    serve_bridge_mode(stream, state, hello, can_resize, Some(reference), can_resize, None).await
 }
 
 async fn serve_bridge_mode(
@@ -307,6 +316,7 @@ async fn serve_bridge_mode(
     let mut program: Option<program_status::View> = None;
     let result: Result<()> = async {
         let (mut reader, mut writer) = stream.into_split();
+        let mut transport_events = state.ssh_connections.subscribe_status_changes();
         runtime.start(&state, &consumer);
         consumer.project_recovery(&runtime.retry, runtime.pending_attach.is_some(), runtime.last_probe_unix_ms, false);
         local_ipc::write_terminal_bridge_frame(&mut writer, &consumer.status_frame()).await?;
@@ -320,7 +330,6 @@ async fn serve_bridge_mode(
         let mut observed_session_state = state.sessions.snapshot().await.sessions.into_iter()
             .find(|s| consumer.binding().is_some_and(|binding| s.key == SessionKeyV1::from(binding.clone())))
             .map(|s| (s.key, s.lifecycle, s.transport_generation));
-        let mut transport_events = state.ssh_connections.subscribe_status_changes();
         // Keep partial headers/payloads across unrelated status and timer events.
         let mut focus_ordinal: u64 = 0;
         let mut reading = Box::pin(local_ipc::read_terminal_bridge_frame(&mut reader));
@@ -350,7 +359,13 @@ async fn serve_bridge_mode(
             event = async { match runtime.control.events.as_mut() { Some(events) => events.recv().await, None => std::future::pending().await } } => {
                 match event {
                     Ok(polar_tmux_core::TmuxControlEvent::WindowGeometry { window_id, columns, rows, .. }) => {
+                        let confirmed = runtime.control.status.phase == polar_station_protocol::TerminalControlPhaseV1::Observed;
                         let changed = runtime.control.geometry(&window_id, columns, rows, consumer.terminal_size());
+                        if mobile_resize && confirmed && changed && runtime.control.reclaim_mobile_viewport() {
+                            if let Some(active) = runtime.backend.as_mut() {
+                                runtime.control.reconcile(active, consumer.terminal_size())?;
+                            }
+                        }
                         if changed && control_v2 { local_ipc::write_terminal_bridge_frame(&mut writer, &TerminalBridgeFrameV1::ControlStatus(runtime.control.status.clone())).await?; }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => runtime.control.events = None,
@@ -408,6 +423,7 @@ async fn serve_bridge_mode(
                         // grid; current foreground state is confirmed on Ready.
                         runtime.attaching_transport = installed.transport_generation;
                         runtime.redraw_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                        consumer.status.codex_tui = installed.backend.codex_tui && consumer.read_only_reference.is_none();
                         runtime.backend = Some(installed.backend);
                         // First output proves readiness; client counts arrive through Control Mode.
                     },
@@ -476,6 +492,7 @@ async fn serve_bridge_mode(
                         Err(_) => state.sessions.snapshot().await.sessions.into_iter().find(|s| s.key == key)
                             .map(|s| (s.key, s.lifecycle, s.transport_generation)),
                     };
+                    if runtime.retry.ssh_wait.is_some() { continue; }
                     let changed = current != observed_session_state;
                     observed_session_state = current.clone();
                     if consumer.recovery_feedback && consumer.read_only_reference.is_none() && consumer.binding().is_some_and(|b|b.source.is_none()) {
@@ -524,12 +541,10 @@ async fn serve_bridge_mode(
                     }
                     TerminalBridgeFrameV1::Control(intent) => {
                         if !control_v2 || intent.binding_generation != consumer.status().content_generation { continue; }
-                        let Some(epoch) = state.terminal_consumers.select(&intent.native_instance_id, intent.sequence, &consumer_id, consumer_generation, intent.focused).await else { continue; };
-                        runtime.control.epoch = Some(epoch);
                         let focused = intent.focused;
                         let cause = intent.cause;
                         let size = intent.size;
-                        if runtime.control.accept(intent) {
+                        if runtime.control.select_intent(&state.terminal_consumers, &consumer_id, consumer_generation, intent).await {
                             // A rejected viewport cannot change the cached size
                             // that the next genuine input will reconcile.
                             consumer.resize(size)?;
@@ -548,14 +563,19 @@ async fn serve_bridge_mode(
                         focus_ordinal += 1;
                         tracing::info!(target: "polar_station_operation", component="Host", event="bridge_focus_received", consumer_id=consumer_id.as_str(), generation=consumer_generation, content_generation=binding_generation, ordinal=focus_ordinal, focused, columns=size.columns, rows=size.rows);
                         if binding_generation == consumer.status().content_generation && consumer.status().lifecycle == TerminalConsumerLifecycleV1::Ready {
-                            consumer.resize(size)?;
-                            runtime.control.accept(polar_station_protocol::TerminalControlIntentV1 {
-                                native_instance_id: format!("legacy-{consumer_id}"), sequence: focus_ordinal,
-                                binding_generation, viewport_revision: focus_ordinal, focused,
+                            let intent = polar_station_protocol::TerminalControlIntentV1 {
+                                native_instance_id: if mobile_resize { consumer_id.clone() } else { format!("legacy-{consumer_id}") },
+                                sequence: focus_ordinal, binding_generation, viewport_revision: focus_ordinal, focused,
                                 cause: polar_station_protocol::TerminalControlCauseV1::Selection, size,
-                            });
+                            };
+                            if mobile_resize {
+                                if !runtime.control.select_intent(&state.terminal_consumers, &consumer_id, consumer_generation, intent).await { continue; }
+                            } else {
+                                runtime.control.accept(intent);
+                            }
+                            consumer.resize(size)?;
                             if let Some(active) = runtime.backend.as_mut() {
-                                active.focus(focused).await?;
+                                active.focus_epoch(focused, runtime.control.epoch.clone()).await?;
                                 runtime.control.reconcile(active, size)?;
                             }
                         }
@@ -573,6 +593,9 @@ async fn serve_bridge_mode(
                     }
                     TerminalBridgeFrameV1::Retry => {
                         if consumer.binding().is_some() && !matches!(consumer.status().lifecycle, TerminalConsumerLifecycleV1::Ready | TerminalConsumerLifecycleV1::Ended) && runtime.pending_attach.is_none() && runtime.backend.is_none() {
+                            if let Some(binding) = consumer.binding() {
+                                state.ssh_connections.retry_now(binding.execution_target.as_str()).await;
+                            }
                             let check = consumer.recovery_prompt.is_some();
                             runtime.retry.reset();
                             consumer.transport_lost(None)?;
@@ -788,25 +811,10 @@ async fn serve_bridge_mode(
                             SshConnectionStatus::Offline => "offline",
                             SshConnectionStatus::Connected => "connected",
                         });
-                        runtime.pending_attach = None;
-                        if matches!(
-                            consumer.status().lifecycle,
-                            TerminalConsumerLifecycleV1::Ready
-                                | TerminalConsumerLifecycleV1::Connecting
-                                | TerminalConsumerLifecycleV1::Unavailable
-                        ) {
-                            if let Some(active) = runtime.backend.take() {
-                                active.stop();
-                            }
-                            if consumer.transport_lost(None)? == RecoveryDisposition::Recover {
-                                runtime.cancel();
-                                runtime.retry.failed();
-                                local_ipc::write_terminal_bridge_frame(
-                                    &mut writer,
-                                    &consumer.status_frame(),
-                                )
-                                .await?;
-                            }
+                        if !matches!(consumer.status().lifecycle, TerminalConsumerLifecycleV1::Ended | TerminalConsumerLifecycleV1::Detached) {
+                            runtime.cancel();
+                            runtime.retry.wait_for_ssh(event.waiting_for);
+                            consumer.transport_lost(None)?;
                         }
                     }
                     SshConnectionStatus::Connected => {
@@ -819,6 +827,7 @@ async fn serve_bridge_mode(
                             && (runtime.backend.is_none() || consumer.requires_transport_reconcile(latest.as_ref()))
                         {
                             drop(runtime.retire_backend());
+                            runtime.retry.reset();
                             let _ = consumer.transport_lost(None)?;
                             runtime.start(&state, &consumer);
                             local_ipc::write_terminal_bridge_frame(
@@ -855,6 +864,11 @@ fn start_terminal_attach(
     let ssh = state.ssh_connections.clone();
     let lifecycle = state.session_lifecycle.clone();
     let sessions = state.sessions.clone();
+    let remote = consumer.binding()
+        .and_then(|b| targets.get(b.execution_target.as_str()))
+        .filter(|target| target.ssh_destination().is_some());
+    let registry = state.terminal_consumers.clone();
+    let id = consumer.status().consumer_id.clone();
     let attempt = async move {
         if !matches!(cause, AttachCause::Observe) {
             let b = consumer.binding().context("Pane closed")?;
@@ -929,6 +943,9 @@ fn start_terminal_attach(
         attach_terminal(consumer, targets, ssh, lifecycle, lifetimes).await
     };
     async move {
+        let _slots = if let Some(target) = remote {
+            Some(target.attach_slot(registry.is_selected(&id).await).await)
+        } else { None };
         tokio::time::timeout(Duration::from_secs(15), attempt)
             .await
             .context("Terminal connection probe timed out")?

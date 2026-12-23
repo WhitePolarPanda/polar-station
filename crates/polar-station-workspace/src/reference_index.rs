@@ -129,3 +129,38 @@ impl SessionReferenceIndex {
         }
     }
 }
+
+/// Native pane IDs and external tmux names are not the UUIDs in the old
+/// WorkspaceCatalog. Keep the target in both keys, even for a known thread.
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+pub(crate) enum BindingKey {
+    Session(String, String),
+    Thread(String, String),
+}
+
+#[derive(Default)]
+pub(crate) struct ViewReferences {
+    by_key: std::collections::HashMap<BindingKey, std::collections::HashSet<(u64, String, usize)>>,
+}
+
+impl ViewReferences {
+    pub fn track(&mut self, key: BindingKey, view: u64, tab: &str, slot: usize) {
+        self.by_key
+            .entry(key)
+            .or_default()
+            .insert((view, tab.to_owned(), slot));
+    }
+
+    pub fn remove(&mut self, key: &BindingKey, view: u64, tab: &str, slot: usize) {
+        if let Some(entries) = self.by_key.get_mut(key) {
+            entries.remove(&(view, tab.to_owned(), slot));
+            if entries.is_empty() {
+                self.by_key.remove(key);
+            }
+        }
+    }
+
+    pub fn affected(&self, key: &BindingKey) -> impl Iterator<Item = &(u64, String, usize)> {
+        self.by_key.get(key).into_iter().flatten()
+    }
+}

@@ -1,44 +1,12 @@
 //! Local-only native file adapters. No native structure is sent to a Host.
 use super::*;
 use crate::workspace_settings as settings;
-use polar_station_protocol::{PaneContentBindingV1, PolarConnectionV1, PortableHostV1};
+use polar_station_protocol::{PaneContentBindingV1, PolarConnectionV1};
 use serde_json::{json, Value};
 use crate::control_center::native_action::{tab_group, tab_numbers, TabGroupAction};
 
-#[derive(Deserialize, Serialize)]
-struct SavedWorkspace {
-    id: String,
-    name: String,
-    selected_tab_id: String,
-    managed_terminal_font_size_points: u8,
-    tabs: Vec<SavedTab>,
-    #[serde(default)]
-    portable_hosts: Option<Vec<PortableHostV1>>,
-    #[serde(default)]
-    portable_source_workspace_id: Option<String>,
-}
-#[derive(Deserialize, Serialize)]
-struct SavedTab {
-    id: String,
-    title: String,
-    #[serde(alias = "mode")]
-    display_mode: Mode,
-    main_pane_id: Option<String>,
-    #[serde(default)]
-    canonical_pane_ids: Vec<String>,
-    visual_pane_ids: Vec<String>,
-    #[serde(default)]
-    split_ratios: Option<Vec<f64>>,
-    panes: Vec<SavedPane>,
-}
-#[derive(Deserialize, Serialize)]
-struct SavedPane {
-    id: String,
-    execution_target_id: Option<String>,
-    tmux_session_id: Option<String>,
-    content: Option<StationPaneContentV1>,
-    source: Option<TerminalSourceV1>,
-}
+use crate::schema::native::{SavedPane, SavedWorkspace};
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
@@ -356,15 +324,11 @@ pub fn dispatch(request: Request) -> Result<Value, String> {
                         content,
                     });
                 }
-                let canonical_pane_ids = if tab.canonical_pane_ids.is_empty() {
-                    panes.iter().map(|p| p.id.clone()).collect()
-                } else {
-                    tab.canonical_pane_ids
-                };
+                let canonical_pane_ids = tab.canonical_pane_ids.unwrap_or_else(|| panes.iter().map(|p| p.id.clone()).collect());
                 tabs.push(Tab {
                     id: tab.id,
                     title: tab.title,
-                    display_mode: tab.display_mode,
+                    display_mode: tab.display_mode.or(tab.mode).ok_or("Missing display mode")?,
                     main_pane_id: tab.main_pane_id,
                     canonical_pane_ids,
                     visual_pane_ids: tab.visual_pane_ids,

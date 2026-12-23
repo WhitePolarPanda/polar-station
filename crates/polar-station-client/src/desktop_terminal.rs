@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -117,6 +117,7 @@ pub struct DesktopTerminal {
     status: watch::Receiver<Option<TerminalConsumerStatusV1>>,
     control: watch::Receiver<TerminalControlStatusV1>,
     generation: Arc<AtomicU64>,
+    selected: Arc<AtomicBool>,
     close: Option<oneshot::Sender<()>>,
 }
 
@@ -127,6 +128,15 @@ impl DesktopTerminal {
 
     pub fn status(&self) -> Option<TerminalConsumerStatusV1> {
         self.status.borrow().clone()
+    }
+
+    pub fn codex_reading_available(&self) -> bool {
+        self.is_ready()
+            && self.selected.load(Ordering::Acquire)
+            && self.status.borrow().as_ref().is_some_and(|status| {
+                status.lifecycle == TerminalConsumerLifecycleV1::Ready && status.codex_tui
+            })
+            && self.control.borrow().phase != polar_station_protocol::TerminalControlPhaseV1::Failed
     }
 
     pub fn control_status(&self) -> TerminalControlStatusV1 {
@@ -194,6 +204,7 @@ pub(super) struct TerminalTask {
     status: watch::Sender<Option<TerminalConsumerStatusV1>>,
     control: watch::Sender<TerminalControlStatusV1>,
     generation: Arc<AtomicU64>,
+    selected: Arc<AtomicBool>,
     binding_generation: Arc<AtomicU64>,
     close: oneshot::Receiver<()>,
     wake: Wake,
@@ -255,6 +266,7 @@ impl TerminalTask {
         let (control, control_rx) = watch::channel(Default::default());
         let (close, close_rx) = oneshot::channel();
         let generation = Arc::new(AtomicU64::new(0));
+        let selected = Arc::new(AtomicBool::new(false));
         let output_epoch = Arc::new(AtomicU64::new(BINDING_GENERATION));
         Ok(TerminalLaunch {
             terminal: DesktopTerminal {
@@ -265,6 +277,7 @@ impl TerminalTask {
                 status: status_rx,
                 control: control_rx,
                 generation: generation.clone(),
+                selected: selected.clone(),
                 close: Some(close),
             },
             task: Self {
@@ -277,6 +290,7 @@ impl TerminalTask {
                 status,
                 control,
                 generation,
+                selected,
                 binding_generation: Arc::new(AtomicU64::new(BINDING_GENERATION)),
                 close: close_rx,
                 wake,
@@ -585,6 +599,11 @@ impl TerminalTask {
             return false;
         }
         self.native_selection = Some(NativeSelection { instance, sequence, focused, cause });
+        // Native selection is authoritative for the PTY, including when a
+        // shared Surface moves without a Ghostty responder transition.
+        if self.selected.swap(focused, Ordering::AcqRel) != focused {
+            (self.wake)();
+        }
         true
     }
 

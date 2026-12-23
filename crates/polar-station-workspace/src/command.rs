@@ -197,9 +197,24 @@ impl WorkspaceEngine {
             }
         }
 
+        let target = envelope.command.workspace_id();
         let mut candidate = catalog.clone();
-        let impact = apply_to_candidate(&mut candidate, envelope.command)?;
-        candidate.revision = candidate.revision.next();
+        let mut impact = apply_to_candidate(&mut candidate, envelope.command)?;
+        if &candidate == catalog {
+            impact = PendingRuntimeImpact::None;
+        } else {
+            candidate.revision = catalog.revision.checked_next()?;
+            if let Some(id) = target {
+                if let (Some(before), Some(after)) = (
+                    catalog.workspace(id),
+                    candidate.workspaces.iter_mut().find(|w| w.id == id),
+                ) {
+                    if before != after {
+                        after.revision = before.revision.checked_next()?;
+                    }
+                }
+            }
+        }
         validate_catalog(&candidate)?;
         Ok(WorkspaceTransition {
             automatic_apply_candidate: impact == PendingRuntimeImpact::InPlaceCandidate,
@@ -244,7 +259,6 @@ fn apply_to_candidate(
             )?;
             let workspace = workspace_mut(catalog, workspace_id)?;
             workspace.name = name;
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::None)
         }
         WorkspaceCommand::DeleteWorkspace { workspace_id } => {
@@ -273,7 +287,6 @@ fn apply_to_candidate(
             workspace.selected_tab_id = tab.id;
             workspace.selected_pane_id = None;
             workspace.tabs.push(tab);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::AddTabWithId {
@@ -286,7 +299,6 @@ fn apply_to_candidate(
             workspace.selected_tab_id = tab.id;
             workspace.selected_pane_id = None;
             workspace.tabs.push(tab);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::SelectTab {
@@ -300,7 +312,6 @@ fn apply_to_candidate(
                 .copied();
             workspace.selected_tab_id = tab_id;
             workspace.selected_pane_id = selected_pane_id;
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::RenameTab {
@@ -311,7 +322,6 @@ fn apply_to_candidate(
             validate_label(&title, "tab title", WorkspaceErrorCode::TabTitleInvalid)?;
             let workspace = workspace_mut(catalog, workspace_id)?;
             tab_mut(workspace, tab_id)?.title = title;
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::ReorderTab {
@@ -330,7 +340,6 @@ fn apply_to_candidate(
             }
             let tab = workspace.tabs.remove(from_index);
             workspace.tabs.insert(to_index, tab);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::DeleteTab {
@@ -362,7 +371,6 @@ fn apply_to_candidate(
                     .first()
                     .copied();
             }
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::ReplacementMayBeRequired)
         }
         WorkspaceCommand::DeleteTabWithReplacement {
@@ -392,7 +400,6 @@ fn apply_to_candidate(
             workspace.selected_tab_id = replacement.id;
             workspace.selected_pane_id = None;
             workspace.tabs.push(replacement);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::ReplacementMayBeRequired)
         }
         WorkspaceCommand::AssignSession {
@@ -451,7 +458,6 @@ fn apply_to_candidate(
             if removed_was_selected {
                 workspace.selected_pane_id = replacement_selection;
             }
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::ReplacementMayBeRequired)
         }
         WorkspaceCommand::ReorderPane {
@@ -479,7 +485,6 @@ fn apply_to_candidate(
                 .ok_or_else(pane_not_found)?;
             let visual_pane = tab.visual_pane_ids.remove(visual_from_index);
             tab.visual_pane_ids.insert(to_index, visual_pane);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::MovePane {
@@ -533,7 +538,6 @@ fn apply_to_candidate(
             if workspace.tabs[to_tab_index].display_mode == DisplayMode::Focus {
                 workspace.tabs[to_tab_index].focused_pane_id = Some(pane_id);
             }
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::ReplacementMayBeRequired)
         }
         WorkspaceCommand::SetDisplayMode {
@@ -553,7 +557,6 @@ fn apply_to_candidate(
             if display_mode == DisplayMode::Focus && tab.focused_pane_id.is_none() {
                 tab.focused_pane_id = tab.panes.first().map(|pane| pane.id);
             }
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::SelectFocusPane {
@@ -569,7 +572,6 @@ fn apply_to_candidate(
             tab.focused_pane_id = Some(pane_id);
             workspace.selected_tab_id = tab_id;
             workspace.selected_pane_id = Some(pane_id);
-            bump_workspace(workspace);
             Ok(PendingRuntimeImpact::InPlaceCandidate)
         }
         WorkspaceCommand::FocusPrevious { workspace_id } => {
@@ -644,7 +646,6 @@ fn move_focus(
             })?,
     };
     tab.focused_pane_id = Some(next);
-    bump_workspace(workspace);
     Ok(PendingRuntimeImpact::InPlaceCandidate)
 }
 
@@ -696,7 +697,6 @@ fn assign_session(
     tab.visual_pane_ids.push(pane_id);
     workspace.selected_tab_id = tab_id;
     workspace.selected_pane_id = Some(pane_id);
-    bump_workspace(workspace);
     Ok(PendingRuntimeImpact::InPlaceCandidate)
 }
 
@@ -720,10 +720,6 @@ fn tab_mut(
         .iter_mut()
         .find(|tab| tab.id == tab_id)
         .ok_or_else(tab_not_found)
-}
-
-fn bump_workspace(workspace: &mut Workspace) {
-    workspace.revision = workspace.revision.next();
 }
 
 fn normalize_focus_after_removal(

@@ -198,6 +198,7 @@ impl SshConnectionManager {
                 jump_host_id,
             } => {
                 let jump = self.jump_connection(&jump_host_id).await.map_err(|error| {
+                    if error.code()==SshConnectionErrorCode::AccessUnavailable {return error;}
                     let mut failure = path_failure("The jump host could not connect.");
                     failure.path_errors.push(format!(
                         "Jump host {jump_host_id}: {}",
@@ -236,7 +237,9 @@ impl SshConnectionManager {
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let password_grant = None::<()>;
-        if identity.source.requires_station_ssh() && password_grant.is_none() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let card = self.piv_grant(identity, target_id, user, host_fingerprint)?;
+        if identity.source.requires_station_ssh() && password_grant.is_none() && identity.source != crate::AgentSource::Piv {
             #[cfg(target_os = "macos")]
             {
                 let authorized = if let Some(target) = target_id {
@@ -246,8 +249,17 @@ impl SshConnectionManager {
                         user: user.to_owned(), server_fingerprint: host_fingerprint.to_owned(),
                         identity: identity.clone(),
                     };
-                    tokio::task::spawn_blocking(move || macos_private::approved(&target, &binding))
-                        .await.is_ok_and(|result| result.unwrap_or(false))
+                    let check=tokio::task::spawn_blocking(move || macos_private::approved(&target, &binding))
+                        .await.map_err(|_|master_unavailable())?;
+                    match check {
+                        Ok(approved)=>approved,
+                        Err(error) if macos_private::access_unavailable(&error)=>{
+                            return Err(SshConnectionError::new(SshConnectionErrorCode::AccessUnavailable,
+                                "Unlock this Mac to resume the SSH connection."));
+                        }
+                        Err(_)=>return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                            "Cannot read this host’s protected SSH authorization. Check Keychain access.")),
+                    }
                 } else {
                     self.private_key_probe
                 };
@@ -290,6 +302,10 @@ impl SshConnectionManager {
             } else {
                 None
             };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(grant) = card {
+                return piv::authenticate(handshake, user, grant).await.map_err(SshConnectionError::setup_error);
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(grant) = password_grant {
                 return handshake.authenticate_scoped_fido(user, move || {

@@ -152,7 +152,12 @@ impl LearningState {
                 if let Some(index)=retire {let rule=self.preferences.rules.get_mut(index).ok_or("Learning rule no longer exists")?;rule.retired=true;rule.reason="Disabled by user".into();}
                 if clear {
                     for rule in &mut self.preferences.rules{rule.retired=true;rule.reason="Cleared by user".into();}
-                    self.pending.clear();self.cleared_at_ms=now_ms;
+                }
+                // The same transaction invalidates in-flight completions. On
+                // re-enable also reject edits delayed across the opt-out.
+                if clear || !enabled || self.preferences.disabled {
+                    self.pending.clear();
+                    self.cleared_at_ms = self.cleared_at_ms.max(now_ms);
                 }
                 self.preferences.disabled = !enabled;
                 self.preferences.revision=self.preferences.revision.checked_add(1).ok_or("Learning preference revision exhausted")?;
@@ -186,6 +191,8 @@ impl LearningRuntime {
             self.wake.notified().await;
             loop {
                 let state=self.store.load()?;
+                // Older Hosts could persist an off switch alongside queued work.
+                if state.preferences.disabled { break; }
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|v|v.as_millis().min(u128::from(u64::MAX)) as u64);
                 let Some(pending)=state.pending.values().find(|p|!p.failed || now.saturating_sub(p.sample.created_at_ms)>SAMPLE_TTL_MS) else {break};
                 let result=if now.saturating_sub(pending.sample.created_at_ms)>SAMPLE_TTL_MS {Some(vec![])}else{self.model.infer(&pending.sample).await.ok()};

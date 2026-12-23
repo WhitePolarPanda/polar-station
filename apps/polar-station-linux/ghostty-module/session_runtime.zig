@@ -42,6 +42,7 @@ const SessionWire = struct {
     key: KeyWire,
     display_name: []const u8,
     lifecycle: Lifecycle,
+    close_codex_panes: bool = false,
     revision: u64,
     attention: ?Attention = null,
 };
@@ -81,6 +82,7 @@ const Entry = struct {
     tmux_session_id: []u8,
     display_name: []u8,
     lifecycle: Lifecycle,
+    close_codex_panes: bool = false,
     revision: u64,
     attention: ?Attention,
 };
@@ -122,6 +124,14 @@ pub const Cache = struct {
         var key_buffer: [1024]u8 = undefined;
         const key = cacheKey(&key_buffer, execution_target, tmux_session_id) catch return null;
         return if (self.entries.get(key)) |entry| entry.attention else null;
+    }
+
+    pub fn shouldCloseCodexPane(self: *const Cache, target: []const u8, id: []const u8) bool {
+        if (!std.mem.startsWith(u8, id, "station-session-")) return false;
+        var buffer: [1024]u8 = undefined;
+        const key = cacheKey(&buffer, target, id) catch return false;
+        const entry = self.entries.get(key) orelse return false;
+        return entry.close_codex_panes and (entry.lifecycle == .ended or entry.lifecycle == .unavailable);
     }
 
     pub fn lifecycle(
@@ -294,6 +304,7 @@ pub const Cache = struct {
             self.allocator.free(existing.display_name);
             existing.display_name = display_name;
             existing.lifecycle = session.lifecycle;
+            existing.close_codex_panes = session.close_codex_panes;
             existing.revision = session.revision;
             freeAttention(self.allocator, existing.attention);
             existing.attention = try cloneAttention(self.allocator, session.attention);
@@ -318,6 +329,7 @@ pub const Cache = struct {
             .tmux_session_id = tmux_session_id,
             .display_name = display_name,
             .lifecycle = session.lifecycle,
+            .close_codex_panes = session.close_codex_panes,
             .revision = session.revision,
             .attention = try cloneAttention(self.allocator, session.attention),
         });
@@ -418,6 +430,8 @@ fn cacheKey(
         .{ execution_target, tmux_session_id },
     );
 }
+
+
 
 
 

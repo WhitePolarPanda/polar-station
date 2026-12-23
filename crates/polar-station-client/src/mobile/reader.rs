@@ -1,5 +1,6 @@
 //! A visible reader owns its continuation. Sibling readers share the transport
 //! and cache, but advancing one never consumes another reader's position.
+mod feeds;
 use super::runtime::{shared_read, Call, Client, Operation, ReadFlights};
 use anyhow::{ensure, Result};
 use polar_station_protocol::mobile_wire::{MobileDesktopTabPageV1, MobileDesktopTabV1};
@@ -174,6 +175,7 @@ pub struct Reader {
     position: Mutex<Position>,
     window: AtomicU64,
     closed: AtomicBool,
+    feed_token: Mutex<Option<usize>>,
 }
 
 impl Reader {
@@ -181,6 +183,11 @@ impl Reader {
         ensure!(source.params.is_object(), "Invalid reader parameters");
         ensure!(source.operation.paged(), "Invalid reader operation");
         client.check_reader(&source.host, source.operation)?;
+        if matches!(source.operation, Operation::Inbox | Operation::Sessions | Operation::DesktopTabs) {
+            if let (Some(offer),Some(cache)) = (client.pairing_offer, client.reader_cache()) {
+                cache.lock().expect("Station cache").bind_feeds(&source.host, &offer.to_string(), None)?;
+            }
+        }
         if matches!(
             source.operation,
             Operation::Conversation | Operation::History
@@ -211,11 +218,15 @@ impl Reader {
             position: Mutex::default(),
             window: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            feed_token: Mutex::default(),
         }))
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Some(token) = self.feed_token.lock().expect("Station feed token").take() {
+            self.client.cancel_feed(token);
+        }
         self.window.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -616,14 +627,14 @@ impl Reader {
             position.advanced |= !pages.is_empty();
             return Ok(json!({"page":pages,"has_more":position.next.is_some()}));
         }
-        let advancing = matches!(intent, ReaderIntent::Advance);
+        let mut advancing = matches!(intent, ReaderIntent::Advance);
         let mut params = if advancing {
             let position = self.position.lock().expect("Station reader position");
             if requested.as_ref() != Some(&position.next) {
                 return Ok(json!({"page": null, "has_more":position.next.is_some()}));
             }
             let Some(next) = position.next.clone() else {
-                if self.source.operation == Operation::Inbox && self.source.params["history"].is_string() {
+                if matches!(self.source.operation, Operation::Notice | Operation::Inbox) {
                     return Ok(json!({"page":null,"has_more":false}));
                 }
                 anyhow::bail!("End of Station history");
@@ -644,21 +655,40 @@ impl Reader {
                 params["since_cursor"] = json!(since);
             }
         }
-        let mut page = self
+        let result = self
             .read(
                 &params,
                 matches!(intent, ReaderIntent::Cached),
                 matches!(intent, ReaderIntent::Refresh),
             )
-            .await?;
+            .await;
+        let mut page = match result {
+            // Inbox cursors include the Host's notice revision. Never reuse an
+            // expired cursor or restart a notice's own history at the feed head.
+            Err(error) if advancing && self.source.operation == Operation::Inbox
+                && params.get("history").is_none()
+                && error.to_string() == "invalid_request: Invalid notification cursor" =>
+            {
+                let expired = params["before"].clone();
+                params = self.source.params.clone();
+                let mut head = self.read(&params, false, true).await?;
+                if head["next"] == expired {
+                    return Err(error);
+                }
+                advancing = false;
+                head["restarted"] = json!(true);
+                head
+            }
+            other => other?,
+        };
         if scoped && matches!(intent, ReaderIntent::Refresh)
-            && (params["since_cursor"].is_null() || page["replace"] == true)
             && !page["page"]["next_page_cursor"].is_null()
         {
             let previous_count = self.position.lock().expect("Station reader position").rows.len();
             let mut replacement: MobileCatalogPageV1 = serde_json::from_value(page["page"].clone())?;
             let mut seen = std::collections::BTreeSet::new();
-            while replacement.changes.len() < previous_count {
+            let delta = params["since_cursor"].is_string() && page["replace"] != true;
+            while delta || replacement.changes.len() < previous_count {
                 let Some(next) = replacement.next_page_cursor.take() else { break };
                 self.alive()?;
                 ensure!(seen.insert(next.clone()), "Invalid repeating Session catalog cursor");
@@ -699,7 +729,7 @@ impl Reader {
             && !page.is_null() && page["unchanged"] != true {
             position.conversation_head = self.following(&params, &page);
         }
-        if !page.is_null() && !preserve {
+        if !page.is_null() && !preserve && page["reply_unavailable"] != true {
             position.next = self.following(&params, &page);
             position.advanced = advancing;
             if !advancing {

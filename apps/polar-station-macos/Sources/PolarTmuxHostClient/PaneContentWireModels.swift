@@ -493,6 +493,19 @@ public struct PolarStationTerminalGeometry: Codable, Equatable, Sendable {
 
 /// Read-only switcher row. Order is supplied by the native Tab, never by Focus geometry.
 public struct StationPaneChoice: Decodable, Equatable, Sendable {
+    public let hidden, canToggle: Bool
+    public let replacement: String?
+    public let up, down: Int?
+    public let visibilityLabel: String
+    public struct Destination: Equatable, Sendable {
+        public let id, title: String
+        public init(id: String, title: String) { self.id = id; self.title = title }
+    }
+    public enum Action: Equatable, Sendable {
+        case select, visibility, reorder(Int), move(String)
+    }
+    public var destinations: [Destination] = []
+    public var action: Action = .select
     public let id: String
     public let kind: String
     public let label: String
@@ -509,18 +522,23 @@ public struct StationPaneChoice: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, label, title, number, file, host, project, cwd, preview
+        case hidden, replacement, up, down
+        case canToggle = "can_toggle"
+        case visibilityLabel = "visibility_label"
         case iconPath = "icon_path"
         case updatedAt = "updated_at"
     }
 
-    public struct Binding {
+    public struct Binding: Equatable {
         let id: String
         let target: String?
         let session: String?
         let thread: String?
         let content: StationPaneContentV1?
 
-        public init(id: String, target: String?, session: String?, thread: String?, content: StationPaneContentV1?) {
+        let hidden: Bool
+        public init(id: String, target: String?, session: String?, thread: String?, content: StationPaneContentV1?, hidden: Bool = false) {
+            self.hidden = hidden
             self.id = id
             self.target = target
             self.session = session
@@ -529,54 +547,148 @@ public struct StationPaneChoice: Decodable, Equatable, Sendable {
         }
     }
 
-    private struct Candidate: Encodable {
-        let target, thread, title: String
-        let located: Bool
-        let cwd, preview: String?
-        let updated_at: Int64?
+    public private(set) var sessionName: String?
+    public private(set) var remote = false
+    public private(set) var canRestart = false
+    public private(set) var status: SessionRowProjectionV1.TransportStatus?
+
+    fileprivate init(_ row: StationPaneRow) {
+        tab = row.tab.value
+        id = row.id.value
+        title = row.title.value
+        label = row.label.value
+        number = Int(row.number)
+        kind = row.kind.value
+        iconPath = row.icon_path.value
+        file = row.file
+        hidden = row.hidden
+        canToggle = row.can_toggle
+        replacement = row.replacement.optional
+        up = row.up == .max ? nil : Int(row.up)
+        down = row.down == .max ? nil : Int(row.down)
+        visibilityLabel = row.visibility_label.value
+        host = row.host.optional
+        project = row.project.optional
+        cwd = row.cwd.optional
+        preview = row.preview.optional
+        updatedAt = row.updated_at > 0 ? row.updated_at : nil
+        sessionName = row.session_name.optional
+        remote = row.remote
+        canRestart = row.can_restart
+        switch row.transport {
+        case 1: status = .online
+        case 2: status = .offline
+        case 3: status = .recovering
+        default: status = nil
+        }
     }
 
-    private struct Facts: Encodable {
-        let id, kind: String
-        var target, session, thread, host, name, cwd: String?
-        var agents: [Candidate] = []
+    public static func project(tab: String, panes: [Binding], source: StationWorkspaceSource? = nil,
+                               view: StationWorkspaceRows = .init()) -> [StationPaneChoice] {
+        let indexed = view.read([(tab, panes)], source: source)[tab]
+        return panes.compactMap { indexed?[$0.id] }
+    }
+}
+
+private extension StationRowText {
+    var optional: String? {
+        guard let data else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: data, count: len), as: UTF8.self)
+    }
+    var value: String { optional ?? "" }
+}
+
+/// This lease keeps only the Rust index alive. It does not keep the socket or its
+/// native callback alive after a backend change.
+public final class StationWorkspaceSource: @unchecked Sendable, Equatable {
+    fileprivate let pointer: OpaquePointer
+    init(_ client: OpaquePointer) { pointer = polar_station_workspace_source(client) }
+    deinit { polar_station_workspace_source_free(pointer) }
+    public static func ==(a: StationWorkspaceSource, b: StationWorkspaceSource) -> Bool { a === b }
+}
+
+/// Owned by one map or switcher. A hidden map drops its subscription and rows.
+public final class StationWorkspaceRows {
+    private var source: StationWorkspaceSource?
+    private var view: OpaquePointer?
+    private var sequence: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var bindings = [String: [StationPaneChoice.Binding]]()
+    private var rows = [String: [String: StationPaneChoice]]()
+    public private(set) var changed = Set<String>()
+
+    public init() {}
+    deinit { polar_station_workspace_view_free(view) }
+    public func close() {
+        polar_station_workspace_view_free(view)
+        view = nil
+        source = nil
+        bindings = [:]
+        rows = [:]
+        sequence = 0
+        generation = 0
+        changed = []
     }
 
-    public static func project(tab: String, panes: [Binding], sessions: [SessionRowProjectionV1],
-                               agents: [AgentSessionCatalogRowV1]) -> [StationPaneChoice] {
-        guard !panes.isEmpty else { return [] }
-        let facts = panes.map { pane -> Facts in
-            if let content = pane.content {
-                return Facts(id: pane.id, kind: content.kind.rawValue,
-                             host: content.location?.target_id ?? content.targetID, cwd: content.location?.path)
-            }
-            let row = sessions.first {
-                $0.identity.executionTargetID == pane.target && $0.identity.tmuxSessionID == pane.session
-            }
-            let thread = pane.thread ?? row?.originalAgentID
-            var result = Facts(id: pane.id, kind: row?.sessionKind?.rawValue ?? "unknown_terminal",
-                               target: pane.target, session: pane.session, thread: thread,
-                               host: row?.targetLabel ?? pane.target, name: row?.displayName)
-            guard row?.sessionKind == nil || row?.sessionKind == .codexPlane else { return result }
-            for agent in agents where agent.execution_target_id == pane.target {
-                if let thread, thread != agent.thread_id { continue }
-                let located = agent.terminalLocations.contains {
-                    $0.executionTargetID == pane.target && $0.tmuxSessionID == pane.session
+    public func read(_ tabs: [(String, [StationPaneChoice.Binding])], source: StationWorkspaceSource?)
+        -> [String: [String: StationPaneChoice]]
+    {
+        if self.source !== source { close() }
+        if view == nil {
+            self.source = source
+            view = polar_station_workspace_view_new(source?.pointer)
+        }
+        let replace = sequence == 0 || tabs.count != bindings.count || tabs.contains { bindings[$0.0] != $0.1 }
+        var bytes = [UInt8]()
+        var records = [StationRowBinding]()
+        func span(_ value: String?) -> StationRowSpan {
+            guard let value else { return StationRowSpan() }
+            let offset = bytes.count
+            bytes.append(contentsOf: value.utf8)
+            return StationRowSpan(offset: UInt32(offset), length: UInt32(bytes.count - offset))
+        }
+        if replace {
+            for (tab, panes) in tabs {
+                let group = span(tab)
+                for pane in panes {
+                    let content = pane.content
+                    records.append(StationRowBinding(tab: group, id: span(pane.id),
+                        target: span(content == nil ? pane.target : nil),
+                        session: span(content == nil ? pane.session : nil),
+                        thread: span(content == nil ? pane.thread : nil), kind: span(content?.kind.rawValue),
+                        host: span(content?.location?.target_id ?? content?.targetID),
+                        cwd: span(content?.location?.path), hidden: pane.hidden))
                 }
-                guard thread != nil || located else { continue }
-                result.agents.append(Candidate(target: agent.execution_target_id, thread: agent.thread_id,
-                    title: agent.display_name, located: located, cwd: agent.metadata?.cwd,
-                    preview: agent.metadata?.preview, updated_at: agent.metadata?.updated_at))
             }
-            return result
         }
-        guard let data = try? JSONEncoder().encode(facts) else { return [] }
-        return data.withUnsafeBytes { bytes -> [StationPaneChoice] in
-            guard let output = polar_station_pane_switcher(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) else { return [] }
-            defer { polar_station_desktop_string_free(output) }
-            guard var rows = try? JSONDecoder().decode([StationPaneChoice].self, from: Data(String(cString: output).utf8)) else { return [] }
-            for index in rows.indices { rows[index].tab = tab }
-            return rows
+        var delta = StationRowChanges()
+        let batch = records.withUnsafeBufferPointer { input in
+            bytes.withUnsafeBufferPointer { text in
+                polar_station_workspace_read(view, sequence, replace, input.baseAddress, input.count,
+                    text.baseAddress, text.count, &delta)
+            }
         }
+        guard let batch else { close(); return [:] }
+        defer { polar_station_workspace_batch_free(batch) }
+        guard (generation == 0 || generation == delta.generation),
+              delta.reset || (delta.start == sequence && delta.end >= sequence) else { close(); return [:] }
+        changed.removeAll(keepingCapacity: true)
+        if delta.reset { rows = [:] }
+        if replace {
+            let next = Dictionary(uniqueKeysWithValues: tabs)
+            for (tab, before) in bindings where next[tab] != before {
+                rows[tab] = nil
+                changed.insert(tab)
+            }
+            bindings = next
+        }
+        for raw in UnsafeBufferPointer(start: delta.rows, count: delta.count) {
+            let row = StationPaneChoice(raw)
+            changed.insert(row.tab)
+            rows[row.tab, default: [:]][row.id] = row
+        }
+        sequence = delta.end
+        generation = delta.generation
+        return rows
     }
 }

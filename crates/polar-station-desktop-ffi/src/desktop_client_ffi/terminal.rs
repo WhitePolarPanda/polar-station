@@ -1,5 +1,25 @@
 //! Byte-oriented boundary between the Station client and native Termio.
 
+use polar_station_client::codex_reading::{self, Reading};
+
+/// # Safety
+/// Cells must point to a readable row of `columns` Unicode scalar values.
+#[no_mangle]
+pub unsafe extern "C" fn polar_station_desktop_reading_row(cells: *const u32, columns: u16) -> u8 {
+    if cells.is_null() || columns > 512 { return 0; }
+    codex_reading::classify(unsafe { std::slice::from_raw_parts(cells, usize::from(columns)) })
+}
+
+/// # Safety
+/// Tail must point to 17 bottom-first row facts, zero padded.
+#[no_mangle]
+pub unsafe extern "C" fn polar_station_desktop_reading(
+    tail: *const [u8; 17], rows: u16, current: u16, prompt: u16, toward_bottom: bool, gesture: bool,
+) -> Reading {
+    let Some(tail) = (unsafe { tail.as_ref() }) else { return Reading::default() };
+    codex_reading::decide(tail, rows, current, prompt, toward_bottom, gesture)
+}
+
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -24,6 +44,13 @@ pub(super) fn register_process_client(client: Weak<Mutex<DesktopClient>>) {
 // Drop clears the callback under the same lock used to invoke it. Native
 // code can release its context as soon as close returns.
 type Wake = Arc<Mutex<Option<(extern "C" fn(*mut c_void), usize)>>>;
+
+/// # Safety
+/// A non-null handle must be live and calls on it serialized.
+#[no_mangle]
+pub unsafe extern "C" fn polar_station_desktop_terminal_is_codex(handle: *const DesktopTerminalHandle) -> bool {
+    unsafe { handle.as_ref() }.is_some_and(|h| h.terminal.codex_reading_available())
+}
 
 pub struct DesktopTerminalHandle {
     terminal: DesktopTerminal,

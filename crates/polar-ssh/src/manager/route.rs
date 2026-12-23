@@ -1,4 +1,7 @@
-//! Route policy, resolution and platform network notifications; no pane ownership.
+//! SSH route selection and resolution for a shared system network snapshot.
+use polar_system_events::SystemEvents;
+pub(super) use polar_system_events::network::LocalNetworkSnapshot;
+
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,45 +95,6 @@ impl SshAddress {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LocalIpv4Subnet {
-    pub(super) interface_name: String,
-    pub(super) address: Ipv4Addr,
-    pub(super) netmask: Ipv4Addr,
-    pub(super) physical: bool,
-}
-
-impl LocalIpv4Subnet {
-    
-
-    pub(super) fn contains(&self, candidate: Ipv4Addr) -> bool {
-        if !self.physical {
-            return false;
-        }
-        let mask = u32::from(self.netmask);
-        u32::from(self.address) & mask == u32::from(candidate) & mask
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct LocalNetworkSnapshot {
-    pub(super) subnets: Vec<LocalIpv4Subnet>,
-}
-
-impl LocalNetworkSnapshot {
-    pub(super) fn new(subnets: impl IntoIterator<Item = LocalIpv4Subnet>) -> Self {
-        Self {
-            subnets: subnets.into_iter().collect(),
-        }
-    }
-
-    pub(super) fn authorizes_lan_address(&self, address: Ipv4Addr) -> bool {
-        self.subnets.iter().any(|subnet| subnet.contains(address))
-    }
-
-    
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedWanRoute {
     pub(super) addresses: Vec<Ipv4Addr>,
@@ -146,16 +110,15 @@ pub(super) trait NetworkRouteBackend: Send + Sync {
     fn resolve_wan<'a>(&'a self, host: &'a str, providers: &'a [DohProvider]) -> ResolveFuture<'a>;
 }
 
-#[derive(Debug, Default)]
-pub(super) struct SystemNetworkRouteBackend;
+pub(super) struct SystemNetworkRouteBackend(pub SystemEvents);
 
 impl NetworkRouteBackend for SystemNetworkRouteBackend {
     fn local_network(&self) -> io::Result<LocalNetworkSnapshot> {
-        system_local_network_snapshot()
+        self.0.network_snapshot()
     }
 
     fn lan_is_direct(&self, address: Ipv4Addr) -> io::Result<bool> {
-        let snapshot = system_local_network_snapshot()?;
+        let snapshot = self.0.network_snapshot()?;
         system_route_is_physical_direct(&snapshot, address)
     }
 
@@ -185,156 +148,6 @@ where
         }
     }
     Err(last_error)
-}
-
-/// Subscribe to kernel route/address changes without generating network
-/// traffic. The notification is deliberately content-free: the shared route
-/// manager re-reads local interfaces and decides whether a LAN candidate is
-/// authorized.
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn darwin_route_buffer_contains_change(mut buffer: &[u8]) -> bool {
-    const DARWIN_ROUTE_HEADER_PREFIX_LEN: usize = 4;
-    const DARWIN_RTM_VERSION: u8 = 5;
-
-    while !buffer.is_empty() {
-        if buffer.len() < DARWIN_ROUTE_HEADER_PREFIX_LEN {
-            return false;
-        }
-        let message_len = usize::from(u16::from_ne_bytes([buffer[0], buffer[1]]));
-        if message_len < DARWIN_ROUTE_HEADER_PREFIX_LEN || message_len > buffer.len() {
-            return false;
-        }
-        let message_version = buffer[2];
-        let message_type = buffer[3];
-        if message_version == DARWIN_RTM_VERSION
-            && matches!(
-                message_type,
-                0x01 // RTM_ADD
-                    | 0x02 // RTM_DELETE
-                    | 0x03 // RTM_CHANGE
-                    | 0x0c // RTM_NEWADDR
-                    | 0x0d // RTM_DELADDR
-                    | 0x0e // RTM_IFINFO
-                    | 0x0f // RTM_NEWMADDR
-                    | 0x10 // RTM_DELMADDR
-                    | 0x12 // RTM_IFINFO2
-                    | 0x13 // RTM_NEWMADDR2
-            )
-        {
-            return true;
-        }
-        buffer = &buffer[message_len..];
-    }
-    false
-}
-
-pub(super) fn spawn_platform_network_monitor(manager: Weak<ManagerInner>) {
-    if let Some(inner) = manager.upgrade() {
-        record_recovery_trace(&inner, "network_monitor_started", None, None, None);
-    }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    std::thread::Builder::new()
-        .name("polar-station-network-path".to_owned())
-        .spawn(move || platform_network_monitor(manager))
-        .expect("spawn Polar Station network path monitor");
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = manager;
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn platform_network_monitor(manager: Weak<ManagerInner>) {
-    // SAFETY: PF_ROUTE returns a process-owned descriptor. No borrowed pointer
-    // crosses this call and the descriptor is closed before the thread exits.
-    let descriptor = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
-    if descriptor < 0 {
-        if let Some(inner) = manager.upgrade() {
-            record_recovery_trace(&inner, "network_monitor_failed", None, None, None);
-        }
-        return;
-    }
-    monitor_descriptor(descriptor, manager);
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn platform_network_monitor(manager: Weak<ManagerInner>) {
-    // SAFETY: AF_NETLINK returns a process-owned descriptor. The zeroed
-    // sockaddr_nl is filled with the documented kernel multicast groups before
-    // bind, and its pointer remains valid for the duration of the call.
-    let descriptor = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
-    if descriptor < 0 {
-        if let Some(inner) = manager.upgrade() {
-            record_recovery_trace(&inner, "network_monitor_failed", None, None, None);
-        }
-        return;
-    }
-    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    address.nl_family = libc::AF_NETLINK as u16;
-    address.nl_groups =
-        (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV4_ROUTE) as u32;
-    // SAFETY: descriptor and address are valid, and the supplied length is the
-    // exact size of sockaddr_nl.
-    let bound = unsafe {
-        libc::bind(
-            descriptor,
-            (&raw const address).cast(),
-            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if bound != 0 {
-        // SAFETY: descriptor is owned by this thread and has not been closed.
-        unsafe { libc::close(descriptor) };
-        if let Some(inner) = manager.upgrade() {
-            record_recovery_trace(&inner, "network_monitor_failed", None, None, None);
-        }
-        return;
-    }
-    monitor_descriptor(descriptor, manager);
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn monitor_descriptor(descriptor: libc::c_int, manager: Weak<ManagerInner>) {
-    let receive_timeout = libc::timeval {
-        tv_sec: 30,
-        tv_usec: 0,
-    };
-    // SAFETY: descriptor is owned by this thread and receive_timeout remains
-    // live for the complete setsockopt call.
-    unsafe {
-        libc::setsockopt(
-            descriptor,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&raw const receive_timeout).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
-    }
-    let mut buffer = [0_u8; 8192];
-    loop {
-        if manager.strong_count() == 0 {
-            break;
-        }
-        // SAFETY: buffer is writable for its complete length and descriptor is
-        // owned by this thread. recv does not retain the supplied pointer.
-        let read = unsafe { libc::recv(descriptor, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if read > 0 {
-            #[cfg(target_os = "macos")]
-            let contains_change = darwin_route_buffer_contains_change(&buffer[..read as usize]);
-            #[cfg(target_os = "linux")]
-            let contains_change = true;
-            if !contains_change {
-                continue;
-            }
-            let Some(manager) = manager.upgrade() else {
-                break;
-            };
-            tracing::info!(target: "polar_station_operation", component="Network", event="network_event");
-            record_recovery_trace(&manager, "network_event", None, None, None);
-            let _ = manager.network_events.send(());
-        }
-    }
-    // SAFETY: descriptor is owned by this thread and closed exactly once.
-    unsafe { libc::close(descriptor) };
 }
 
 #[derive(Debug, Deserialize)]
@@ -417,77 +230,6 @@ pub(super) async fn resolve_doh_provider(
         addresses,
         ttl: Duration::from_secs(ttl.clamp(30, 86_400)),
     })
-}
-
-#[cfg(unix)]
-pub(super) fn system_local_network_snapshot() -> io::Result<LocalNetworkSnapshot> {
-    let mut head = std::ptr::null_mut();
-    // SAFETY: getifaddrs initializes a linked list owned by libc on success;
-    // every sockaddr is read only after its family and pointers are checked.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut subnets = Vec::new();
-    let mut cursor = head;
-    while !cursor.is_null() {
-        // SAFETY: cursor belongs to the live getifaddrs list.
-        let entry = unsafe { &*cursor };
-        if !entry.ifa_addr.is_null()
-            && !entry.ifa_netmask.is_null()
-            // SAFETY: both sockaddr pointers are non-null for this entry.
-            && unsafe { (*entry.ifa_addr).sa_family as i32 } == libc::AF_INET
-        {
-            // SAFETY: AF_INET permits casting to sockaddr_in.
-            let address = unsafe { *(entry.ifa_addr as *const libc::sockaddr_in) };
-            // SAFETY: the netmask for an AF_INET entry is sockaddr_in.
-            let netmask = unsafe { *(entry.ifa_netmask as *const libc::sockaddr_in) };
-            // SAFETY: getifaddrs provides a NUL-terminated interface name.
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-                .to_string_lossy()
-                .into_owned();
-            let flags = entry.ifa_flags as i32;
-            let physical = flags & libc::IFF_UP != 0
-                && flags & libc::IFF_LOOPBACK == 0
-                && flags & libc::IFF_POINTOPOINT == 0
-                && flags & libc::IFF_BROADCAST != 0
-                && physical_interface_name(&name);
-            subnets.push(LocalIpv4Subnet {
-                interface_name: name,
-                address: Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
-                netmask: Ipv4Addr::from(u32::from_be(netmask.sin_addr.s_addr)),
-                physical,
-            });
-        }
-        cursor = entry.ifa_next;
-    }
-    // SAFETY: head is the exact list returned by getifaddrs.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(LocalNetworkSnapshot::new(subnets))
-}
-
-#[cfg(not(unix))]
-pub(super) fn system_local_network_snapshot() -> io::Result<LocalNetworkSnapshot> {
-    Ok(LocalNetworkSnapshot::default())
-}
-
-pub(super) fn physical_interface_name(name: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        name.strip_prefix("en").is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        })
-    }
-    #[cfg(target_os = "linux")]
-    {
-        ["en", "eth", "wl", "wlan"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = name;
-        false
-    }
 }
 
 pub(super) fn route_matches_physical_direct_subnet(

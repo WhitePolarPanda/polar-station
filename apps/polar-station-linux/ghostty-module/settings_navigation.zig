@@ -15,6 +15,8 @@ pub const Page = struct {
     handle: ?*c.SettingsNavigationHandle,
     open_context: ?*anyopaque = null,
     on_open: ?*const fn (?*anyopaque, *Page, std.json.Value) void = null,
+    // Borrowed from the navigation projection for the synchronous mount only.
+    service_adapters: std.json.Value = .null,
     lease: ?auxiliary.ContentLease = null,
     can_back: bool = false,
     is_local_diagnostics: bool = false,
@@ -530,6 +532,8 @@ pub const Page = struct {
             self.restore_remote_scroll = remote_directory and self.remote_scroll > 0;
         } else if (self.on_open) |open| {
             if (self.remote_host) for (entries.array.items) |entry| self.mountHostAction(entry, field(value, "title"));
+            self.service_adapters = value.object.get("service_adapters") orelse .null;
+            defer self.service_adapters = .null;
             open(self.open_context, self, route);
             if (self.host_remove) |button| self.mount(button.as(gtk.Widget));
         }
@@ -736,18 +740,21 @@ pub fn mountDestination(page: *Page, route: std.json.Value, current: anytype, co
             if (std.mem.eql(u8,kind,"host_transfer")) if (controller.connections) |connections| connections.openTransfer(field(route,"section"));
         }
     } else {
-        if (std.mem.eql(u8, kind, "voice")) {
-            const section = field(route, "section");
+        if (std.mem.eql(u8, kind, "voice") or std.mem.eql(u8, kind, "ai_services")) {
+            const section = if (std.mem.eql(u8, kind, "ai_services")) kind else field(route, "section");
             if (std.mem.eql(u8, section, "history")) {
                 page.mount(gtk.Label.new("Recording history is unavailable in this window.").as(gtk.Widget));
             } else if (current.settings_panel.voicePanel()) |voice| {
-                voice.selectSection(section);
+                voice.selectSection(section, page.service_adapters);
                 if (current.settings_panel.embed(current.settings_model.projection(), "voice")) |lease| page.attach(lease);
             }
             return;
         }
         for ([_][:0]const u8{ "notifications", "monitoring", "summaries", "codex_notify", "appearance", "tmux_status_bar" }) |name| {
             if (!std.mem.eql(u8, kind, name)) continue;
+            if (std.mem.eql(u8, kind, "summaries")) {
+                if (current.settings_panel.voicePanel()) |voice| voice.loadServices();
+            }
             if (current.settings_panel.embed(current.settings_model.projection(), name)) |lease| page.attach(lease);
             return;
         }

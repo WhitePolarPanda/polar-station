@@ -1,3 +1,12 @@
+/// Composition in the local backend descriptor and its service catalog.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationBackendCompositionV1 {
+    Compact,
+    Full,
+}
+
+pub mod ai_services;
 pub mod host_lifetime;
 mod columbus;
 pub use columbus::*;

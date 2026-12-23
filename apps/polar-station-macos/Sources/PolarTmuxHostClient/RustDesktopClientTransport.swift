@@ -46,7 +46,11 @@ public final class PolarTmuxRustDesktopTransport:
     private let condition = NSCondition()
     private final class Handle: @unchecked Sendable {
         let pointer: OpaquePointer
-        init(_ pointer: OpaquePointer) { self.pointer = pointer }
+        let source: StationWorkspaceSource
+        init(_ pointer: OpaquePointer) {
+            self.pointer = pointer
+            self.source = StationWorkspaceSource(pointer)
+        }
         deinit { polar_station_desktop_client_stop(pointer); polar_station_desktop_client_free(pointer) }
     }
     // A captured owner keeps the C handle alive across native send/cancel/close races.
@@ -166,6 +170,8 @@ public final class PolarTmuxRustDesktopTransport:
         }
         guard accepted else { throw PolarTmuxDesktopSendError(code:2) }
     }
+    var workspaceSource: StationWorkspaceSource? { activeHandle()?.source }
+
     public func backendSocket() -> URL? {
         guard let active = activeHandle(), let raw = polar_station_desktop_client_backend_socket(active.pointer) else { return nil }
         defer { polar_station_desktop_string_free(raw) }

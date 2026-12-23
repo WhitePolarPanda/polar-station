@@ -1,5 +1,7 @@
 //! Missing-tool setup on the existing verified execution-target transport.
 mod tmux_bundle;
+mod tmux_setup;
+pub(super) use tmux_setup::TmuxChecks;
 #[cfg(feature = "codex-control")]
 pub(super) mod input_filter;
 #[cfg(unix)]
@@ -8,7 +10,7 @@ mod remote_terminal;
 pub(super) use remote_terminal::RemoteSetupTerminals;
 use crate::ssh_connection_manager::{SshConnectionLease, SshConnectionManager};
 use anyhow::{Context, Result};
-use polar_tmux_core::{TmuxAvailability, TmuxClient, TmuxTarget};
+use polar_tmux_core::{TmuxClient, TmuxTarget};
 use polar_station_protocol::{
     SessionSetupChecksV1, SessionTargetToolsV1, SessionToolStateV1 as State,
     SetupAuthenticationV1 as Auth,
@@ -17,20 +19,17 @@ use std::{io::Write, process::Stdio, time::Duration};
 pub(super) const START_CODEX_DAEMON: &str = include_str!("target_tools/start_codex_daemon.sh");
 pub(super) const CODEX_RESOLVE:&str="station_codex=codex; if ! command -v codex >/dev/null 2>&1 && [ -x \"$HOME/.local/bin/codex\" ]; then station_codex=\"$HOME/.local/bin/codex\"; fi";
 pub(super) const CLAUDE_RESOLVE:&str="station_claude=claude; if ! command -v claude >/dev/null 2>&1 && [ -x \"$HOME/.local/bin/claude\" ]; then station_claude=\"$HOME/.local/bin/claude\"; fi";
-pub(super) async fn inspect(client: &TmuxClient, id: &str, enabled: bool, diagnostic: bool) -> SessionTargetToolsV1 {
+pub(super) async fn inspect(client: &TmuxClient, id: &str, enabled: bool, diagnostic: bool,
+    checks:&TmuxChecks, configuration:u64, lease:Option<&SshConnectionLease>) -> SessionTargetToolsV1 {
     let tmux = async {
-        let state = match tokio::time::timeout(Duration::from_secs(2), client.availability()).await {
-            Ok(Ok(TmuxAvailability::Available { .. })) => State::Available,
-            Ok(Ok(TmuxAvailability::ExecutableMissing { .. })) => State::Missing,
-            _ => State::Unavailable,
-        };
+        let (state,setup) = checks.inspect(client,id,configuration,lease,false,diagnostic).await;
         let bytes = if diagnostic && state == State::Missing {
             tokio::time::timeout(Duration::from_millis(700), tmux_bundle::size(client))
                 .await.ok().flatten()
         } else {
             None
         };
-        (state, bytes)
+        (state, setup, bytes)
     };
     let codex = inspect_agent(client, CODEX_RESOLVE, "station_codex",
         (enabled && diagnostic).then_some(r#"
@@ -47,7 +46,7 @@ pub(super) async fn inspect(client: &TmuxClient, id: &str, enabled: bool, diagno
                 printf '%s\n%s' "$code" "$status"
             fi
         "#));
-    let ((tmux, tmux_archive_bytes), (codex, codex_check), (claude, claude_check)) = tokio::join!(tmux, codex, claude);
+    let ((tmux, tmux_setup, tmux_archive_bytes), (codex, codex_check), (claude, claude_check)) = tokio::join!(tmux, codex, claude);
     let setup_checks = diagnostic.then(|| SessionSetupChecksV1 {
         codex_auth: codex_check.as_deref().map(decode_codex_auth),
         codex_server_ready: None,
@@ -57,6 +56,7 @@ pub(super) async fn inspect(client: &TmuxClient, id: &str, enabled: bool, diagno
     });
     SessionTargetToolsV1 {
         native_setup:true,
+        tmux_setup,
         execution_target_id: id.into(),
         tmux,
         codex,
@@ -122,20 +122,22 @@ fn decode_claude_auth(status: &str) -> Auth {
     }
 }
 
-pub(super) fn script(tmux: bool, codex: bool, codex_service: bool, claude: bool, claude_login: bool) -> String {
+fn script(codex: bool, codex_service: bool, claude: bool, claude_login: bool) -> String {
     format!(
-        "set -- {} {} {} {} {}\n{}",
-        u8::from(tmux),
+        "set -- 0 {} {} {} {}\n{}",
         u8::from(codex),
         u8::from(codex_service),
         u8::from(claude),
         u8::from(claude_login),
-        include_str!("target_tool_setup.sh").replace("@TMUX_INSTALL@", include_str!("target_tools/install_tmux.sh")).replace("@START_CODEX_DAEMON@", START_CODEX_DAEMON).replace("@CODEX_RESOLVE@", CODEX_RESOLVE).replace("@CLAUDE_RESOLVE@", CLAUDE_RESOLVE)
+        include_str!("target_tool_setup.sh").replace("@START_CODEX_DAEMON@", START_CODEX_DAEMON).replace("@CODEX_RESOLVE@", CODEX_RESOLVE).replace("@CLAUDE_RESOLVE@", CLAUDE_RESOLVE)
     )
 }
 pub(super) async fn prepared_script(client: &TmuxClient, ssh: Option<(&SshConnectionManager, &SshConnectionLease)>, tmux: bool, codex: bool, codex_service: bool, claude: bool, claude_login: bool) -> Result<String> {
-    let prefix = if tmux { tmux_bundle::stage(client, ssh).await? } else { String::new() };
-    Ok(format!("{prefix}\n{}", script(tmux, codex, codex_service, claude, claude_login)))
+    let agents = script(codex,codex_service,claude,claude_login);
+    if !tmux {return Ok(agents);}
+    let setup = tmux_setup::prepare(client,ssh).await?;
+    if !codex && !claude {return Ok(setup);}
+    Ok(format!("{setup}\n{agents}"))
 }
 /// Prepare the original target command without starting a terminal or installer.
 pub(super) fn prepare(

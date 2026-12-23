@@ -22,13 +22,6 @@ install_package() {
  elif command -v apk >/dev/null 2>&1; then as_root apk add "$1"
  else echo 'No supported system package manager available.' >&2; return 1; fi
 }
-@TMUX_INSTALL@
-if [ "$1" = 1 ]; then
- if [ -n "${STATION_TMUX_ARCHIVE:-}" ]; then install_official_tmux
- elif command -v tmux >/dev/null 2>&1; then tmux -V
- elif [ -x "$HOME/.local/bin/tmux" ]; then "$HOME/.local/bin/tmux" -V
- else echo 'Official tmux payload is unavailable; prepare setup again.' >&2; exit 1; fi
-fi
 if [ "$2" = 1 ]; then
  if ! resolve_codex; then
   command -v curl >/dev/null 2>&1 || install_package curl

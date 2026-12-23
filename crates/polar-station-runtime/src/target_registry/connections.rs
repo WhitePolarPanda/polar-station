@@ -191,6 +191,7 @@ impl TargetRegistry {
                 next
             } else {
                 RegisteredTarget {
+                    attach_slots: AttachSlots::default(),
                     #[cfg(unix)]
                     jump_hosts: jump_hosts.clone(),
                     ssh_connection_requested: Arc::new(AtomicBool::new(requested)), identity:t.runtime_identity(), id: t.id().into(), display_name, kind, client, route_profile: t.route_profile().cloned(),

@@ -43,6 +43,7 @@ pub use file_path::{PathFlavor, PathForm, SourcePath};
 mod file_continuation;
 mod file_input;
 mod file_matcher;
+pub use file_matcher::{file_hit_ranges, file_page_start};
 mod file_text;
 pub use file_input::{
     DisplayRowBoundary, FileAccessPlan, FileOpenContext, FileOpenFailure, FileOpenResolution,
@@ -59,6 +60,7 @@ pub use file_text::{
 };
 
 mod file_corrections;
+pub use file_corrections::Corrections as FileCorrections;
 mod file_open;
 mod file_open_diagnostics;
 pub use file_open::{FileOpenEffect, FileOpenFlow, FileOpenInput, FileOrigin};
@@ -77,7 +79,8 @@ pub use file_candidates::{
 
 mod file_browser;
 pub use file_browser::{
+    FileAction, FileClipboard, ConflictChoice, FileManagement, FileOutcome,
     Browse, BrowseAction, Listing, Trail,
-    suggested_upload_name, validate_file_name, BrowserEntry, BrowserEntryKind, DirectoryOrder, DirectoryOrderChoice, DownloadCursor,
+    suggested_upload_name, validate_file_name, BrowserEntry, BrowserEntryKind, DirectoryOrder, DirectoryOrderChoice, DownloadCursor, HistoryKind,
     AgentRecipient, DownloadHistoryEntry, HistoryUpload, FileBrowserHost, RemoteFileLocation, TransferPhase, TransferRow, TransferView, UploadReview, UploadStatus,
 };

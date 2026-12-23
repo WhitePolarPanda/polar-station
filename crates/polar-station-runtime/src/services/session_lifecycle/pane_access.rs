@@ -106,6 +106,21 @@ impl PaneAccess<'_> {
             .await
             .map_err(protocol_error)
     }
+    /// Read the plain text and working directory only for the still-bound Live Pane.
+    pub async fn mobile_file_screen(
+        &self, reference: &SessionReference,
+    ) -> Result<(String, String), ProtocolError> {
+        let target = self.targets.get(&reference.target_id).ok_or_else(pane_unavailable)?;
+        let gate = target.operation_gate();
+        let _guard = gate.read().await;
+        let (client, binding, pane, _) = inspect_pane(self, &target, reference, true).await?;
+        let text = client.capture_bound_pane(&binding, &pane).await
+            .map_err(protocol_error)?.ok_or_else(pane_unavailable)?;
+        let (_, _, current, _) = inspect_pane(self, &target, reference, true).await?;
+        if current.current_path != pane.current_path { return Err(pane_unavailable()); }
+        Ok((text, pane.current_path))
+    }
+
     pub async fn mobile_screen(
         &self,
         reference: &SessionReference,
@@ -233,6 +248,9 @@ impl PaneAccess<'_> {
                 client
                     .send_bound_text(&binding, &pane, &generation, &text, false)
                     .await
+            }
+            MobileTerminalEventV1::Click { column, row, right, drag_to } => {
+                client.send_bound_click(&binding, &pane, &generation, (column, row), right, drag_to).await
             }
             MobileTerminalEventV1::Key(key) => {
                 let key = key.tmux_name().ok_or_else(|| {

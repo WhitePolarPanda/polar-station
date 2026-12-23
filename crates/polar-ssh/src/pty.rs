@@ -111,6 +111,7 @@ async fn pump(
         .expect("opening handed off the terminal channel");
     let mut buffer = [0u8; 8192];
     let mut local_eof = false;
+    let mut remote_eof = false;
     let mut exit = None;
     loop {
         tokio::select! {
@@ -122,6 +123,7 @@ async fn pump(
                 Some(ChannelMsg::ExitSignal { signal_name, .. }) =>
                     exit = Some(SshCommandExit::Signal(format!("{signal_name:?}"))),
                 Some(ChannelMsg::Failure) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH host rejected the terminal command")),
+                Some(ChannelMsg::Eof) => remote_eof = true,
                 Some(ChannelMsg::Close) | None => break,
                 _ => {}
             },
@@ -142,6 +144,11 @@ async fn pump(
                 channel.window_change(size.columns, size.rows, size.width_pixels, size.height_pixels)
                     .await.map_err(io::Error::other)?;
             }
+        }
+        // Status and EOF may arrive in either order. Drain all final bytes,
+        // but do not hold the terminal open for the peer's close handshake.
+        if remote_eof && exit.is_some() {
+            break;
         }
     }
     exit.ok_or_else(|| {

@@ -24,6 +24,7 @@ pub const Page = struct {
     target: ?[]u8 = null,
     message: ?[]u8 = null,
     catalog: ?std.json.Parsed(Value) = null,
+    protection: ?std.json.Parsed(Value) = null,
     prepared: ?std.json.Parsed(Value) = null,
     preview: ?std.json.Parsed(Value) = null,
     pending_host: ?[]u8 = null,
@@ -41,7 +42,7 @@ pub const Page = struct {
     pub fn deinit(self: *Page) void {
         if (self.window) |w| w.destroy();
         inline for (.{ "current", "previous", "target", "message", "pending_host", "pending_backend" }) |key| if (@field(self, key)) |v| self.allocator.free(v);
-        inline for (.{ "catalog", "prepared", "preview", "polar_instances" }) |key| if (@field(self, key)) |v| v.deinit();
+        inline for (.{ "catalog", "protection", "prepared", "preview", "polar_instances" }) |key| if (@field(self, key)) |v| v.deinit();
         self.allocator.destroy(self);
     }
     fn text(self: *Page, box: *gtk.Box, value: []const u8) void {
@@ -138,7 +139,10 @@ pub const Page = struct {
     fn switchClicked(_: *gtk.Button, self: *Page) callconv(.c) void {
         if (self.busy or self.preview == null) return;
         const catalog = self.catalog orelse return;
-        const bytes = std.json.Stringify.valueAlloc(self.allocator, catalog.value, .{}) catch return;
+        const bytes = if (self.protection) |plan|
+            std.json.Stringify.valueAlloc(self.allocator, .{ .base_revision = field(catalog.value, "catalog_revision"), .edit = plan.value }, .{}) catch return
+        else
+            std.json.Stringify.valueAlloc(self.allocator, .{ .base_revision = field(catalog.value, "catalog_revision"), .edit = .{ .intent = "verify" } }, .{}) catch return;
         defer self.allocator.free(bytes);
         self.busy = true;
         self.setMessage("Saving Workspaces before switching…");
@@ -163,6 +167,8 @@ pub const Page = struct {
         };
         if (self.catalog) |v| v.deinit();
         self.catalog = parsed;
+        if (self.protection) |v| v.deinit();
+        self.protection = null;
         const prepared = self.local(.{ .action = "prepare_catalog", .catalog = parsed.value }) orelse return;
         if (self.prepared) |v| v.deinit();
         self.prepared = prepared;
@@ -248,14 +254,19 @@ pub const Page = struct {
         const value = field(result, "result");
         const catalog = self.catalog orelse return true;
         if (std.mem.eql(u8, string(value, "type"), "content_exported")) {
+            const inputs = std.json.Stringify.valueAlloc(self.allocator, .{ .intent = "protect_catalog", .bundle = field(value,"bundle"), .sources = field(value,"sources") }, .{}) catch return true;
+            defer self.allocator.free(inputs);
+            self.protection = std.json.parseFromSlice(Value,self.allocator,inputs,.{ .allocate = .alloc_always }) catch return true;
             const protected = self.local(.{ .action = "protect_catalog", .catalog = catalog.value, .bundle = field(value, "bundle"), .sources = field(value, "sources") }) orelse return true;
             self.catalog.?.deinit();
             self.catalog = protected;
             self.inspect();
         } else if (std.mem.eql(u8, string(value, "type"), "resolved")) {
-            const resolved = self.local(.{ .action = "resolve_catalog", .catalog = catalog.value, .associations = field(value, "associations"), .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) } }) orelse return true;
-            defer resolved.deinit();
-            const encoded = std.json.Stringify.valueAlloc(self.allocator, resolved.value, .{}) catch return true;
+            const encoded = std.json.Stringify.valueAlloc(self.allocator, .{
+                .base_revision = field(catalog.value, "catalog_revision"),
+                .edit = .{ .intent = "resolve_catalog", .associations = field(value, "associations"),
+                    .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) } },
+            }, .{}) catch return true;
             defer self.allocator.free(encoded);
             self.resolving = true;
             self.dispatch(self.context, "save_resolved", encoded);

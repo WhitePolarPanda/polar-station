@@ -21,17 +21,27 @@ pub(crate) fn case_key(origin: &FileOrigin, input: &FileReferenceInput) -> Optio
 }
 
 #[derive(Default)]
-pub(crate) struct Corrections {
+pub struct Corrections {
     directory: Option<PathBuf>,
     volatile: BTreeMap<String, ResolvedFile>,
 }
 
 impl Corrections {
-    pub(crate) fn in_directory(directory: PathBuf) -> Self {
+    pub fn in_directory(directory: PathBuf) -> Self {
         Self {
             directory: Some(directory),
             volatile: BTreeMap::new(),
         }
+    }
+
+    /// Mobile occurrence digests are produced by the authenticated Host.
+    /// Never use a client-supplied string as a filename.
+    pub fn for_occurrence(&self, digest: &[u8; 32]) -> Option<ResolvedFile> {
+        self.get(&format!("{:x}", Sha256::digest(digest)))
+    }
+
+    pub fn remember_occurrence(&mut self, digest: &[u8; 32], file: &ResolvedFile) -> bool {
+        self.remember(&format!("{:x}", Sha256::digest(digest)), file)
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<ResolvedFile> {
@@ -43,13 +53,13 @@ impl Corrections {
         }
     }
 
-    pub(crate) fn remember(&mut self, key: &str, file: &ResolvedFile) {
+    pub(crate) fn remember(&mut self, key: &str, file: &ResolvedFile) -> bool {
         if file.source.origin.cwd.is_none() {
-            return;
+            return false;
         }
         let Some(dir) = &self.directory else {
             self.volatile.insert(key.into(), file.clone());
-            return;
+            return true;
         };
         // One private atomic file per occurrence lets independent windows learn
         // different corrections without a shared lock or lost updates.
@@ -60,6 +70,6 @@ impl Corrections {
             tmp.persist(dir.join(key))?;
             Ok(())
         };
-        let _ = save();
+        save().is_ok()
     }
 }

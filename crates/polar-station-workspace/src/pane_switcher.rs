@@ -1,4 +1,4 @@
-//! Read-only projection of the current native tab in keyboard shortcut order.
+//! Identity and row actions for the projection of the current native tab in keyboard shortcut order.
 //! A label or ordinal is never a delivery or activation address.
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +19,10 @@ const TOOLS: &str =
     "M17.5 5.5A5 5 0 0 1 11 12l-5 5a2.1 2.1 0 0 1-3-3l5-5A5 5 0 0 1 14.5 2.5L11 6l3 3Z";
 const WARN: &str = "M10 2L1.5 17h17ZM10 7v4m0 3v.1";
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Pane {
+    #[serde(default)]
+    hidden: bool,
     id: String,
     kind: String,
     #[serde(default)]
@@ -37,7 +39,7 @@ pub struct Pane {
     agents: Vec<Agent>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 struct Agent {
     target: String,
     thread: String,
@@ -74,132 +76,182 @@ impl Pane {
     }
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct Row {
-    id: String,
-    number: usize,
-    kind: &'static str,
-    icon_path: &'static str,
-    title: String,
-    label: String,
-    file: bool,
-    host: Option<String>,
-    project: Option<String>,
-    cwd: Option<String>,
-    preview: Option<String>,
-    updated_at: Option<i64>,
+    pub hidden: bool,
+    pub can_toggle: bool,
+    pub replacement: Option<String>,
+    pub up: Option<usize>,
+    pub down: Option<usize>,
+    pub visibility_label: &'static str,
+    pub id: String,
+    pub number: usize,
+    pub kind: &'static str,
+    pub icon_path: &'static str,
+    pub title: String,
+    pub label: String,
+    pub file: bool,
+    pub host: Option<String>,
+    pub project: Option<String>,
+    pub cwd: Option<String>,
+    pub preview: Option<String>,
+    pub updated_at: Option<i64>,
 }
 
 pub fn project(panes: Vec<Pane>) -> Option<Vec<Row>> {
     let mut seen = std::collections::HashSet::new();
+    // Keep canonical indices even when a placement is absent from the physical tree.
+    let count = panes.len();
+    let visible: Vec<_> = panes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.hidden)
+        .map(|(i, p)| (i, p.id.clone()))
+        .collect();
     panes
         .into_iter()
         .enumerate()
-        .map(|(index, mut pane)| {
+        .map(|(index, pane)| {
             if pane.id.is_empty() || !seen.insert(pane.id.clone()) {
                 return None;
             }
-            if pane.kind == "unknown_terminal" {
-                if let Some((provider, id)) = pane
-                    .session
-                    .as_deref()
-                    .and_then(crate::SessionKind::from_terminal_name)
-                {
-                    pane.kind = if provider == crate::SessionKind::CodexPlane {
-                        "codex_plane"
-                    } else {
-                        "claude_plane"
-                    }
-                    .into();
-                    pane.thread.get_or_insert_with(|| id.to_owned());
-                }
-            }
-            let agent = pane.bound_agent();
-            let (kind, fallback, icon_path) = match pane.kind.as_str() {
-                "unknown_terminal" if agent.is_some() => ("codex", "Codex", CODEX),
-                "unknown_terminal" => ("shell", "Shell", SHELL),
-                "codex_plane" => ("codex", "Codex", CODEX),
-                "claude_plane" => ("claude", "Claude", CLAUDE),
-                "terminal" => ("shell", "Shell", SHELL),
-                "command" => ("command", "Command", COMMAND),
-                "lgp_text" => ("chat", "Polar Chat", CHAT),
-                "idea_tree" => ("idea", "Idea Tree", TREE),
-                "file_browser" => ("file", "File Browser", FILE),
-                "settings_text" => ("text", "Settings Text", TEXT),
-                "settings_pane" => ("settings", "Settings", SETTINGS),
-                "remote_hosts" => ("hosts", "Remote Hosts", HOSTS),
-                "local_diagnostics" => ("diag", "Local Diagnostics", DIAG),
-                "tool_setup" => ("tools", "Tool Setup", TOOLS),
-                _ => ("unavailable", "Unavailable", WARN),
-            };
-            let title = agent
-                .map(|a| &a.title)
-                .into_iter()
-                .chain(pane.agent_title.iter())
-                .chain(pane.name.iter())
-                .map(|s| s.trim())
-                .find(|s| {
-                    !s.is_empty()
-                        && !s.chars().any(char::is_control)
-                        && uuid::Uuid::parse_str(s).is_err()
-                        && !(matches!(kind, "codex" | "claude") && s.eq_ignore_ascii_case(kind))
-                        && crate::SessionKind::from_terminal_name(s).is_none()
-                })
-                .unwrap_or(fallback)
-                .to_owned();
-            let number = index + 1;
-            let host = pane
-                .host
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut label = format!("{number}  {title}");
-            if let Some(host) = host {
-                label.push_str("  ·  ");
-                label.push_str(host);
-            }
-            let cwd = agent
-                .and_then(|a| a.cwd.as_deref())
-                .or(pane.cwd.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-            let project = cwd
-                .and_then(|dir| std::path::Path::new(dir).file_name())
-                .and_then(|name| name.to_str())
-                .map(str::to_owned);
-            let preview = agent
-                .and_then(|a| a.preview.as_deref())
-                .map(|text| {
-                    let mut chars = text
-                        .chars()
-                        .filter(|c| !c.is_control() || c.is_whitespace());
-                    let snippet: String = chars.by_ref().take(256).collect();
-                    let mut line = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !line.is_empty() && chars.next().is_some() {
-                        line.push('…');
-                    }
-                    line
-                })
-                .filter(|line| !line.is_empty());
-            let updated_at = agent.and_then(|a| a.updated_at).filter(|t| *t > 0);
-            let host = host.map(str::to_owned);
-            let cwd = cwd.map(str::to_owned);
-            Some(Row {
-                host,
-                project,
-                cwd,
-                preview,
-                updated_at,
-                id: pane.id,
-                number,
-                kind,
-                icon_path,
-                title,
-                label,
-                file: kind == "file",
-            })
+            Some(project_one(pane, index, count, &visible))
         })
         .collect()
 }
+
+fn project_one(mut pane: Pane, index: usize, count: usize, visible: &[(usize, String)]) -> Row {
+    if pane.kind == "unknown_terminal" {
+        if let Some((provider, id)) = pane
+            .session
+            .as_deref()
+            .and_then(crate::SessionKind::from_terminal_name)
+        {
+            pane.kind = if provider == crate::SessionKind::CodexPlane {
+                "codex_plane"
+            } else {
+                "claude_plane"
+            }
+            .into();
+            pane.thread.get_or_insert_with(|| id.to_owned());
+        }
+    }
+    let agent = pane.bound_agent();
+    let (kind, fallback, icon_path) = match pane.kind.as_str() {
+        "unknown_terminal" if agent.is_some() => ("codex", "Codex", CODEX),
+        "unknown_terminal" => ("shell", "Shell", SHELL),
+        "codex_plane" => ("codex", "Codex", CODEX),
+        "claude_plane" => ("claude", "Claude", CLAUDE),
+        "terminal" => ("shell", "Shell", SHELL),
+        "command" => ("command", "Command", COMMAND),
+        "lgp_text" => ("chat", "Polar Chat", CHAT),
+        "idea_tree" => ("idea", "Idea Tree", TREE),
+        "file_browser" => ("file", "File Browser", FILE),
+        "settings_text" => ("text", "Settings Text", TEXT),
+        "settings_pane" => ("settings", "Settings", SETTINGS),
+        "remote_hosts" => ("hosts", "Remote Hosts", HOSTS),
+        "local_diagnostics" => ("diag", "Local Diagnostics", DIAG),
+        "tool_setup" => ("tools", "Tool Setup", TOOLS),
+        _ => ("unavailable", "Unavailable", WARN),
+    };
+    let title = agent
+        .map(|a| &a.title)
+        .into_iter()
+        .chain(pane.agent_title.iter())
+        .chain(pane.name.iter())
+        .map(|s| s.trim())
+        .find(|s| {
+            !s.is_empty()
+                && !s.chars().any(char::is_control)
+                && uuid::Uuid::parse_str(s).is_err()
+                && !(matches!(kind, "codex" | "claude") && s.eq_ignore_ascii_case(kind))
+                && crate::SessionKind::from_terminal_name(s).is_none()
+        })
+        .unwrap_or(fallback)
+        .to_owned();
+    let number = index + 1;
+    let host = pane
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut label = format!("{number}  {title}");
+    if let Some(host) = host {
+        label.push_str("  ·  ");
+        label.push_str(host);
+    }
+    let cwd = agent
+        .and_then(|a| a.cwd.as_deref())
+        .or(pane.cwd.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let project = cwd
+        .and_then(|dir| std::path::Path::new(dir).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let preview = agent
+        .and_then(|a| a.preview.as_deref())
+        .map(|text| {
+            let mut chars = text
+                .chars()
+                .filter(|c| !c.is_control() || c.is_whitespace());
+            let snippet: String = chars.by_ref().take(256).collect();
+            let mut line = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !line.is_empty() && chars.next().is_some() {
+                line.push('…');
+            }
+            line
+        })
+        .filter(|line| !line.is_empty());
+    let updated_at = agent.and_then(|a| a.updated_at).filter(|t| *t > 0);
+    let host = host.map(str::to_owned);
+    let cwd = cwd.map(str::to_owned);
+    let replacement = visible
+        .iter()
+        .find(|(i, _)| *i > index)
+        .or_else(|| visible.iter().rev().find(|(i, _)| *i < index))
+        .map(|(_, id)| id.clone());
+    let can_toggle = pane.hidden || replacement.is_some();
+    Row {
+        hidden: pane.hidden,
+        can_toggle,
+        replacement,
+        up: index.checked_sub(1),
+        down: (index + 1 < count).then_some(index + 1),
+        visibility_label: if pane.hidden {
+            "Show Pane"
+        } else if can_toggle {
+            "Hide Pane"
+        } else {
+            "Keep at least one Pane visible"
+        },
+        host,
+        project,
+        cwd,
+        preview,
+        updated_at,
+        id: pane.id,
+        number,
+        kind,
+        icon_path,
+        title,
+        label,
+        file: kind == "file",
+    }
+}
+
+mod indexed;
+pub use indexed::*;
+
+
+
+
+
+// Independent full calculation for equivalence tests only.
+
+
+
+
+
 
 

@@ -31,6 +31,17 @@ pub enum StationShortcutAction {
     NewChat = 24,
 }
 
+impl StationShortcutAction {
+    /// Identity labels outlive the shortcut list during navigation, including
+    /// direct selection by digit, which is deliberately non-repeatable.
+    pub const fn shows_pane_identity(self) -> bool {
+        matches!(
+            self,
+            Self::PreviousPane | Self::NextPane | Self::NumberedPane | Self::PreviousTab | Self::NextTab
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct StationShortcut {
     pub action: StationShortcutAction,

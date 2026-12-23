@@ -101,6 +101,7 @@ pub const Panel = struct {
     save_name_only: ?*gtk.Button = null,
     auth: ?*gtk.Box = null,
     unlock_hosts: ?*gtk.Button = null,
+    lock_card: ?*gtk.Button = null,
     unlock_policy: ?*gtk.CheckButton = null,
     updating_key: bool = false,
     identity_label: ?*gtk.Label = null,
@@ -526,6 +527,11 @@ pub const Panel = struct {
         self.login_address = gtk.ComboBoxText.new();
         self.login_address.?.as(gtk.Widget).setVisible(0);
         self.machine_fields.?.append(self.login_address.?.as(gtk.Widget));
+        self.lock_card = gtk.Button.newWithLabel("Lock & release card");
+        self.lock_card.?.as(gtk.Widget).setTooltipText("Locks all slots on this card. Connected hosts stay online.");
+        self.lock_card.?.as(gtk.Widget).setVisible(0);
+        self.machine_fields.?.append(self.lock_card.?.as(gtk.Widget));
+        _ = gtk.Button.signals.clicked.connect(self.lock_card.?, *Panel, releaseKey, self, .{});
         self.unlock_hosts = gtk.Button.newWithLabel("Connect waiting hosts");
         self.machine_fields.?.append(self.unlock_hosts.?.as(gtk.Widget));
         _ = gtk.Button.signals.clicked.connect(self.unlock_hosts.?, *Panel, releaseKey, self, .{});
@@ -1160,7 +1166,11 @@ pub const Panel = struct {
         const read = self.ssh_read orelse return;
         const key = std.json.parseFromSlice(model.DeviceKey, self.allocator, std.mem.span(button.as(gtk.Widget).getName()), .{}) catch return;
         defer key.deinit();
-        read(self.context, std.math.maxInt(u64), .{ .type = "release_ssh_key", .identity = key.value });
+        if (button == self.lock_card) {
+            read(self.context, std.math.maxInt(u64) - 3, .{ .type = "lock_piv_card", .identity = key.value });
+        } else {
+            read(self.context, std.math.maxInt(u64), .{ .type = "release_ssh_key", .identity = key.value });
+        }
     }
     fn changeUnlockPolicy(button: *gtk.CheckButton, self: *Panel) callconv(.c) void {
         if (self.updating_key) return;
@@ -1723,7 +1733,7 @@ pub const Panel = struct {
         const Change = struct { type: []const u8, host: ?model.NamedHost = null, machine: ?model.MachineConnection = null, polar: ?model.PolarConnection = null };
         const Effect = struct { identity: ?model.DeviceKey = null, title: ?[]const u8 = null, detail: ?[]const u8 = null, fingerprint: ?[]const u8 = null, accept_label: ?[]const u8 = null, previous: ?model.PreviousSshKey = null, key: ?intent.HardwareKeyRequest = null, trust_only: bool = false, phase:?[]const u8=null, source:?[]const u8=null, destination:?[]const u8=null, status: ?@import("tool_setup_surface.zig").Status = null, replace_setup_id: ?[]const u8 = null, setup: ?@import("tool_setup_surface.zig").Launch = null, setup_id: ?[]const u8 = null, machine: ?model.MachineConnection = null, request: std.json.Value = .null, bundle: std.json.Value = .null, type: []const u8, token: ?u64 = null, confirmation: ?std.json.Value = null, expected_revision: std.json.Value = .null, settings: ?codex_wire.Settings = null, change: ?Change = null };
         const Add = struct {
-            hardware_form: ?HardwareKeyFormView = null, waiting_hosts: []const []const u8 = &.{},
+            hardware_form: ?HardwareKeyFormView = null, waiting_hosts: []const []const u8 = &.{}, can_release_card: bool = false,
             device_keys_supported:bool, can_edit_key:bool, keys:[]const KeyChoice, selected_key:?model.DeviceKey=null,
             can_save_name_only: bool, login_pending: bool, login_pane: ?[]const u8 = null, label: []const u8,
             source_label: []const u8, selected_source: ?[]const u8 = null, source_groups: []const []const KeySourceOption,
@@ -1773,9 +1783,11 @@ pub const Panel = struct {
             if (add.hardware_form) |hardware| {
                 self.renderHardwareKeyForm(hardware, previous_key_page != .create);
             }
+            const piv = if (add.selected_key) |key| std.mem.eql(u8, key.source, "piv") else false;
+            if (self.lock_card) |button| button.as(gtk.Widget).setVisible(@intFromBool(add.can_release_card));
             if (self.unlock_hosts) |button| button.as(gtk.Widget).setVisible(@intFromBool(add.waiting_hosts.len > 0 and add.selected_key != null));
             if (self.unlock_policy) |policy| {
-                const private_key = if (add.selected_key) |key| std.mem.eql(u8, key.source, "station_private") or std.mem.eql(u8, key.source, "password_fido2") else false;
+                const private_key = if (add.selected_key) |key| piv or std.mem.eql(u8, key.source, "station_private") or std.mem.eql(u8, key.source, "password_fido2") else false;
                 policy.as(gtk.Widget).setVisible(@intFromBool(!self.settings_ssh_editor and !private_key));
                 policy.as(gtk.Widget).setSensitive(@intFromBool(add.selected_key != null));
                 if (add.selected_key) |key| {
@@ -1783,6 +1795,7 @@ pub const Panel = struct {
                     defer self.allocator.free(json);
                     const z = self.allocator.dupeSentinel(u8, json, 0) catch return;
                     defer self.allocator.free(z);
+                    if (self.lock_card) |button| button.as(gtk.Widget).setName(z);
                     policy.as(gtk.Widget).setName(z);
                     self.updating_key = true;
                     policy.setActive(@intFromBool(key.wait_for_unlock));
@@ -2228,6 +2241,10 @@ pub const Panel = struct {
     }
     pub fn sshProblem(self:*Panel, message:[]const u8) void { if (self.status) |status| self.text(status,message); }
     pub fn sshReply(self:*Panel,token:u64,reply:std.json.Value,problem:?[]const u8,code:?[]const u8) void {
+        if (token == std.math.maxInt(u64) - 3) {
+            self.sshProblem(problem orelse "Card released. Existing connections stay online.");
+            return;
+        }
         if (token == std.math.maxInt(u64)-2) {
             if (problem) |reason| self.sshProblem(reason);
             return;

@@ -1,0 +1,20 @@
+[package]
+license = "AGPL-3.0-only"
+name = "polar-tunnel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+rtc = ["dep:webrtc-data", "dep:futures-util"]
+wss = ["dep:bytes", "dep:futures-util", "dep:tokio-tungstenite", "dep:tokio-util"]
+
+[dependencies]
+tokio.workspace = true
+webrtc-data = { version = "=0.17.2", optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+tokio-tungstenite = { version = "0.24", default-features = false, optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
+

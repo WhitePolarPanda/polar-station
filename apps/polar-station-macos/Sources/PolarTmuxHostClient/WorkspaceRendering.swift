@@ -422,7 +422,11 @@ public enum PolarTmuxLocalClientFrame:
             try container.encode(true, forKey: .sshOnboarding)
             try container.encode(true, forKey: .sshAddressLists)
             try container.encode(["notification": 1, "codex": 2], forKey: .hostControlVersions)
-            try container.encode([StationExtensionOffer()], forKey: .extensions)
+            var offers = [StationExtensionOffer(name: "polar_access")]
+            if capabilities.contains(polarTmuxWorkspaceRelayCapability) {
+                offers.append(StationExtensionOffer(name: "polar.station.workspace-tabs", max_payload_bytes: 1024))
+            }
+            try container.encode(offers, forKey: .extensions)
             try container.encode(frontendID, forKey: .frontendID)
             try container.encode(platform, forKey: .platform)
             try container.encode(supportedActions, forKey: .supportedActions)
@@ -769,7 +773,7 @@ private struct PolarTmuxCurrentApplicationDiscriminator:
 }
 
 private struct StationExtensionOffer: Encodable {
-    let name = "polar_access"
+    let name: String
     let version: UInt16 = 1
-    let max_payload_bytes: UInt32 = 65_536
+    var max_payload_bytes: UInt32 = 65_536
 }

@@ -68,6 +68,8 @@ pub const Card = struct {
     move_earlier: *gtk.Button,
     move_later: *gtk.Button,
     body: Body,
+    visibility: [9]struct { button: *gtk.Button, id: []const u8, hidden: bool } = undefined,
+    visibility_count: usize = 0,
     tiles: [9]PaneButtonRef = undefined,
     count: usize = 0,
 
@@ -97,12 +99,26 @@ pub fn makeTabCard(
     const display_mode = tab.display_mode;
     var visual_storage: [9][]const u8 = undefined;
     if (tab.panes.len > visual_storage.len) return error.InvalidPaneCount;
-    const visual = if (tab.visual_pane_ids.len == tab.panes.len)
+    const ordered = if (tab.visual_pane_ids.len == tab.panes.len)
         tab.visual_pane_ids
     else blk: {
         for (tab.panes, 0..) |pane, index| visual_storage[index] = pane.id;
         break :blk visual_storage[0..tab.panes.len];
     };
+    var visible_ids: [9][]const u8 = undefined;
+    var visible_count: usize = 0;
+    for (ordered) |id| {
+        for (tab.panes) |pane| {
+            if (!std.mem.eql(u8, pane.id, id)) continue;
+            if (saved_bindings == null) if (pane.choice) |choice| {
+                if (choice.hidden) break;
+            };
+            visible_ids[visible_count] = id;
+            visible_count += 1;
+            break;
+        }
+    }
+    const visual = visible_ids[0..visible_count];
     var rows: usize = 1;
     var columns: usize = 1;
     var placements: [9]layout_policy.GridPlacement = undefined;
@@ -154,13 +170,10 @@ pub fn makeTabCard(
     try setWidgetName(allocator, select.as(gtk.Widget), tab.id);
     select.as(gtk.Widget).addCssClass("flat");
     select.as(gtk.Widget).setTooltipText(if (tab.selected) "Current Tab" else "Select Tab");
-    const pane_count_text = try std.fmt.allocPrint(
-        allocator,
-        "{d}",
-        .{
-            tab.panes.len,
-        },
-    );
+    const pane_count_text = if (visible_count == tab.panes.len)
+        try std.fmt.allocPrint(allocator, "{d}", .{tab.panes.len})
+    else
+        try std.fmt.allocPrint(allocator, "{d} / {d}", .{ visible_count, tab.panes.len });
     defer allocator.free(pane_count_text);
     const pane_count = label("", "caption");
     pane_count.setWrap(0);
@@ -232,11 +245,49 @@ pub fn makeTabCard(
         } else return error.UnknownPane;
         const pane_ref = try makePaneTile(allocator, tab, &tab.panes[index], card_layout, placement.column_span, @intCast(columns), if (saved_bindings) |bindings| bindings[index] else null);
         pane_ref.updateDensity(map_width);
-        grid.attach(pane_ref.tile, placement.column, placement.row, placement.column_span, placement.row_span);
+        const cell = if (saved_bindings == null) blk: {
+            const overlay = gtk.Overlay.new();
+            overlay.setChild(pane_ref.tile);
+            overlay.as(gtk.Widget).addCssClass("station-visible-pane");
+            const toggle = addVisibility(&result, tab.panes[index].choice orelse return error.InvalidPane);
+            toggle.setHalign(.end);
+            toggle.setValign(.start);
+            overlay.addOverlay(toggle);
+            break :blk overlay.as(gtk.Widget);
+        } else pane_ref.tile;
+        grid.attach(cell, placement.column, placement.row, placement.column_span, placement.row_span);
         result.tiles[result.count] = pane_ref;
         result.count += 1;
     }
+    if (saved_bindings == null) for (tab.panes) |pane| {
+        const choice = pane.choice orelse continue;
+        if (!choice.hidden) continue;
+        const line = gtk.Box.new(.horizontal, 5);
+        line.append(label("Hidden", "caption").as(gtk.Widget));
+        const icon = InputBar.paneIcon();
+        InputBar.setPaneIcon(icon, choice.icon_path);
+        line.append(icon.as(gtk.Widget));
+        const title = try ownedLabel(allocator, choice.label, "body");
+        title.setEllipsize(.middle);
+        title.setXalign(0);
+        title.as(gtk.Widget).setHexpand(1);
+        line.append(title.as(gtk.Widget));
+        line.append(addVisibility(&result, choice));
+        card.append(line.as(gtk.Widget));
+    };
     return result;
+}
+
+fn addVisibility(card: *Card, choice: control.PaneChoice) *gtk.Widget {
+    const button = gtk.Button.newFromIconName(if (choice.hidden) "view-conceal-symbolic" else "view-reveal-symbolic");
+    const widget = button.as(gtk.Widget);
+    widget.addCssClass("flat");
+    widget.addCssClass("station-pane-visibility");
+    widget.setSensitive(@intFromBool(choice.can_toggle));
+    @import("form_controls.zig").describeIconButton(widget, choice.visibility_label);
+    card.visibility[card.visibility_count] = .{ .button = button, .id = choice.id, .hidden = !choice.hidden };
+    card.visibility_count += 1;
+    return widget;
 }
 
 fn makePaneTile(

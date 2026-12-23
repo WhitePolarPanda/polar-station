@@ -44,6 +44,7 @@ pub enum SettingsCommandV1 {
         workspace_name: Option<String>,
     },
     UpdateAppearance { value: AppearanceSettingsV1 },
+    PatchAppearance { patch: polar_station_settings::AppearancePatchV1 },
     UpdateAttention { value: AttentionSettingsV1 },
     UpdateMonitoring { value: MonitoringSettingsV1 },
     UpdateSessionSummary { value: SessionSummarySettingsV1 },
@@ -91,6 +92,7 @@ impl SettingsCommandV1 {
             Self::GetColumbusPrompt => Ok(()),
             Self::UpdateColumbusPrompt { instruction } => polar_station_settings::ColumbusPromptSettings {revision:0,instruction:instruction.clone()}.validate(),
             Self::UpdateAppearance { value } => value.validate(),
+            Self::PatchAppearance { patch } => patch.clone().apply(&mut AppearanceSettingsV1::default()),
             Self::UpdateAttention { .. } => Ok(()),
             Self::UpdateMonitoring { value } => value.validate(),
             Self::UpdateSessionSummary { value } | Self::TestSessionSummaryProvider { value } => {
@@ -255,3 +257,5 @@ impl SettingsResponseEnvelopeV1 {
         }
     }
 }
+
+

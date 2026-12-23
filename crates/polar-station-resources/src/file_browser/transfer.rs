@@ -37,6 +37,10 @@ pub struct TransferRow {
 pub struct TransferView {
     #[serde(flatten)]
     pub row: TransferRow,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismiss: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_cut: bool,
     pub pause: bool,
     pub resume: bool,
     pub cancel: bool,
@@ -48,6 +52,8 @@ impl From<TransferRow> for TransferView {
         let phase = row.phase;
         Self {
             row,
+            dismiss: false,
+            clear_cut: false,
             pause: phase.can_pause(),
             resume: phase.can_resume(),
             cancel: phase.can_pause() || phase.can_resume(),

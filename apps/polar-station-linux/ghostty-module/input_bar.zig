@@ -608,13 +608,40 @@ pub const InputBar = struct {
     }
 
     fn showPanes(_: *gtk.Widget, self: *InputBar) callconv(.c) void {
+        self.populatePanes(null);
+    }
+
+    fn populatePanes(self: *InputBar, previous: ?PaneCommand) void {
         var arena = std.heap.ArenaAllocator.init(self.owner.allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        const tab = @import("main.zig").footerPanes(self.host, a) catch return self.pane_menu.popdown();
+        if (previous) |command| {
+            // Visibility keeps the one-based row number. Reorder supplies a zero-based index.
+            if (command.number == 0) return self.pane_menu.popdown();
+            const index = command.index orelse (command.number - 1);
+            if (!std.mem.eql(u8, tab.id, command.tab)) return self.pane_menu.popdown();
+            if (command.destination == null and (index >= tab.rows.len or
+                !std.mem.eql(u8, tab.rows[index].id, command.id))) return self.pane_menu.popdown();
+        }
+        var selected: []const u8 = self.pane_id orelse "";
+        if (previous) |command| {
+            if (command.destination != null and std.mem.eql(u8, selected, command.id))
+                selected = command.replacement orelse "";
+        }
+        for (tab.rows) |row| {
+            if (row.hidden and std.mem.eql(u8, row.id, selected)) {
+                selected = row.replacement orelse "";
+                break;
+            }
+        }
         const box = gtk.Box.new(.vertical, 3);
-        self.pane_menu.setChild(box.as(gtk.Widget));
-        const tab = @import("main.zig").footerPanes(self.host, a) catch return;
         box.as(gtk.Widget).setName(a.dupeSentinel(u8,tab.id,0) catch return);
+        if (tab.rows.len == 0) {
+            if (previous != null and previous.?.destination != null)
+                self.owner.input(.{ .type = "deselect", .window_id = self.id });
+            box.append(gtk.Label.new("No Panes in this Tab").as(gtk.Widget));
+        }
         for (tab.rows) |row| {
             const button = gtk.Button.new();
             const line = gtk.Box.new(.horizontal,6);
@@ -627,20 +654,99 @@ pub const InputBar = struct {
             setPaneIcon(icon, row.icon_path);
             line.append(icon.as(gtk.Widget));
             line.append(item.as(gtk.Widget));
-            if (std.mem.eql(u8,row.id,self.pane_id orelse "")) line.append(gtk.Image.newFromIconName("object-select-symbolic").as(gtk.Widget));
+            if (std.mem.eql(u8, row.id, selected)) line.append(gtk.Image.newFromIconName("object-select-symbolic").as(gtk.Widget));
             button.setChild(line.as(gtk.Widget));
             button.as(gtk.Widget).setName(a.dupeSentinel(u8,row.id,0) catch return);
             button.as(gtk.Widget).setTooltipText(a.dupeSentinel(u8,row.label,0) catch return);
             button.as(gtk.Widget).addCssClass("flat");
             _ = gtk.Button.signals.clicked.connect(button,*InputBar,choosePane,self,.{});
-            box.append(button.as(gtk.Widget));
+            const actions = gtk.Box.new(.horizontal, 2);
+            button.as(gtk.Widget).setHexpand(1);
+            actions.append(button.as(gtk.Widget));
+            const key: PaneCommand = .{ .tab = tab.id, .id = row.id, .number = row.number, .hidden = !row.hidden };
+            addPaneAction(self, a, actions, if (row.hidden) "view-conceal-symbolic" else "view-reveal-symbolic", row.visibility_label, key, row.can_toggle) catch return;
+            var step = key;
+            step.index = row.up;
+            addPaneAction(self, a, actions, "go-up-symbolic", "Move Up", step, row.up != null) catch return;
+            step.index = row.down;
+            addPaneAction(self, a, actions, "go-down-symbolic", "Move Down", step, row.down != null) catch return;
+            const move = gtk.MenuButton.new();
+            move.setIconName("go-next-symbolic");
+            move.setHasFrame(0);
+            @import("form_controls.zig").describeIconButton(move.as(gtk.Widget), "Move to Other Tab");
+            move.as(gtk.Widget).setSensitive(@intFromBool(tab.targets.len > 0));
+            const popup = gtk.Popover.new();
+            popup.setPosition(.right);
+            const targets = gtk.Box.new(.vertical, 2);
+            targets.append(gtk.Label.new("Move to Other Tab").as(gtk.Widget));
+            for (tab.targets) |target| {
+                var command = key;
+                command.destination = target.id;
+                command.replacement = row.replacement;
+                addPaneAction(self, a, targets, null, target.label, command, true) catch return;
+            }
+            popup.setChild(targets.as(gtk.Widget));
+            move.setPopover(popup);
+            actions.append(move.as(gtk.Widget));
+            box.append(actions.as(gtk.Widget));
         }
+        // Swap all row callbacks together so a second click uses the new indices.
+        self.pane_menu.setChild(box.as(gtk.Widget));
     }
+
+    const PaneCommand = struct {
+        tab: []const u8,
+        id: []const u8,
+        hidden: bool,
+        number: usize,
+        index: ?usize = null,
+        destination: ?[]const u8 = null,
+        replacement: ?[]const u8 = null,
+    };
+
+    fn addPaneAction(self: *InputBar, a: std.mem.Allocator, parent: *gtk.Box, icon: ?[:0]const u8, title: [:0]const u8, command: PaneCommand, enabled: bool) !void {
+        const button = if (icon) |name| gtk.Button.newFromIconName(name) else gtk.Button.newWithLabel(title);
+        const widget = button.as(gtk.Widget);
+        widget.addCssClass("flat");
+        widget.setSensitive(@intFromBool(enabled));
+        @import("form_controls.zig").describeIconButton(widget, title);
+        const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        widget.setName(try a.dupeSentinel(u8, bytes, 0));
+        _ = gtk.Button.signals.clicked.connect(button, *InputBar, paneCommandClicked, self, .{});
+        parent.append(widget);
+    }
+
+    fn paneCommandClicked(button: *gtk.Button, self: *InputBar) callconv(.c) void {
+        const parsed = std.json.parseFromSlice(PaneCommand, self.owner.allocator, std.mem.span(button.as(gtk.Widget).getName()), .{ .allocate = .alloc_always }) catch return;
+        defer parsed.deinit();
+        const command = parsed.value;
+        const action: @import("control_center/intent.zig").Action = if (command.destination) |target|
+            .{ .move_pane = .{ .from_tab_id = command.tab, .to_tab_id = target, .pane_id = command.id, .to_index = 0, .stay_in_source = true } }
+        else if (command.index) |index|
+            .{ .reorder_pane = .{ .tab_id = command.tab, .pane_id = command.id, .to_index = index } }
+        else
+            .{ .set_pane_hidden = .{ .tab_id = command.tab, .pane_id = command.id, .hidden = command.hidden } };
+        if (command.destination != null) {
+            const parent = button.as(gtk.Widget).getAncestor(gtk.Popover.getGObjectType()) orelse return;
+            const targets = gobject.ext.cast(gtk.Popover, parent) orelse return;
+            if (targets != self.pane_menu) targets.popdown();
+        }
+        self.commitDraft();
+        @import("main.zig").footerAction(self.host, command.tab, command.id, command.number, action) catch |err| {
+            self.pane_menu.popdown();
+            self.showStatus(@errorName(err));
+            return;
+        };
+        if (self.pane_menu.as(gtk.Widget).getVisible() != 0)
+            self.populatePanes(command);
+    }
+
     fn choosePane(button: *gtk.Button,self: *InputBar) callconv(.c) void {
         const allocator = self.owner.allocator;
         const id = allocator.dupe(u8,std.mem.span(button.as(gtk.Widget).getName())) catch return;
         defer allocator.free(id);
-        const parent = button.as(gtk.Widget).getParent() orelse return;
+        const line = button.as(gtk.Widget).getParent() orelse return;
+        const parent = line.getParent() orelse return;
         const tab = allocator.dupe(u8,std.mem.span(parent.getName())) catch return;
         defer allocator.free(tab);
         self.pane_menu.popdown();

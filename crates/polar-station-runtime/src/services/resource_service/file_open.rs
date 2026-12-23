@@ -7,6 +7,13 @@ use polar_station_resources::{
     ResolvedFile, ResolvedFileSource, SourcePath,
 };
 
+pub(super) struct VerifiedFiles {
+    pub(super) source: ResolvedFileSource,
+    pub(super) files: Vec<polar_station_resources::FileReference>,
+    pub(super) context: FileOpenContext,
+    pub(super) session: Option<DownloadCodexSession>,
+}
+
 impl ResourceService {
     pub(super) async fn resolve_file_open(
         &self,
@@ -29,6 +36,27 @@ impl ResourceService {
         source: Result<(ResolvedFileSource, Option<DownloadCodexSession>), FileOpenFailure>,
         input: FileReferenceInput,
     ) -> Result<FileOpenResolution, FileOpenFailure> {
+        let captured = input.text().to_owned();
+        let VerifiedFiles { source, files, context, session } =
+            self.verify_open_files(source, input).await?;
+        if files.len() > 1 {
+            return Ok(FileOpenResolution::Choices { source, files });
+        }
+        let reference = files.into_iter().next().expect("verified nonempty candidates");
+        self.access_resolution_with_session(ResolvedFile { source, reference }, session)
+            .await.map_err(|mut failure| {
+                failure.captured_text = Some(captured);
+                failure.with_context(context)
+            })
+    }
+
+    /// Probe once before a desktop launcher or the paired Files service selects
+    /// its delivery mechanism. Probing never publishes a remote copy.
+    pub(super) async fn verify_open_files(
+        &self,
+        source: Result<(ResolvedFileSource, Option<DownloadCodexSession>), FileOpenFailure>,
+        input: FileReferenceInput,
+    ) -> Result<VerifiedFiles, FileOpenFailure> {
         let captured_text = input.text().to_owned();
         let (source, download_session) = source.map_err(|mut failure| { failure.captured_text = Some(captured_text.clone()); failure })?;
         let mut context = FileOpenContext {
@@ -90,22 +118,24 @@ impl ResourceService {
                 }
             }
             self.check_file_source(&source)?;
-            if files.len() > 1 {
-                return Ok(FileOpenResolution::Choices { source, files });
+            if files.is_empty() {
+                return Err(FileOpenFailure::new(
+                    FileOpenStage::Verify, "file_not_found", if context.checked_alternate_path.is_none() {
+                        "The recognized path does not point to a readable file or supported directory on the source machine."
+                    } else {
+                        "No checked path points to a readable file on the source machine."
+                    }));
             }
-            let reference = files.into_iter().next().ok_or_else(|| FileOpenFailure::new(
-                FileOpenStage::Verify, "file_not_found", if context.checked_alternate_path.is_none() {
-                    "The recognized path does not point to a readable file or supported directory on the source machine."
-                } else {
-                    "No checked path points to a readable file on the source machine."
-                }))?;
-            self.access_resolution_with_session(ResolvedFile { source, reference }, download_session).await
+            Ok(files)
         }
         .await;
-        result.map_err(|mut failure| {
-            failure.captured_text = Some(captured_text);
-            failure.with_context(context)
-        })
+        match result {
+            Ok(files) => Ok(VerifiedFiles { source, files, context, session: download_session }),
+            Err(mut failure) => {
+                failure.captured_text = Some(captured_text);
+                Err(failure.with_context(context))
+            }
+        }
     }
 
     pub(super) async fn replan_file_access(

@@ -50,7 +50,7 @@ final class ControlCenterStore: ObservableObject {
         @MainActor (PolarTmuxSessionFeedUpdate) -> Void
     typealias WorkspaceRelaySink =
         @MainActor (PolarTmuxJSONValue) async -> PolarTmuxJSONValue
-    typealias SettingsProjectionSink = @MainActor (SettingsProjectionV1) -> Void
+    typealias SettingsProjectionSink = @MainActor (SettingsProjectionV1, SettingsProjectionV1?) -> Void
     typealias InboxPageSink = @MainActor (InboxPageV1) -> Void
     typealias InboxDeliverySink = @MainActor (
         TerminalOriginHandleV1,
@@ -95,7 +95,14 @@ final class ControlCenterStore: ObservableObject {
     @Published private var editingNotice = false
     var isInboxLoading: Bool { editingNotice || !pendingNoticeIDs.isEmpty }
     var openNoticeIDs: @MainActor () -> Set<String> = { [] }
-    @Published private(set) var isSettingsLoading = false
+    private var pendingMapWidth: UInt16?
+    @Published private(set) var isSettingsLoading = false {
+        didSet {
+            guard !isSettingsLoading, let width = pendingMapWidth else { return }
+            pendingMapWidth = nil
+            saveMapWidth(width)
+        }
+    }
     @Published private(set) var backendAvailability:
         PolarStationBackendAvailability = .starting
 
@@ -127,7 +134,7 @@ final class ControlCenterStore: ObservableObject {
         completion?("The native Workspace runtime is not ready.")
     }
     private var sessionFeedSink: SessionFeedSink = { _ in }
-    private var settingsProjectionSink: SettingsProjectionSink = { _ in }
+    private var settingsProjectionSink: SettingsProjectionSink = { _, _ in }
     private var inboxPageSink: InboxPageSink = { _ in }
     private var inboxDeliverySink: InboxDeliverySink = { _, _, _, completion in
         completion("The native Pane runtime is not ready.")
@@ -143,7 +150,7 @@ final class ControlCenterStore: ObservableObject {
     private var hostIsReady: Bool
     // The app has one shared store, even with multiple workspace windows.
     private var handledStartupKeys = false
-    private var pendingKeyReleases: [SSHDeviceKey: Task<SessionEditorResultV1, Error>] = [:]
+    private var startupNotification: Task<Void, Never>?
     private var projectionLoadInFlight = false
     private var reloadAfterCurrentProjectionLoad = false
     private var reloadAfterCurrentResourcesLoad = false
@@ -182,6 +189,14 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    private var lastTabLayout: (id: String, revision: UInt64)?
+
+    func publishTabLayout(id: String, revision: UInt64) {
+        guard lastTabLayout?.id != id || lastTabLayout?.revision != revision else { return }
+        lastTabLayout = (id, revision)
+        Task { [backendSession] in await backendSession.workspaceTabsChanged(id: id, revision: revision) }
+    }
+
     func setNativeLayoutView(
         _ view: NativeWorkspaceLayoutView?
     ) {
@@ -207,7 +222,7 @@ final class ControlCenterStore: ObservableObject {
     ) {
         self.settingsProjectionSink = settingsProjectionSink
         if let settingsProjection {
-            settingsProjectionSink(settingsProjection)
+            settingsProjectionSink(settingsProjection, nil)
         }
     }
 
@@ -583,8 +598,16 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
-    func updateAppearanceSettings(_ value: AppearanceSettingsV1,editLease:SettingsEditInteraction?=nil) {
-        sendSettings(.updateAppearance(value),editLease:editLease,section:.appearance)
+    // A drag can finish during another settings request. Only retain the
+    // last committed width, and submit against the resulting revision.
+    func saveMapWidth(_ width: UInt16) {
+        if isSettingsLoading { pendingMapWidth = width; return }
+        guard settingsProjection?.appearance.layoutMapWidth != width else { return }
+        updateAppearanceSettings(.layoutMapWidth(width))
+    }
+
+    func updateAppearanceSettings(_ value: AppearancePatchV1,editLease:SettingsEditInteraction?=nil) {
+        sendSettings(.patchAppearance(value),editLease:editLease,section:.appearance)
     }
 
     func updateAttentionSettings(_ value: AttentionSettingsV1,editLease:SettingsEditInteraction?=nil) {
@@ -797,28 +820,14 @@ final class ControlCenterStore: ObservableObject {
         projectionSink(projection)
         guard hostIsReady, !handledStartupKeys else { return }
         handledStartupKeys = true
-        let waiting = Set((projection.connections.machineStatuses ?? []).filter { $0.waitingForKey == true }.map(\.id))
-        var seen = Set<SSHDeviceKey>()
-        let keys = projection.connections.machines.compactMap { host -> SSHDeviceKey? in
-            guard waiting.contains(host.id), host.autoConnect != false,
-                  let key = host.identity, key.source == "station_private",
-                  seen.insert(key).inserted else { return nil }
-            return key
-        }
-        guard !keys.isEmpty else { return }
-        Task { @MainActor in
+        startupNotification = Task { @MainActor [weak self] in
             if !NSApp.isActive {
                 for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
                     break
                 }
             }
-            for key in keys {
-                guard self.projection?.connections.machines.contains(where: {
-                    $0.identity == key && $0.autoConnect != false
-                }) == true else { continue }
-                // Cancellation leaves the existing manual Unlock action available.
-                _ = try? await readSessionEditor(.releaseSshKey(key))
-            }
+            guard !Task.isCancelled, let self, self.hostIsReady, NSApp.isActive else { return }
+            _ = try? await self.readSessionEditor(.beginSshStartup)
         }
     }
 
@@ -1105,12 +1114,13 @@ final class ControlCenterStore: ObservableObject {
     }
 
     func readSessionEditor(_ editor: SessionEditorRequestV1) async throws -> SessionEditorResultV1 {
-        guard case .releaseSshKey(let key) = editor else { return try await requestEditor(editor) }
-        if let pending = pendingKeyReleases[key] { return try await pending.value }
-        let pending = Task { try await self.requestEditor(editor) }
-        pendingKeyReleases[key] = pending
-        defer { pendingKeyReleases[key] = nil; load() }
-        return try await pending.value
+        defer {
+            switch editor {
+            case .releaseSshKey, .lockPivCard: load()
+            default: break
+            }
+        }
+        return try await requestEditor(editor)
     }
 
     private func requestEditor(_ editor: SessionEditorRequestV1) async throws -> SessionEditorResultV1 {
@@ -1423,6 +1433,9 @@ final class ControlCenterStore: ObservableObject {
     private func backendAvailabilityChanged(
         _ availability: PolarStationBackendAvailability
     ) async {
+        startupNotification?.cancel()
+        startupNotification = nil
+        handledStartupKeys = false
         backendAvailability = availability
         if let message = availability.failureMessage { backendUnavailable?(message) }
         if case .ready = availability {
@@ -1735,12 +1748,17 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    private func publishSettings(_ projection: SettingsProjectionV1) {
+        let previous = settingsProjection
+        settingsProjection = projection
+        settingsProjectionSink(projection, previous)
+    }
+
     private func acceptSettings(_ response: SettingsResponseEnvelopeV1) {
         switch response.result {
         case .projection(let projection):
             guard settingsProjection.map({projection.revision >= $0.revision}) ?? true else{return}
-            settingsProjection = projection
-            settingsProjectionSink(projection)
+            publishSettings(projection)
             settingsError = nil
             settingsProviderTestResult = nil
         case .providerTested(let summary):
@@ -1752,8 +1770,7 @@ final class ControlCenterStore: ObservableObject {
             settingsError = nil
         case .error(let error, let projection):
             if let projection {
-                settingsProjection = projection
-                settingsProjectionSink(projection)
+                publishSettings(projection)
             }
             settingsError = error.message
         }
@@ -1818,36 +1835,6 @@ private enum ControlCenterStoreError: LocalizedError {
 }
 
 extension ControlCenterIntentOperationV1 {
-    var requiresNativeWorkspaceMutation: Bool {
-        switch self {
-        case let .invokeConfirmedAction(actionID, _)
-            where ["workspace.restore", "workspace.archive", "workspace.unarchive"].contains(actionID):
-            true
-        case .setManagedTerminalFontSize,
-             .createWorkspace,
-             .selectWorkspace,
-             .renameWorkspace,
-             .deleteWorkspace,
-             .addTab,
-             .selectTab,
-             .renameTab,
-             .deleteTab,
-             .reorderTab,
-             .nativeTabGroup,
-             .reorderPane,
-             .movePane,
-             .toggleDisplayMode,
-             .toggleSessionAssignment,
-             .addSessionAssignments,
-             .selectPane,
-             .activatePane,
-             .removePane:
-            true
-        default:
-            false
-        }
-    }
-
     var isPaneSelection: Bool {
         if case .selectPane = self { return true }
         return false

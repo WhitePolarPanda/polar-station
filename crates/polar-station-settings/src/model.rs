@@ -226,6 +226,61 @@ impl Default for AppearanceSettingsV1 {
     }
 }
 
+/// Scoped user edits. A resize can never carry a cached palette or input preference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "field", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AppearancePatchV1 {
+    LayoutMapWidth(Option<u16>),
+    Theme(crate::ThemeSettingsV1),
+    ChatSendMode(ChatSendModeV1),
+    LgpCache(polar_lgp_reader::CachePolicy),
+    Controls {
+        layout_map_width: Option<u16>,
+        interface_text_scale_percent: u16,
+        terminal_delivery_mode: TerminalDeliveryModeV1,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout_map_visible: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox_visible: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lgp_cache: Option<polar_lgp_reader::CachePolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_send_mode: Option<ChatSendModeV1>,
+    },
+}
+
+impl AppearancePatchV1 {
+    pub fn apply(self, current: &mut AppearanceSettingsV1) -> Result<(), ValidationError> {
+        let mut next = current.clone();
+        match self {
+            Self::LayoutMapWidth(width) => next.layout_map_width = width,
+            Self::Theme(theme) => next.theme = theme,
+            Self::ChatSendMode(mode) => next.chat_send_mode = mode,
+            Self::LgpCache(cache) => next.lgp_cache = cache,
+            Self::Controls {
+                layout_map_width,
+                interface_text_scale_percent,
+                terminal_delivery_mode,
+                layout_map_visible,
+                inbox_visible,
+                lgp_cache,
+                chat_send_mode,
+            } => {
+                next.layout_map_width = layout_map_width;
+                next.interface_text_scale_percent = interface_text_scale_percent;
+                next.terminal_delivery_mode = terminal_delivery_mode;
+                next.layout_map_visible = layout_map_visible.unwrap_or(next.layout_map_visible);
+                next.inbox_visible = inbox_visible.unwrap_or(next.inbox_visible);
+                next.lgp_cache = lgp_cache.unwrap_or(next.lgp_cache);
+                next.chat_send_mode = chat_send_mode.unwrap_or(next.chat_send_mode);
+            }
+        }
+        next.validate()?;
+        *current = next;
+        Ok(())
+    }
+}
+
 impl AppearanceSettingsV1 {
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.theme.validate()?;
@@ -350,6 +405,7 @@ fn validate_single_line(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsSectionUpdateV1 {
     Appearance(AppearanceSettingsV1),
+    PatchAppearance(AppearancePatchV1),
     Attention(AttentionSettingsV1),
     Monitoring(MonitoringSettingsV1),
     SessionSummary(SessionSummarySettingsV1),
@@ -359,6 +415,7 @@ pub enum SettingsSectionUpdateV1 {
 impl SettingsSectionUpdateV1 {
     pub fn apply(self, settings: &mut SettingsV1) -> Result<(), ValidationError> {
         match self {
+            Self::PatchAppearance(patch) => patch.apply(&mut settings.appearance)?,
             Self::Appearance(value) => {
                 value.validate()?;
                 settings.appearance = value;
@@ -386,6 +443,8 @@ pub enum ValidationError {
     ColumbusInstruction,
     #[error("{0}")]
     Voice(String),
+    #[error("{0}")]
+    Services(String),
     #[error("{0}")]
     CachePolicy(String),
     #[error("unsupported settings schema version {0}")]

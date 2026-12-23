@@ -7,6 +7,7 @@ use crate::{
     MobileSessionProjectV1, SessionKeyV1, SessionLifecycleV1,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 // Nonzero subscription IDs distinguish terminal frames on the same socket.
@@ -36,6 +37,8 @@ struct CompactPage {
     sync_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     projects: Vec<MobileSessionProjectV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    target_labels: BTreeMap<u8, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -225,6 +228,7 @@ impl MobileCatalogResultV1 {
         };
         let mut changes = Vec::with_capacity(self.page.changes.len());
         let mut projects = Vec::new();
+        let mut target_labels = BTreeMap::new();
         for change in self.page.changes {
             changes.push(match change {
                 MobileCatalogChangeV1::Remove { locator: removed } => {
@@ -243,9 +247,15 @@ impl MobileCatalogResultV1 {
                         Some(previous) => Some(locator(previous)?),
                         None => None,
                     };
+                    let encoded = locator(session.locator)?;
+                    if let Some(label) = session.target_label {
+                        if target_labels.entry(encoded.target).or_insert_with(|| label.clone()) != &label {
+                            return None;
+                        }
+                    }
                     CompactChange::Upsert(
                         Box::new(CompactSession {
-                            locator: locator(session.locator)?,
+                            locator: encoded,
                             kind: CompactLabel::encode(session.kind, KINDS),
                             title: session.title,
                             lifecycle: LIFECYCLES
@@ -271,6 +281,7 @@ impl MobileCatalogResultV1 {
             next_page_cursor: self.page.next_page_cursor,
             sync_cursor: self.page.sync_cursor,
             projects,
+            target_labels,
         };
         let mut wire = CATALOG_FRAME_PREFIX.to_vec();
         page.serialize(
@@ -293,6 +304,11 @@ impl MobileCatalogResultV1 {
             || page.changes.len() > usize::from(PAGE_LIMIT)
             || page.targets.len() > MAX_TABLE_ENTRIES
             || page.observation_groups.len() > MAX_TABLE_ENTRIES
+            || page.target_labels.iter().any(|(&index, label)| {
+                usize::from(index) >= page.targets.len()
+                    || label.trim().is_empty()
+                    || label.chars().any(char::is_control)
+            })
             || page.projects.len() > usize::from(PAGE_LIMIT)
             || page.projects.iter().any(|project| {
                 project.title.is_empty() || project.title.len() > 64
@@ -319,6 +335,7 @@ impl MobileCatalogResultV1 {
                     };
                     MobileCatalogChangeV1::Upsert {
                         session: Box::new(MobileStationSessionV1 {
+                            target_label: page.target_labels.get(&session.locator.target).cloned(),
                             locator: locator(session.locator)?,
                             kind: session.kind.decode(KINDS)?,
                             title: session.title,

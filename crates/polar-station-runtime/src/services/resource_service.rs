@@ -3,6 +3,14 @@ mod file_open;
 #[cfg(unix)]
 mod file_download;
 #[cfg(unix)]
+pub mod mobile_files;
+#[cfg(all(unix, feature = "codex-control"))]
+mod mobile_reference;
+#[cfg(all(unix, feature = "codex-control"))]
+pub use mobile_reference::MobileReference;
+#[cfg(all(unix, feature = "codex-control"))]
+mod mobile_previews;
+#[cfg(unix)]
 mod file_browser;
 #[cfg(unix)]
 mod file_transfer;

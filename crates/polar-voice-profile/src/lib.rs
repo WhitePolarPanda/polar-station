@@ -11,13 +11,8 @@ pub enum Format {
     Wav,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Adapter {
-    AudioTranscriptions,
-    Responses,
-    ChatCompletions,
-}
+use polar_backend_profile::valid;
+pub use polar_backend_profile::{Adapter, Binding};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,47 +36,31 @@ pub struct Profile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Configuration {
+    /// Set only after atomic migration to the Host AI services document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<Selection>,
     pub asr: Option<String>,
     pub editing: Option<String>,
     pub providers: Vec<Provider>,
     pub profiles: Vec<Profile>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binding {
-    pub id: String,
-    pub revision: u64,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     pub asr: Option<Binding>,
     pub editing: Option<Binding>,
 }
-fn valid(s: &str) -> bool {
-    !s.trim().is_empty() && s == s.trim() && s.len() <= 128 && !s.chars().any(char::is_control)
-}
 impl Provider {
     pub fn validate(&self) -> Result<()> {
         ensure!(valid(&self.id), "Invalid provider name");
-        let url =
-            url::Url::parse(&self.base_url).map_err(|_| anyhow::anyhow!("Invalid API URL"))?;
-        ensure!(
-            self.base_url.len() <= 2048
-                && !self.base_url.chars().any(char::is_whitespace)
-                && matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Use an HTTP(S) base URL without credentials, query or fragment"
-        );
-        if let Some(key) = &self.credential_ref {
-            ensure!(valid(key), "Invalid credential reference");
-        }
+        polar_backend_profile::validate_endpoint(&self.base_url, self.credential_ref.as_deref())
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 }
 impl Configuration {
+    pub fn has_asr(&self) -> bool {
+        self.asr.is_some() || self.bindings.as_ref().is_some_and(|v| v.asr.is_some())
+    }
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -107,6 +86,22 @@ impl Configuration {
         Ok((provider, profile))
     }
     pub fn selection(&self) -> Result<Selection> {
+        if let Some(bindings) = &self.bindings {
+            ensure!(
+                self.asr.is_none()
+                    && self.editing.is_none()
+                    && self.providers.is_empty()
+                    && self.profiles.is_empty(),
+                "Mixed legacy and versioned bindings"
+            );
+            for binding in bindings.asr.iter().chain(&bindings.editing) {
+                ensure!(
+                    valid(&binding.id) && binding.revision > 0,
+                    "Invalid API profile version"
+                );
+            }
+            return Ok(bindings.clone());
+        }
         let get = |id: &String, asr| -> Result<Binding> {
             let p = self
                 .profiles

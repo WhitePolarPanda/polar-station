@@ -18,6 +18,7 @@ pub mod host_identity;
 #[cfg(unix)]
 pub mod local_ipc;
 pub mod native_account;
+mod ai_services;
 pub mod dictate_host;
 pub mod local_extensions;
 #[cfg(unix)]

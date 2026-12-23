@@ -11,7 +11,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-fn root() -> io::Result<PathBuf> {
+pub(crate) fn data_dir() -> io::Result<PathBuf> {
     let home = std::env::home_dir()
         .filter(|p| p.is_absolute())
         .ok_or_else(invalid)?;
@@ -20,8 +20,11 @@ fn root() -> io::Result<PathBuf> {
             "Library/Application Support/Polar Station"
         } else {
             ".local/share/polar-station"
-        })
-        .join("fido2"))
+        }))
+}
+
+fn root() -> io::Result<PathBuf> {
+    Ok(data_dir()?.join("fido2"))
 }
 
 fn stem(key: &DeviceKey) -> io::Result<String> {
@@ -144,7 +147,7 @@ pub(crate) async fn prompt(message: &str) -> io::Result<FidoPassword> {
     Ok(FidoPassword::from(value.to_owned()))
 }
 
-async fn dialog(mut cmd: tokio::process::Command) -> io::Result<Zeroizing<Vec<u8>>> {
+pub(crate) async fn dialog(mut cmd: tokio::process::Command) -> io::Result<Zeroizing<Vec<u8>>> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         cmd.kill_on_drop(true)
@@ -158,7 +161,7 @@ async fn dialog(mut cmd: tokio::process::Command) -> io::Result<Zeroizing<Vec<u8
     if !output.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "FIDO2 authorization cancelled.",
+            "Polar SSH authorization cancelled.",
         ));
     }
     if bytes.last() == Some(&b'\n') {

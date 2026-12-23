@@ -672,6 +672,13 @@ impl CodexControlService {
         let Some((owner, endpoint, thread)) = self.terminal_original(session).await? else {
             return Ok(None);
         };
+        self.original_thread_file_source(owner, endpoint, thread,
+            Some(session.tmux_session_id.as_str().into()), path).await.map(Some)
+    }
+
+    pub(super) async fn original_thread_file_source(
+        &self, owner: String, endpoint: String, thread: String, terminal_session_id: Option<String>, path: &str,
+    ) -> Result<(polar_station_resources::FileOrigin, String, polar_station_store_sqlite::DownloadCodexSession), ControlCenterErrorV1> {
         let source = self.config.read().await.endpoints.iter()
             .find(|e| e.id==endpoint && e.owner_host_id==owner).cloned()
             .ok_or_else(|| error("session_target_unavailable", "The original session endpoint is unavailable."))?;
@@ -683,19 +690,19 @@ impl CodexControlService {
         // A complete absolute target is authoritative even when the app-server
         // is offline. Explicit ./ and ../ paths likewise keep their cwd meaning.
         if std::path::Path::new(path).is_absolute() {
-            return Ok(Some((polar_station_resources::FileOrigin {
+            return Ok((polar_station_resources::FileOrigin {
                 execution_target_id:source.execution_target_id,cwd:None,
-                terminal_session_id:Some(session.tmux_session_id.as_str().into()),
-            }, path.into(), download_session)));
+                terminal_session_id,
+            }, path.into(), download_session));
         }
-        // File identification is complete on the desktop. Read only source
+        // File identification is complete. Read only source
         // metadata; never reinterpret the clicked path using conversation history.
         let read=self.end_rpc("desktop-file-reference", &owner, CodexCommandV1::ReadThread {
             endpoint_id:endpoint.clone(),thread_id:thread,
             file_reference:None,
         }).await;
         let (cwd,path)=match read {
-            Ok(CodexResultV1::Thread { thread, .. }) => (Some(thread.cwd),path.to_owned()),
+            Ok(CodexResultV1::Thread { thread, .. }) if thread.thread_id == download_session.session_id => (Some(thread.cwd),path.to_owned()),
             Err(failure) => return Err(failure),
             _ => return Err(error("invalid_thread_response", "Cannot read the original conversation.")),
         };
@@ -711,11 +718,11 @@ impl CodexControlService {
         if !self.config.read().await.endpoints.contains(&source) {
             return Err(error("session_target_changed", "The source endpoint changed while resolving the file; retry."));
         }
-        Ok(Some((polar_station_resources::FileOrigin {
+        Ok((polar_station_resources::FileOrigin {
             execution_target_id: source.execution_target_id,
             cwd,
-            terminal_session_id: Some(session.tmux_session_id.as_str().into()),
-        }, path, download_session)))
+            terminal_session_id,
+        }, path, download_session))
     }
     pub async fn terminal_end_state(
         &self,

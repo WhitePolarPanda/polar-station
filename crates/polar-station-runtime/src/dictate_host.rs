@@ -2,7 +2,7 @@
 //! never loads the daemon user's personal Codex credentials.
 use crate::native_account as auth;
 mod learning;
-mod profiles;
+pub(crate) mod profiles;
 mod cleanup;
 pub use cleanup::AdamCleanup;
 mod preview;
@@ -70,6 +70,11 @@ impl DictateHost {
         settings: polar_station_store_sqlite::SettingsRepository,
         resources: DictateResources,
     ) -> Result<Self> {
+        anyhow::ensure!(settings.service_owner() == Some(resources.owner.as_str()), "Voice owner does not match Host settings");
+        let recovery = settings.clone();
+        if !matches!(tokio::task::spawn_blocking(move || crate::ai_services::recover_staged_key(&recovery)).await, Ok(Ok(()))) {
+            tracing::warn!("API key cleanup deferred. Existing assignments are unchanged.");
+        }
         let store = Arc::new(polar_dictate_store_sqlite::SqliteDictateStore::open(
             database,
             resources.owner.clone(),
@@ -134,11 +139,17 @@ impl DictateHost {
         Ok(service)
     }
     pub async fn request(&self, payload: Value) -> Result<Value> {
+        fn public_settings(mut saved: polar_dictate::VoiceSettings) -> Result<Value> {
+            for provider in &mut saved.profiles.providers {
+                provider.credential_ref=None;
+            }
+            Ok(serde_json::to_value(saved)?)
+        }
         match payload.get("op").and_then(Value::as_str) {
-            Some("voice_profiles" | "voice_profile_update" | "voice_profile_test") => {
+            Some("voice_profiles" | "voice_profile_update" | "voice_profile_test" | "ai_services" | "ai_models" | "ai_profile_save" | "ai_connection_save" | "ai_disable_connection" | "ai_disable_profile" | "ai_select") => {
                 let settings = self.settings.as_ref().context("Voice settings belong to the capture Host")?;
-                let result = profiles::request(settings, &payload).await?;
-                if payload["op"] == "voice_profile_update" { self.runtime.settings_changed(); }
+                let result = crate::ai_services::request(settings, &payload).await?;
+                if matches!(payload["op"].as_str(),Some("voice_profile_update"|"ai_profile_save"|"ai_connection_save"|"ai_disable_connection"|"ai_disable_profile"|"ai_select")) { self.runtime.settings_changed(); }
                 Ok(result)
             }
             Some("learn_refine") => {
@@ -147,7 +158,7 @@ impl DictateHost {
                 // Unattributed manual edits must not fall back to account learning.
                 if sample.refinement.editor.is_none() {
                     if let Some(settings) = &self.settings {
-                        if settings.load_voice()?.profiles.editing.is_some() {
+                        if settings.services()?.selection.editing.is_some() {
                             return Ok(json!({"stored":false}));
                         }
                     }
@@ -189,12 +200,12 @@ impl DictateHost {
                         .map_err(anyhow::Error::msg)?,
                 )?)
             }
-            Some("voice_settings") => Ok(serde_json::to_value(
+            Some("voice_settings") => public_settings(
                 self.settings
                     .as_ref()
                     .context("Voice device settings belong to the local capture Host")?
                     .load_voice()?,
-            )?),
+            ),
             Some("reference_policy") => {
                 let settings = self.settings.as_ref().context("Voice settings belong to the local Host")?.load_voice()?;
                 Ok(serde_json::to_value(self.runtime.reference_policy(&settings))?)
@@ -212,7 +223,7 @@ impl DictateHost {
                 settings.set_output_mode(mode);
                 let saved = repository.update_voice(settings.revision, settings)?;
                 self.runtime.settings_changed();
-                Ok(serde_json::to_value(saved)?)
+                public_settings(saved)
             }
             Some("voice_retention_update") => {
                 let repository = self
@@ -223,7 +234,7 @@ impl DictateHost {
                 settings.retention = serde_json::from_value(payload["retention"].clone())?;
                 let saved = repository.update_voice(settings.revision, settings)?;
                 self.runtime.settings_changed();
-                Ok(serde_json::to_value(saved)?)
+                public_settings(saved)
             }
             Some("voice_transcription_mode_update") => {
                 let revision = payload
@@ -242,7 +253,7 @@ impl DictateHost {
                     .context("Voice device settings belong to the local capture Host")?
                     .update_voice_mode(revision, mode)?;
                 self.runtime.settings_changed();
-                Ok(serde_json::to_value(saved)?)
+                public_settings(saved)
             }
             Some("voice_settings_update") => {
                 let mut settings: polar_dictate::VoiceSettings = serde_json::from_value(
@@ -255,7 +266,7 @@ impl DictateHost {
                 settings.profiles=repository.load_voice()?.profiles;
                 let saved=repository.update_voice(settings.revision, settings)?;
                 self.runtime.settings_changed();
-                Ok(serde_json::to_value(saved)?)
+                public_settings(saved)
             }
             Some(op @ ("voice_status" | "voice_refresh")) => {
                 let account = self.account.as_ref().context("Account settings are managed by this Polar Host")?;
@@ -328,20 +339,9 @@ impl DictateHost {
                 Ok(serde_json::to_value(recording)?)
             }
             _ => {
-                let mut request: polar_dictate::api::Request = serde_json::from_value(payload)?;
-                if let (
-                    Some(settings),
-                    polar_dictate::api::Request::Start {
-                        cleanup, context, ..
-                    },
-                ) = (&self.settings, &mut request)
-                {
-                    let settings = settings.load_voice()?;
-                    *cleanup = settings.cleanup;
-                    if !settings.context {
-                        *context = context.as_ref().map(|_| String::new());
-                    }
-                }
+                // create_configured applies output and context policy from the
+                // same snapshot as both profiles. Preserve a per-recording opt-out.
+                let request = serde_json::from_value(payload)?;
                 Ok(serde_json::to_value(self.runtime.dispatch(request).await?)?)
             }
         }

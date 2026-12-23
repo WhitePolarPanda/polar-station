@@ -6,6 +6,8 @@ const gdk = @import("gdk");
 const c = @import("polar_station_c");
 const input = @import("../../../input.zig");
 
+pub const PaneBadgeMode = enum { hidden, number_only, identity };
+
 pub const Action = union(enum) {
     control_center_toggle,
     workspace_mode_toggle,
@@ -40,8 +42,14 @@ pub const ModifierState = struct {
     control: bool = false,
     shift: bool = false,
 
-    pub fn visible(self: ModifierState) bool {
+    dismissed: bool = false,
+
+    pub fn held(self: ModifierState) bool {
         return self.control and self.shift;
+    }
+
+    pub fn visible(self: ModifierState) bool {
+        return self.held() and !self.dismissed;
     }
 
     pub fn press(self: *ModifierState, keyval: c_uint, mods: gdk.ModifierType) void {
@@ -52,7 +60,11 @@ pub const ModifierState = struct {
             gdk.KEY_Shift_L, gdk.KEY_Shift_R => self.shift = true,
             // A popover may receive the release instead of this Window.
             // Ordinary key events carry the current physical modifier facts.
-            else => { self.control = mods.control_mask; self.shift = mods.shift_mask; },
+            else => {
+                self.control = mods.control_mask;
+                self.shift = mods.shift_mask;
+                self.dismissed = self.held();
+            },
         }
     }
 
@@ -62,6 +74,7 @@ pub const ModifierState = struct {
             gdk.KEY_Shift_L, gdk.KEY_Shift_R => self.shift = false,
             else => {},
         }
+        if (!self.held()) self.dismissed = false;
     }
 };
 
@@ -89,16 +102,29 @@ pub fn hintCount(context:c.StationShortcutHintContext) usize {return c.polar_sta
 pub fn hintEntry(context:c.StationShortcutHintContext,index:usize) c.StationShortcutView {return c.polar_station_shortcut_hint_at(context,index);}
 pub fn catalogCount() usize { return c.polar_station_shortcut_count(); }
 pub fn catalogEntry(index: usize) c.StationShortcutView { return c.polar_station_shortcut_at(index); }
-pub fn repeatable(keyval: c_uint, keycode: c_uint) bool {
-    const key = if (physicalDigit(keycode)) |number| @as(c_uint, '0') + number else keyval;
-    const index = c.polar_station_shortcut_lookup(2, key);
-    return index != 0 and c.polar_station_shortcut_at(index - 1).repeatable;
-}
-pub fn resolve(keyval: c_uint, keycode: c_uint) ?Action {
+pub const Match = struct {
+    action: Action,
+    repeatable: bool,
+    shows_pane_identity: bool,
+};
+
+pub fn match(keyval: c_uint, keycode: c_uint) ?Match {
     const key = if (physicalDigit(keycode)) |number| @as(c_uint, '0') + number else keyval;
     const index = c.polar_station_shortcut_lookup(2, key);
     if (index == 0) return null;
     const entry = c.polar_station_shortcut_at(index - 1);
+    return .{
+        .action = actionFor(entry) orelse return null,
+        .repeatable = entry.repeatable,
+        .shows_pane_identity = entry.shows_pane_identity,
+    };
+}
+
+pub fn resolve(keyval: c_uint, keycode: c_uint) ?Action {
+    return (match(keyval, keycode) orelse return null).action;
+}
+
+fn actionFor(entry: c.StationShortcutView) ?Action {
     return switch (entry.action) {
         1 => .control_center_toggle, 2 => .workspace_mode_toggle,
         3 => .focus_previous, 4 => .focus_next,
@@ -135,6 +161,8 @@ fn physicalDigit(keycode: c_uint) ?u8 {
     }
     return null;
 }
+
+
 
 
 

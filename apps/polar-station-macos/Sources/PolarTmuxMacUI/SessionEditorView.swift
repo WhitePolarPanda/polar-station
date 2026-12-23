@@ -199,6 +199,10 @@ struct SessionEditorSheet: View {
     private var binding: Bool { request.bindPane != nil }
     private var restarting: Bool { request.restartTerminal != nil }
     private var availableEndpoints: [CodexEndpointSettingsV1] { editor.state?.endpoints ?? endpoints }
+    private var newCodex: Bool {
+        showsCreationOptions && !binding && !restarting && agentMode == "new" &&
+            (sessionType == "codex" || sessionType == "codex_terminal")
+    }
     private var browsingHistory: Bool { showsCreationOptions && sessionType == "codex" && agentMode == "resume" }
 
     var body: some View {
@@ -251,8 +255,6 @@ struct SessionEditorSheet: View {
         .onAppear {
             optionsOpen = true
             if capturedDestination.isEmpty { capturedDestination = destination }
-            nameFocused = !showsCreationOptions
-            directoryFocused = showsCreationOptions && request.initialMode != "resume" && request.resumeAgent == nil
             editor.submit = submit
             if let identity = request.restartTerminal {
                 editor.openRestart(identity, read: readSessionEditor)
@@ -276,6 +278,14 @@ struct SessionEditorSheet: View {
             editor.knownSessions(knownSessions)
             editor.conversationRows(agents)
             if let terminal = request.resumeTerminal { editor.chooseKnownSession(terminal) }
+            nameFocused = !showsCreationOptions || newCodex
+            directoryFocused = showsCreationOptions && !newCodex && agentMode == "new"
+        }
+        .onChange(of: newCodex) { entering in
+            if entering {
+                directoryFocused = false
+                nameFocused = true
+            }
         }
         .onDisappear { editor.action("close") }
         .onChange(of: codexStateRevision) { _ in editor.action("restart_status_changed") }
@@ -447,6 +457,9 @@ struct SessionEditorSheet: View {
                             .help("Manage app servers").accessibilityLabel("Manage app servers").disabled(connections == nil)
                     }
                     Spacer(minLength: 0)
+                    if let notice = editor.state?.tmux_notice {
+                        Text(notice).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                    }
                     if let section = editor.state?.diagnostics_section, let open = toolSetup?.openDiagnostics {
                         Button("Setup & Diagnostics") {
                             open(selectedTargetID, section, request.id) { [weak editor] in

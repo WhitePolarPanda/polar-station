@@ -14,9 +14,12 @@ codex-control = ["polar-station-runtime/codex-control"]
 telegram-channel = ["polar-station-runtime/telegram-channel", "codex-control"]
 
 [dependencies]
+polar-tunnel = { workspace = true, features = ["wss"] }
+russh-sftp = { workspace = true }
+notify = "8.2"
 polar-station-runtime.workspace = true
 polar-ssh = { workspace = true, features = ["runtime"] }
-polar-station-client = { workspace = true, features = ["desktop", "pairing-frames"] }
+polar-station-client = { workspace = true, features = ["desktop", "pairing-frames", "keyboard"] }
 polar-station-session.workspace = true
 time.workspace = true
 polar-local-access-runtime.workspace = true

@@ -52,12 +52,77 @@ pub struct CodexControlService {
     pub(super) next_generation: AtomicU64,
     pub(super) connection_attempts: super::codex_connections::ConnectionAttempts,
     pub(super) events: mpsc::Sender<EndpointEvent>,
+    questions: Mutex<BTreeMap<String, PendingQuestion>>,
     conversation_changes: tokio::sync::broadcast::Sender<(String, String)>,
 }
 
 pub(super) type ControlResult<T> = Result<T, &'static str>;
 
+struct PendingQuestion {
+    bindings: Vec<CodexBindingV1>,
+    endpoint: String,
+    generation: u64,
+    thread: String,
+    turn: String,
+    request: Value,
+    questions: Vec<codex_app_server_protocol::ToolRequestUserInputQuestion>,
+    callback: polar_inhouse_backend_codex::client::Callback,
+}
+
+fn query_response(
+    questions: &[codex_app_server_protocol::ToolRequestUserInputQuestion],
+    answers: &BTreeMap<String, String>,
+) -> Option<Value> {
+    if questions.is_empty() || answers.len() != questions.len() { return None; }
+    let mut response = serde_json::Map::new();
+    for question in questions {
+        let answer = answers.get(&question.id)?;
+        if question.is_secret || answer.trim().is_empty() || answer.len() > 8192
+            || response.contains_key(&question.id) { return None; }
+        response.insert(question.id.clone(), json!({"answers":[answer]}));
+    }
+    Some(json!({"answers":response}))
+}
+
 impl CodexControlService {
+    async fn query_target(&self, binding: &CodexBindingV1) -> Option<(u64,String)> {
+        let generation = self.endpoints.lock().await.get(&binding.endpoint_id)
+            .filter(|e| e.client.connected())?.generation;
+        let states = self.states.read().await;
+        let state = states.get(&binding.binding_id)?;
+        if state.binding != *binding || state.connection != CodexConnectionStateV1::Connected { return None; }
+        Some((generation, state.turn_id.clone()?))
+    }
+
+    pub async fn mobile_questions(&self, binding: &CodexBindingV1) -> Vec<Value> {
+        let Some((generation, turn)) = self.query_target(binding).await else { return vec![] };
+        self.questions.lock().await.iter()
+            .filter(|(_, q)| q.endpoint == binding.endpoint_id && q.thread == binding.thread_id
+                && q.generation == generation && q.turn == turn && q.bindings.contains(binding))
+            .map(|(token, q)| json!({"token":token,"questions":q.questions})).collect()
+    }
+
+    pub async fn answer_mobile_question(&self, binding: &CodexBindingV1, token: &str,
+        answers: &BTreeMap<String,String>) -> ControlResult<()> {
+        let _operation = self.operations.lock().await;
+        let (generation, turn) = self.query_target(binding).await.ok_or("query_expired")?;
+        let (callback, response) = {
+            let mut pending = self.questions.lock().await;
+            let question = pending.get(token).filter(|q| q.endpoint == binding.endpoint_id
+                && q.thread == binding.thread_id && q.generation == generation && q.turn == turn && q.bindings.contains(binding))
+                .ok_or("query_expired")?;
+            let response = query_response(&question.questions,answers).ok_or("invalid_answers")?;
+            (pending.remove(token).ok_or("query_expired")?.callback, response)
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), callback.resolve(response)).await;
+        let _ = self.conversation_changes.send((binding.endpoint_id.clone(),binding.thread_id.clone()));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("delivery_unknown"),
+        }
+    }
+
+
     pub fn subscribe_conversation_changes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
         self.conversation_changes.subscribe()
     }
@@ -116,6 +181,7 @@ impl CodexControlService {
             endpoints: Mutex::new(BTreeMap::new()),
             inventories: Mutex::new(BTreeMap::new()),
             pending_history: Default::default(),
+            questions: Mutex::default(),
             conversation_changes: tokio::sync::broadcast::channel(128).0,
             next_generation: AtomicU64::new(1),
             connection_attempts: Default::default(),
@@ -376,9 +442,12 @@ impl CodexControlService {
                 paths.sort();
                 return Ok(CodexResultV1::Directories { paths });
             }
-            CodexCommandV1::ReadThreadPage { endpoint_id, thread_id, before, .. } => {
+            CodexCommandV1::ReadThreadPage { endpoint_id, thread_id, turn_id, before, .. } => {
                 let revision = crate::services::inbox_overview::group_digest(&("conversation", &self.owner, endpoint_id, thread_id));
-                let page = self.read_conversation_page(endpoint_id, thread_id, revision, before.clone()).await?;
+                let page = match turn_id {
+                    Some(turn) => self.read_thread_turn_page(endpoint_id, thread_id, &revision, turn, before.clone()).await?,
+                    None => self.read_conversation_page(endpoint_id, thread_id, revision, before.clone()).await?,
+                };
                 return Ok(CodexResultV1::ThreadPage { page });
             }
             CodexCommandV1::ListHistory { endpoint_id, cursor, search_term, archived, include_subagents } => {
@@ -1324,6 +1393,48 @@ impl CodexControlService {
                 }
             }
         }
+        {
+            use codex_app_server_protocol::{ServerNotification, ServerRequest};
+            // Capture bindings when the callback arrives. A later relink to
+            // the same thread must not inherit the old phone's answer token.
+            let bindings: Vec<_> = if let AppServerEvent::ServerRequest(request) = &event.event {
+                if let ServerRequest::ToolRequestUserInput { params, .. } = request.as_ref() {
+                    self.states.read().await.values()
+                        .filter(|s| s.binding.endpoint_id == event.endpoint_id && s.binding.thread_id == params.thread_id)
+                        .map(|s| s.binding.clone()).collect()
+                } else { Vec::new() }
+            } else { Vec::new() };
+            let mut pending = self.questions.lock().await;
+            pending.retain(|_,q| q.endpoint != event.endpoint_id || q.generation == event.generation);
+            match &event.event {
+                AppServerEvent::ServerRequest(request) => {
+                    if let ServerRequest::ToolRequestUserInput { request_id, params } = request.as_ref() {
+                        if let Some(callback) = event.callback.filter(|_| !bindings.is_empty() && !params.questions.is_empty()
+                            && !params.questions.iter().any(|q| q.is_secret) && pending.len() < 256) {
+                            pending.insert(polar_identity::generation::new_uuid_v7().to_string(), PendingQuestion {
+                                bindings, endpoint:event.endpoint_id.clone(), generation:event.generation,
+                                thread:params.thread_id.clone(), turn:params.turn_id.clone(),
+                                request:json!(request_id), questions:params.questions.clone(), callback,
+                            });
+                        }
+                    }
+                }
+                AppServerEvent::ServerNotification(n) => pending.retain(|_,q| {
+                    if q.endpoint != event.endpoint_id { return true; }
+                    match n.as_ref() {
+                        ServerNotification::ServerRequestResolved(n) => q.thread != n.thread_id || q.request != json!(n.request_id),
+                        ServerNotification::ThreadClosed(n) => q.thread != n.thread_id,
+                        ServerNotification::ThreadStatusChanged(n) if matches!(n.status, codex_app_server_protocol::ThreadStatus::NotLoaded) => q.thread != n.thread_id,
+                        ServerNotification::TurnCompleted(n) => q.thread != n.thread_id || q.turn != n.turn.id,
+                        ServerNotification::TurnStarted(n) => q.thread != n.thread_id || q.turn == n.turn.id,
+                        _ => true,
+                    }
+                }),
+                AppServerEvent::Disconnected { .. } | AppServerEvent::Lagged { .. } =>
+                    pending.retain(|_,q| q.endpoint != event.endpoint_id),
+                _ => {}
+            }
+        }
         let mut late_load = None;
         // Repeated connected status is a no-op, including permissions. Check
         // after the generation/operation fences but before settings I/O. Changed
@@ -1511,7 +1622,7 @@ impl CodexControlService {
                 }
             }
         }
-        if matches!(method, "turn/started" | "turn/completed" | "item/completed")
+        if matches!(method, "turn/started" | "turn/completed" | "item/completed" | "item/tool/requestUserInput" | "serverRequest/resolved")
             || (method == "thread/status/changed" && params["status"]["type"] != "notLoaded") {
             let _ = self.conversation_changes.send((event.endpoint_id.clone(), thread_id.to_owned()));
         }

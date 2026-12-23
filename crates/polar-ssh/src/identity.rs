@@ -10,6 +10,7 @@ pub enum AgentSource {
     SecureEnclave,
     StationPrivate,
     PasswordFido2,
+    Piv,
     Fido2,
     Tpm,
 }
@@ -24,14 +25,14 @@ impl AgentSource {
     }
 
     pub fn requires_station_ssh(self) -> bool {
-        matches!(self, Self::StationPrivate | Self::PasswordFido2)
+        matches!(self, Self::StationPrivate | Self::PasswordFido2 | Self::Piv)
     }
 
     pub fn supports_station_ssh(self) -> bool {
         match self {
             Self::DefaultAgent | Self::Tpm | Self::Secretive => true,
             Self::SecureEnclave => cfg!(target_os = "macos"),
-            Self::StationPrivate | Self::PasswordFido2 => cfg!(any(target_os = "linux", target_os = "macos")),
+            Self::StationPrivate | Self::PasswordFido2 | Self::Piv => cfg!(any(target_os = "linux", target_os = "macos")),
             Self::OpenSsh | Self::Fido2 => false,
         }
     }
@@ -46,13 +47,27 @@ pub struct DeviceKey {
     pub wait_for_unlock: bool,
 }
 
+/// An in-process authorization scope. Connection scheduling is not key identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DeviceKeyId(AgentSource, String);
+
 impl DeviceKey {
+    pub fn key_id(&self) -> DeviceKeyId {
+        DeviceKeyId(self.source, self.fingerprint.clone())
+    }
+
+    /// Automatic prompts are opt-in on the key. An agent's legacy startup
+    /// flag controls connection scheduling, never permission to show a PIN UI.
+    pub fn prompts_at_startup(&self) -> bool {
+        matches!(self.source, AgentSource::StationPrivate | AgentSource::Piv) && self.wait_for_unlock
+    }
+
     pub fn same_key(&self, other: &Self) -> bool {
         self.source == other.source && self.fingerprint == other.fingerprint
     }
 
     pub fn validate(&self) -> bool {
-        Self::valid_fingerprint(&self.fingerprint)
+        Self::valid_fingerprint(&self.fingerprint) && (self.source != AgentSource::Piv || self.wait_for_unlock)
     }
 
     pub fn valid_fingerprint(fingerprint: &str) -> bool {
@@ -299,7 +314,7 @@ pub(crate) mod agent {
                 let config = effective(destination, &[]).await?;
                 configured_agent_socket(&config)?
             }
-            AgentSource::StationPrivate | AgentSource::PasswordFido2 => return Err(invalid("This key is available only through Polar SSH")),
+            AgentSource::StationPrivate | AgentSource::PasswordFido2 | AgentSource::Piv => return Err(invalid("This key is available only through Polar SSH")),
             AgentSource::Fido2 => return Err(invalid("FIDO2 uses a device-bound OpenSSH key handle")),
             AgentSource::SecureEnclave => return Err(invalid("Secure Enclave uses a connection-specific SSH agent")),
             AgentSource::DefaultAgent => default(),
@@ -353,6 +368,10 @@ pub(crate) mod agent {
     }
 
     pub async fn list_keys(destination: &str, source: AgentSource) -> io::Result<Vec<AgentKey>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if source == AgentSource::Piv {
+            return crate::manager::piv::list_available().await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if source == AgentSource::PasswordFido2 {
             return tokio::task::spawn_blocking(crate::managed::fido::catalog::list).await?;

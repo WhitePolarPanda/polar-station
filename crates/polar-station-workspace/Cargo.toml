@@ -14,7 +14,7 @@ polar-station-settings.workspace = true
 polar-station-protocol.workspace = true
 polar-station-session.workspace = true
 polar-station-resources.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 uuid = { workspace = true }
 

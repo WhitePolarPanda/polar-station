@@ -153,6 +153,10 @@ pub const Model = struct {
 pub fn encodeGetProjection(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
     return encodeRead(allocator, request_id, .{ .kind = "get_projection" });
 }
+pub fn encodeAppearancePatch(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, field: []const u8, value: anytype) ![]u8 {
+    return encodeMutation(allocator, request_id, revision, .{ .kind = "patch_appearance", .patch = .{ .field = field, .value = value } });
+}
+
 pub fn encodeUpdateAppearance(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, value: Appearance) ![]u8 {
     return encodeMutation(allocator, request_id, revision, .{ .kind = "update_appearance", .value = value });
 }

@@ -27,6 +27,7 @@ typedef struct StationShortcutView {
     uint32_t action;
     uint8_t number;
     bool repeatable;
+    bool shows_pane_identity;
     const char *key;
     const char *label;
 } StationShortcutView;
@@ -139,7 +140,7 @@ bool polar_station_desktop_client_backend_json(DesktopClientHandle *handle, cons
 
 bool polar_station_desktop_client_session_json(DesktopClientHandle *handle, const char *request_json);
 
-bool polar_station_desktop_client_native_state_json(DesktopClientHandle *handle, const char *request_json);
+bool polar_station_desktop_client_layout_request_json(DesktopClientHandle *handle, const char *request_json);
 bool polar_station_desktop_client_send_content_json(
     DesktopClientHandle *handle,
     const char *request_json
@@ -250,7 +251,55 @@ char *polar_station_diagnostics_dispatch(DiagnosticsHandle *handle, const uint8_
 void polar_station_diagnostics_free(DiagnosticsHandle *handle);
 char *polar_station_diagnostics_project(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_lifecycle(const uint8_t *bytes, size_t len);
+typedef struct StationLayoutFile StationLayoutFile;
+StationLayoutFile *polar_station_layout_new(void);
+void polar_station_layout_free(StationLayoutFile *handle);
+bool polar_station_layout_read(const StationLayoutFile *handle, const char *path, char **output);
+char *polar_station_layout_edit(const StationLayoutFile *handle, const char *path, const uint8_t *bytes, size_t len);
+
 char *polar_station_pane_switcher(const uint8_t *bytes, size_t len);
+/* A source shares the desktop connection's fact index. A view has one reader.
+ * Passing NULL as source gives a layout-only view (no live terminal facts).
+ * Bindings index a borrowed UTF-8 buffer, used only when replace_bindings is true.
+ * Rows and text are immutable until batch_free, independent of source/view lifetime.
+ * A reset replaces this view only. Otherwise merge by tab and id. */
+typedef struct StationLayoutAdmissions StationLayoutAdmissions;
+StationLayoutAdmissions *polar_station_layout_admissions_new(void);
+bool polar_station_layout_reserve(StationLayoutAdmissions *owner, uint64_t token, size_t size);
+void polar_station_layout_ack(StationLayoutAdmissions *owner, uint64_t token);
+void polar_station_layout_admissions_free(StationLayoutAdmissions *owner);
+
+typedef struct StationWorkspaceSource StationWorkspaceSource;
+typedef struct StationWorkspaceView StationWorkspaceView;
+typedef struct StationRowBatch StationRowBatch;
+typedef struct { uint32_t offset, length; } StationRowSpan;
+typedef struct {
+    StationRowSpan tab, id, target, session, thread, kind, host, cwd;
+    bool hidden;
+} StationRowBinding;
+typedef struct { const uint8_t *data; size_t len; } StationRowText;
+typedef struct {
+    StationRowText tab, id, kind, icon_path, title, label, host, project, cwd, preview;
+    StationRowText replacement, visibility_label, session_name;
+    int64_t updated_at;
+    uint32_t number, up, down;
+    uint8_t transport;
+    bool remote, can_restart, hidden, can_toggle, file;
+} StationPaneRow;
+typedef struct {
+    const StationPaneRow *rows;
+    size_t count;
+    uint64_t generation, start, end;
+    bool reset;
+} StationRowChanges;
+StationWorkspaceSource *polar_station_workspace_source(DesktopClientHandle *client);
+void polar_station_workspace_source_free(StationWorkspaceSource *source);
+StationWorkspaceView *polar_station_workspace_view_new(const StationWorkspaceSource *source);
+void polar_station_workspace_view_free(StationWorkspaceView *view);
+StationRowBatch *polar_station_workspace_read(StationWorkspaceView *view, uint64_t sequence,
+    bool replace_bindings, const StationRowBinding *bindings, size_t count,
+    const uint8_t *text, size_t len, StationRowChanges *changes);
+void polar_station_workspace_batch_free(StationRowBatch *batch);
 char *polar_station_plan_pane_placement(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_manager_view(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_transfer(const uint8_t *bytes, size_t len);

@@ -162,6 +162,9 @@ impl ToolPreparation {
                 break;
             }
         }
+        if result == Ready && *tmux && t.tmux_setup == Some(polar_station_protocol::TmuxSetupV1::NeedsSetup) {
+            result = Missing("tmux setup is incomplete. Existing sessions are unchanged.");
+        }
         if result == Ready && *claude_login {
             result = match checks.and_then(|c| c.claude_auth) {
                 Some(Auth::Ready) => Ready,

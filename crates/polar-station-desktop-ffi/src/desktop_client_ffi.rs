@@ -4,6 +4,7 @@
 //! byte-oriented ABI in the terminal module.
 
 mod terminal;
+mod workspace;
 
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -15,7 +16,7 @@ use std::{
 use polar_station_protocol::LocalClientFrame;
 
 use crate::desktop_client::{
-    DesktopClient, DesktopClientConfig, DesktopContentRequest, DesktopNativeStateRequest,
+    DesktopClient, DesktopClientConfig, DesktopContentRequest, DesktopLayoutRequest,
 };
 
 // One process-wide desktop owns backend selection. Legacy Voice factories
@@ -398,7 +399,7 @@ pub unsafe extern "C" fn polar_station_desktop_client_send_content_json(
 /// The handle must be live and request_json must be a readable NUL-terminated
 /// UTF-8 string for this call. The request is copied before returning.
 #[no_mangle]
-pub unsafe extern "C" fn polar_station_desktop_client_native_state_json(
+pub unsafe extern "C" fn polar_station_desktop_client_layout_request_json(
     handle: *mut DesktopClientHandle,
     request_json: *const c_char,
 ) -> bool {
@@ -412,14 +413,14 @@ pub unsafe extern "C" fn polar_station_desktop_client_native_state_json(
         let Ok(json) = unsafe { CStr::from_ptr(request_json) }.to_str() else {
             return false;
         };
-        let Ok(request) = serde_json::from_str::<DesktopNativeStateRequest>(json) else {
+        let Ok(request) = serde_json::from_str::<DesktopLayoutRequest>(json) else {
             return false;
         };
         handle
             .client
             .lock()
             .unwrap_or_else(|v| v.into_inner())
-            .try_native_state(request)
+            .try_layout(request)
             .is_ok()
     }))
     .unwrap_or(false)

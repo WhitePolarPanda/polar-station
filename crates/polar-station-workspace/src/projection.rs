@@ -29,6 +29,25 @@ pub struct SessionDisplayFacts {
     pub transport_status: TransportStatus,
 }
 
+impl From<&polar_station_protocol::SessionRowProjectionV1> for SessionDisplayFacts {
+    fn from(row: &polar_station_protocol::SessionRowProjectionV1) -> Self {
+        use polar_station_protocol::{ControlSessionSectionV1, ControlTransportStatusV1};
+        Self {
+            target_label: row.target_label.clone(),
+            session_name: row.display_name.clone(),
+            target_kind: match row.section {
+                ControlSessionSectionV1::Local => ExecutionTargetKind::Local,
+                ControlSessionSectionV1::Remote => ExecutionTargetKind::Ssh,
+            },
+            transport_status: match row.transport_status {
+                ControlTransportStatusV1::Online => TransportStatus::Online,
+                ControlTransportStatusV1::Offline => TransportStatus::Offline,
+                ControlTransportStatusV1::Recovering => TransportStatus::Recovering,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectionContext {
     pub sessions: BTreeMap<SessionKey, SessionDisplayFacts>,

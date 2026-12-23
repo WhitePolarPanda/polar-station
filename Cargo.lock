@@ -11664,6 +11664,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "polar-backend-profile"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "polar-cas"
 version = "0.1.0"
 dependencies = [
@@ -11707,6 +11716,10 @@ dependencies = [
  "futures-util",
  "tokio",
 ]
+
+[[package]]
+name = "polar-connect-recovery"
+version = "0.1.0"
 
 [[package]]
 name = "polar-connector-contract"
@@ -11992,6 +12005,7 @@ dependencies = [
 name = "polar-inhouse-model"
 version = "0.1.0"
 dependencies = [
+ "polar-backend-profile",
  "polar-identity",
  "serde",
  "serde_json",
@@ -12166,6 +12180,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "polar-smartcard"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.3",
+ "des",
+ "flate2",
+ "getrandom 0.3.4",
+ "hex",
+ "libloading",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "polar-sqlite-runtime"
 version = "0.1.0"
 dependencies = [
@@ -12195,9 +12228,12 @@ dependencies = [
  "p384 0.13.1",
  "p384 0.14.0",
  "polar-connect-race",
+ "polar-connect-recovery",
  "polar-fido-client",
  "polar-local-access-runtime",
+ "polar-smartcard",
  "polar-ssh-agent-wire",
+ "polar-system-events",
  "portable-pty",
  "russh",
  "russh-sftp",
@@ -12235,6 +12271,7 @@ dependencies = [
  "futures-util",
  "libc",
  "polar-connect-race",
+ "polar-connect-recovery",
  "polar-dictate",
  "polar-edge-presentation",
  "polar-identity",
@@ -12244,17 +12281,23 @@ dependencies = [
  "polar-runtime-paths",
  "polar-station-protocol",
  "polar-station-session",
+ "polar-station-workspace",
+ "polar-system-events",
  "polar-tmux-types",
+ "polar-tunnel",
  "qrcode",
  "rand_core 0.6.4",
  "rusqlite",
+ "russh-sftp",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.24.0",
+ "toml 0.8.23",
  "tracing",
  "uuid",
  "zeroize",
@@ -12306,6 +12349,7 @@ dependencies = [
  "keyring",
  "libc",
  "mdns-sd",
+ "notify",
  "objc2",
  "objc2-foundation",
  "polar-dictate",
@@ -12329,11 +12373,13 @@ dependencies = [
  "polar-station-settings",
  "polar-station-workspace",
  "polar-transcreation",
+ "polar-tunnel",
  "polar-voice",
  "polar-voice-provider-codex",
  "portable-pty",
  "rand_core 0.6.4",
  "reqwest 0.12.28",
+ "russh-sftp",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -12462,9 +12508,11 @@ dependencies = [
  "futures-util",
  "keyring",
  "libc",
+ "lru 0.16.3",
  "mdns-sd",
  "objc2",
  "objc2-foundation",
+ "polar-backend-profile",
  "polar-cas",
  "polar-connector-runtime",
  "polar-dictate",
@@ -12478,6 +12526,7 @@ dependencies = [
  "polar-inhouse-backend-codex",
  "polar-inhouse-contract",
  "polar-inhouse-model",
+ "polar-inhouse-prompt",
  "polar-local-access-contract",
  "polar-local-access-runtime",
  "polar-runtime-paths",
@@ -12542,9 +12591,11 @@ dependencies = [
 name = "polar-station-settings"
 version = "0.1.0"
 dependencies = [
+ "polar-backend-profile",
  "polar-connector-contract",
  "polar-dictate",
  "polar-lgp-reader",
+ "polar-voice-profile",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -12597,6 +12648,16 @@ name = "polar-storage-migration"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "polar-system-events"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "tokio",
+ "zbus",
 ]
 
 [[package]]
@@ -12701,6 +12762,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "polar-tunnel"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "webrtc-data",
+]
+
+[[package]]
 name = "polar-vault"
 version = "0.1.0"
 dependencies = [
@@ -12752,8 +12825,8 @@ name = "polar-voice-profile"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "polar-backend-profile",
  "serde",
- "url",
 ]
 
 [[package]]
@@ -17089,6 +17162,7 @@ dependencies = [
  "futures-util",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

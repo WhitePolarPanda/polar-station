@@ -9,6 +9,8 @@ use russh_sftp::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite};
 
+mod management;
+pub use management::EntryInfo;
 mod activity;
 
 /// Shared file operations for both SSH backends.
@@ -79,8 +81,9 @@ impl SftpFiles {
             .symlink_metadata(path)
             .await
             .map_err(sftp_io_error)?;
+        // In russh-sftp 2.4 is_regular() also matches the REG bit in LNK.
         attr.size
-            .filter(|_| attr.is_regular())
+            .filter(|_| attr.file_type().is_file())
             .ok_or(io::ErrorKind::InvalidData.into())
     }
 
@@ -95,7 +98,8 @@ impl SftpFiles {
             .metadata(path)
             .await
             .map_err(sftp_io_error)?
-            .is_regular()
+            .file_type()
+            .is_file()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -104,7 +108,7 @@ impl SftpFiles {
         }
         let mut file = self.session.open(path).await.map_err(sftp_io_error)?;
         let metadata = file.metadata().await.map_err(sftp_io_error)?;
-        if !metadata.is_regular() {
+        if !metadata.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "The open remote file is not a regular file",
@@ -239,7 +243,7 @@ impl SftpFiles {
             .map_err(sftp_io_error)?;
         if let Some(n) = offset {
             let attr = file.metadata().await.map_err(sftp_io_error)?;
-            if !attr.is_regular() || attr.size != Some(n) {
+            if !attr.file_type().is_file() || attr.size != Some(n) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             file.seek(io::SeekFrom::Start(n)).await?;

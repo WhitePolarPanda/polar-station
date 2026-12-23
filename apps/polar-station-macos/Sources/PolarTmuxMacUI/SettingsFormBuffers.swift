@@ -100,14 +100,15 @@ import PolarTmuxHostClient
         return failure.detail
     }
 
-    func unlockSSHKey(_ key: SSHDeviceKey, using readSSH: SessionEditorReader) async -> Bool {
+    func setSSHKeyAccess(_ key: SSHDeviceKey, lockCard: Bool = false, using readSSH: SessionEditorReader) async -> Bool {
         let host = machine.id
         guard selectedSSHKey == key else { return false }
         // Retry clears only the previous unlock error. Other operations own message.
         unlockFailure = nil
         do {
-            guard case .sshKeyReleased = try await readSSH(.releaseSshKey(key)) else {
-                throw PolarTmuxLocalIPCError.unexpectedFrame("SSH key release")
+            let reply = try await readSSH(lockCard ? .lockPivCard(key) : .releaseSshKey(key))
+            guard reply == (lockCard ? .sshCardLocked : .sshKeyReleased) else {
+                throw PolarTmuxLocalIPCError.unexpectedFrame("SSH key access")
             }
             return machine.id == host && selectedSSHKey == key
         } catch {

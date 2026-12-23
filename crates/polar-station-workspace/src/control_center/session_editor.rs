@@ -174,6 +174,7 @@ pub struct SessionEditorView {
     pub recovery:RecoveryPanel,
     pub context_preserves_form:bool,
     pub prepare_label:Option<String>,
+    pub tmux_notice: Option<String>,
     pub diagnostics_section: Option<String>,
     pub can_prepare:bool,
     pub endpoints:Vec<CodexEndpointSettingsV1>,
@@ -275,6 +276,7 @@ pub struct SessionEditorEngine {
     directory_read: Option<Read>,
     directory_browser: Option<DirectoryBrowser>,
     directory_edited: bool,
+    name_from_directory: bool,
     known_sessions: Vec<SessionEditorCandidate>,
     conversation_rows: Vec<SessionConversationRow>,
     known_selection: Option<SessionIdentityV1>,
@@ -326,6 +328,9 @@ impl SessionEditorEngine {
         self.endpoints
             .iter()
             .find(|e| e.id == self.draft.endpoint && e.execution_target_id == self.draft.target)
+    }
+    fn codex_name_is_manual(&self) -> bool {
+        matches!(self.draft.session_type.as_str(), "codex" | "codex_terminal")
     }
     fn uses_local_codex(&self) -> bool {
         self.open && self.draft.target == "local" && self.draft.session_type == "codex"
@@ -415,7 +420,20 @@ impl SessionEditorEngine {
     fn preparation_request(&self)->Option<SessionEditorRequestV1> {
         if !self.open || self.draft.rename.is_some() || self.review_request.is_some() {return None}
         let tools=self.tools.as_ref()?;
-        let cli=self.draft.session_type=="codex" && self.draft.open_local_cli && self.tools_missing("local",true,true);
+        let local_cli=self.draft.session_type=="codex" && self.draft.open_local_cli;
+        let terminal=matches!(self.draft.session_type.as_str(),"shell"|"command"|"codex_terminal"|"claude");
+        if terminal || local_cli {
+            let id=if local_cli {"local"} else {&self.draft.target};
+            if tools.iter().any(|t|t.execution_target_id==id && t.native_setup &&
+                (t.tmux==polar_station_protocol::SessionToolStateV1::Missing ||
+                 t.tmux_setup==Some(polar_station_protocol::TmuxSetupV1::NeedsSetup))) {
+                return Some(SessionEditorRequestV1::PrepareTools {
+                    execution_target_id:id.into(),tmux:true,codex:false,codex_service:false,
+                    claude:false,claude_login:false,delivery:polar_station_protocol::ToolSetupDeliveryV1::NativePane,
+                });
+            }
+        }
+        let cli=local_cli && self.tools_missing("local",true,true);
         let target=if cli {"local"}else{&self.draft.target};
         let facts=tools.iter().find(|t|t.execution_target_id==target)?;
         use polar_station_protocol::SessionToolStateV1::{Missing,Unavailable};
@@ -594,7 +612,13 @@ impl SessionEditorEngine {
             known_sessions.iter().any(|session| &session.identity == identity)
         });
         let request=self.preparation_request();
-        let diagnostics_section = if self.preparation.is_pending() {
+        let tmux_notice = match &request {
+            Some(SessionEditorRequestV1::PrepareTools { tmux:true, execution_target_id, .. }) =>
+                self.tools.as_ref().and_then(|tools| tools.iter().find(|t| t.native_setup && t.tmux_setup.is_some() && t.execution_target_id == *execution_target_id))
+                    .map(|t| if t.tmux==polar_station_protocol::SessionToolStateV1::Missing { "tmux · Missing" } else { "tmux · Needs setup" }.to_owned()),
+            _ => None,
+        };
+        let diagnostics_section = if self.preparation.is_pending() || tmux_notice.is_some() {
             None
         } else {
             match &request {
@@ -611,7 +635,7 @@ impl SessionEditorEngine {
                 else if *codex && !codex_service {"Set up local CLI"}
                 else if self.uses_local_codex() && matches!(self.local_codex, LocalCodexPreparation::NeedsLogin) {"Sign in to Codex"}
                 else if *codex && self.tools.as_ref().and_then(|v|v.iter().find(|t|t.execution_target_id==*execution_target_id)).is_some_and(|t|t.codex==polar_station_protocol::SessionToolStateV1::Missing) {"Install Codex"}
-                else if *codex {"Set up Codex"} else {"Install tmux"}.into()),
+                else if *codex {"Set up Codex"} else {"Setup"}.into()),
             _ if self.open && self.directory_read.is_none() && self.draft.session_type=="claude" && self.tools_blocked() && self.tools.as_ref().and_then(|v|v.iter().find(|t|t.execution_target_id==self.draft.target)).is_none_or(|t|t.claude.is_none())=>Some("Update Host".into()),
             _ if self.tools.is_some() && self.tools_blocked()=>Some("Check tools".into()),
             _=>None,
@@ -646,6 +670,7 @@ impl SessionEditorEngine {
         SessionEditorView {
             recovery:self.recovery.clone(),
             context_preserves_form:self.context_preserves_form,
+            tmux_notice: tmux_notice.filter(|_| !self.preparation.is_pending()),
             prepare_label:if self.preparation.focus().is_some(){Some("Show setup Pane".into())}else if self.preparation.is_pending(){Some("Opening setup Pane…".into())}else{prepare_label.clone()},
             diagnostics_section: diagnostics_section.map(str::to_owned),
             can_prepare,
@@ -695,7 +720,7 @@ impl SessionEditorEngine {
                 .or_else(|| self.message.clone())
                 .or_else(|| self.endpoint_message.clone())
                 .or_else(||(prepare_label.as_deref()==Some("Update Host")).then(||"This Host cannot prepare the required tools in an interactive Shell Pane. Update the Host to continue.".into()))
-                .or_else(||(self.directory_read.is_none() && self.tools_blocked()).then(||"Required tools are unavailable on the execution machine. Prepare tools or check its connection.".into())),
+                .or_else(||(self.directory_read.is_none() && prepare_label.as_deref()!=Some("Setup") && self.tools_blocked()).then(||"Required tools are unavailable on the execution machine. Prepare tools or check its connection.".into())),
             can_more: self.browsing()
                 && self.cursor.is_some()
                 && self.history_read.is_none()
@@ -1042,6 +1067,7 @@ impl SessionEditorEngine {
                 let mut effects = self.dispatch(SessionEditorInput::Close);
                 self.open = true;
                 self.draft = draft;
+                self.name_from_directory = false;
                 self.directory_edited = false;
                 self.yolo_edited = self.desired_yolo.is_some();
                 if let Some(yolo) = self.desired_yolo { self.draft.yolo = yolo; }
@@ -1101,6 +1127,12 @@ impl SessionEditorEngine {
                     self.draft.codex_options = draft.codex_options;
                 } else {
                     self.draft = draft;
+                }
+                if old.name != self.draft.name {
+                    self.name_from_directory = false;
+                } else if self.name_from_directory && self.codex_name_is_manual() {
+                    self.draft.name.clear();
+                    self.name_from_directory = false;
                 }
                 self.draft.codex_options.fork = self.before_fork.is_some();
                 // Native controls edit names. Only a matching Host read supplies the revision.
@@ -1697,7 +1729,8 @@ impl SessionEditorEngine {
                             self.message = notice;
                         }
                     }
-                    if !self.context_preserves_form && self.draft.name.is_empty() {
+                    if !self.context_preserves_form && !self.codex_name_is_manual() && self.draft.name.is_empty() {
+                        self.name_from_directory = true;
                         self.draft.name = directory
                             .path
                             .rsplit('/')

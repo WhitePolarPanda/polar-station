@@ -4,7 +4,7 @@ use super::*;
 use crate::{DeviceKey, FidoIdentity, FidoPassword, PrivateKeyBinding};
 
 #[derive(Default)]
-pub(super) struct PasswordKeys(StdMutex<HashMap<String, Slot>>);
+pub(super) struct PasswordKeys(StdMutex<HashMap<crate::DeviceKeyId, Slot>>);
 
 #[derive(Default)]
 struct Slot {
@@ -32,7 +32,7 @@ impl PasswordKeys {
             .0
             .lock()
             .expect("FIDO keys")
-            .get(&key.fingerprint)
+            .get(&key.key_id())
             .map(|slot| slot.grant.is_none() || key.wait_for_unlock);
         waiting.or_else(|| (key.source == crate::AgentSource::PasswordFido2).then_some(true))
     }
@@ -50,7 +50,7 @@ impl PasswordKeys {
             return Ok(None);
         }
         let keys = self.0.lock().expect("FIDO keys");
-        let Some(slot) = keys.get(&key.fingerprint) else {
+        let Some(slot) = keys.get(&key.key_id()) else {
             if key.source == crate::AgentSource::PasswordFido2 {
                 return Err(SshConnectionManager::invalid_managed_host());
             }
@@ -147,7 +147,7 @@ impl SshConnectionManager {
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        keys.insert(key.fingerprint.clone(), slot);
+        keys.insert(key.key_id(), slot);
         Ok(ticket)
     }
 
@@ -181,8 +181,9 @@ impl SshConnectionManager {
                 .await
                 .map_err(io::Error::other)??;
         let mut keys = self.inner.password_keys.0.lock().expect("FIDO keys");
+        let identity = opened.identity();
         let slot = keys
-            .get_mut(&opened.identity().fingerprint)
+            .get_mut(&identity.key_id())
             .filter(|slot| Arc::ptr_eq(&slot.attempt, &ticket))
             .ok_or(io::ErrorKind::Interrupted)?;
         slot.grant = Some(Arc::new(Grant { key: opened, hosts }));

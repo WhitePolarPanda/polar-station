@@ -13,6 +13,8 @@ mod session_observation;
 mod command_restore;
 pub use command_restore::TmuxCommandRestore;
 mod target;
+mod environment;
+pub use environment::TmuxEnvironment;
 mod terminal_attach;
 mod client_status;
 pub use client_status::TmuxStatusClient;
@@ -143,6 +145,7 @@ impl TmuxPaneScrollViewport {
 enum BoundInput<'a> {
     Text { value: &'a str, enter: bool },
     Key(&'a str),
+    Click { column: u16, row: u16, right: bool, drag_to: Option<(u16, u16)> },
     Wheel { steps: i8, column: u16, row: u16 },
 }
 
@@ -1094,6 +1097,16 @@ impl TmuxClient {
         ).await
     }
 
+    pub async fn send_bound_click(
+        &self, binding: &TmuxSessionBinding, pane: &TmuxPane, generation: &str,
+        (column, row): (u16, u16), right: bool, drag_to: Option<(u16, u16)>,
+    ) -> TmuxResult<bool> {
+        if column == 0 || row == 0 || drag_to.is_some_and(|(x,y)| right || x == 0 || y == 0) {
+            return Err(TmuxError::invalid_input("invalid mouse cell"));
+        }
+        self.send_bound_input(binding, pane, generation, BoundInput::Click { column, row, right, drag_to }).await
+    }
+
     async fn send_bound_input(
         &self,
         binding: &TmuxSessionBinding,
@@ -1123,11 +1136,34 @@ impl TmuxClient {
         // Preserve explicit inactive addressing, but fence a change of focus
         // or window even if it races the caller's point observation.
         let condition = format!("#{{&&:{condition},#{{&&:#{{window_active}},#{{==:#{{pane_active}},{active}}}}}}}");
+        let condition = if let BoundInput::Click { column, row, drag_to, .. } = input {
+            let (column, row, condition) = if let Some((x,y)) = drag_to {
+                (column.max(x), row.max(y), format!("#{{&&:{condition},#{{||:#{{mouse_button_flag}},#{{mouse_all_flag}}}}}}"))
+            } else { (column,row,condition) };
+            format!("#{{&&:{condition},#{{&&:#{{mouse_any_flag}},#{{&&:#{{mouse_sgr_flag}},#{{&&:#{{e|>=:#{{pane_width}},{column}}},#{{e|>=:#{{pane_height}},{row}}}}}}}}}}}}}")
+        } else if let BoundInput::Key("S-Enter") = input {
+            // VT10x reduces S-Enter to CR. Gate in the very same tmux command.
+            format!("#{{&&:{condition},#{{m:Ext ?,#{{pane_key_mode}}}}}}")
+        } else { condition };
         let mut command = format!("set-option -p -t '{pane}' @polar_station_input_generation {next_generation}");
         match input {
             BoundInput::Key(key) => command.push_str(&format!(
                 " ; send-keys -t '{pane}' {}", crate::target::quote_tmux_argument(key)
             )),
+            BoundInput::Click { column, row, right, drag_to } => {
+                use std::fmt::Write as _;
+                let button = if right { 2 } else { 0 };
+                let prefix = format!("\x1b[<{button};{column};{row}");
+                command.push_str(&format!(" ; send-keys -H -t '{pane}'"));
+                // Commit the whole drag atomically so disconnect cannot strand a pressed button.
+                let sequence = match drag_to {
+                    Some((x,y)) => format!("{prefix}M\x1b[<32;{x};{y}M\x1b[<0;{x};{y}m"),
+                    None => format!("{prefix}M{prefix}m"),
+                };
+                for byte in sequence.bytes() {
+                    write!(command, " {byte:02x}").expect("writing to a String");
+                }
+            }
             BoundInput::Wheel { steps, column, row } => {
                 let button = if steps > 0 { 64 } else { 65 };
                 let sequence = format!("\x1b[<{button};{column};{row}M");

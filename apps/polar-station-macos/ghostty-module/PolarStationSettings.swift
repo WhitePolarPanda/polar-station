@@ -90,6 +90,13 @@
                 WorkspaceFontSettings(context: windowContext)
             case "tmux_status_bar":
                 TmuxStatusBarSettings(model: model, windowContext: windowContext, formBuffer: windowContext.settingsFormBuffer, editLease: windowContext.settingsEdits)
+            case "ai_services":
+                ScrollView {
+                    AIServiceSettingsView(
+                        allowedAdapters: windowContext.settingsNavigation.state?.service_adapters,
+                        profileSaved: windowContext.settingsNavigation.profileSaved
+                    ).padding(12)
+                }
             case "voice":
                 ScrollView {
                     VoiceSettingsView(platform: PolarStationRuntime.shared.settingsVoiceTools.request,
@@ -155,6 +162,7 @@
                 testSessionSummary: model.testSessionSummaryProvider,
                 inspectCodexNotify: model.inspectCodexNotify,
                 openConnections: { PolarStationRuntime.shared.openSettingsRoute(.init(page:"connections"), in: windowContext) },
+                openAI: { windowContext.settingsNavigation.navigate(.init(page:"ai_services")) },
                 openResources: openResources,
                 openConnectors:openConnectors,
                 dismiss: dismiss,
@@ -563,7 +571,7 @@
                 let warning = ["missing", "offline", "needs_attention"].contains(row.state)
                 let inline = interaction.projection?.capability_sections?[row.id] != nil
                     || (row.id == "station_host" && ready)
-                let accessory = inline && row.action_label != nil && (row.state == "not_enabled" || (row.id == "tmux" && row.state == "missing"))
+                let accessory = inline && row.action_label != nil && (row.state == "not_enabled" || row.id == "tmux")
                 let symbol = ready ? "checkmark.circle" : warning ? "exclamationmark.circle" :
                     row.state == "busy" ? "clock" : "minus.circle"
                 VStack(alignment: .leading, spacing: 6) {
@@ -925,8 +933,8 @@
         let socket: URL
         @ObservedObject var model: ControlCenterStore
         private var connected: Bool {
-            guard case .ready = model.backendAvailability else { return false }
-            return (model.selectedBackendSocket ?? PolarTmuxSocketPath.resolve()).standardizedFileURL == socket.standardizedFileURL
+            model.backendAvailability.hostActionsEnabled &&
+                model.selectedBackendSocket?.standardizedFileURL == socket.standardizedFileURL
         }
         @State private var view: Projection?
         @State private var follow = false
@@ -963,9 +971,12 @@
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let v = view {
+                        // A managed process can hold its lease while still waiting for Keychain access.
+                        let waiting = v.enabled && v.running && !connected
                         HStack {
-                            Circle().fill(v.running ? Color.green : Color.secondary).frame(width: 8, height: 8)
-                            Text(v.status).bold()
+                            Circle().fill(waiting ? Color.orange : (v.enabled && v.running ? Color.green : Color.secondary))
+                                .frame(width: 8, height: 8)
+                            Text(waiting ? "Waiting for connection" : v.status).bold()
                             if v.enabled, let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
                                 Text("v" + version).font(.caption).foregroundStyle(.secondary)
                             }
@@ -977,9 +988,16 @@
                             }
                         }
                         if v.enabled {
-                            if v.running {
-                                Text(connected ? "Desktop connected" : "Desktop disconnected. Check for a macOS authorization prompt.")
+                            if waiting {
+                                if let message = model.backendAvailability.failureMessage,
+                                   (model.selectedBackendSocket ?? PolarTmuxSocketPath.resolve()).standardizedFileURL == socket.standardizedFileURL {
+                                    Text(message).font(.callout).textSelection(.enabled)
+                                }
+                                Text("If macOS is asking for Keychain access, respond to that prompt before retrying.")
                                     .font(.callout).foregroundStyle(.secondary)
+                                Button("Retry Connection") { model.retryBackend() }
+                            } else if v.running {
+                                Text("Desktop connected").font(.callout).foregroundStyle(.secondary)
                             }
                             if !v.detail.isEmpty {
                                 Text(v.detail).font(.callout).foregroundStyle(.secondary)

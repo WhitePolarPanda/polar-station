@@ -36,6 +36,7 @@ import CPolarStationDesktopClient
         public let hardware_form: HardwareForm?
         public let selected_key: SSHDeviceKey?
         public let waiting_hosts: [String]
+        public let can_release_card: Bool?
         public let keys: [KeyChoice]
         public let can_confirm_key, picker_can_recheck: Bool
         public let can_restore_handle, can_save_handle: Bool

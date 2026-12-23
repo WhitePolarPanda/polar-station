@@ -1,11 +1,47 @@
 //! Headless access to the same Host registries, target gates and mutation cache.
 use super::*;
+use polar_station_protocol::ExecutionTargetDescriptor;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "codex-control")]
 use polar_station_protocol::CodexBindingV1;
 use polar_station_session::{
     Catalog, DeliveryStatus, ListRequest, Receipt, ReceiptRequest, SendRequest,
     InputResolution, ResolveInput, SelectedSession, SessionBackend, SessionReference, SessionRuntime, SessionView, TargetView,
 };
+
+/// Both Session clients use the same registered targets. Filter before
+/// resolving duplicate names so invisible targets cannot affect a visible row.
+fn session_targets(
+    mut targets: Vec<ExecutionTargetDescriptor>,
+    computer: &str,
+    allowed: Option<&BTreeSet<ExecutionTarget>>,
+) -> Vec<ExecutionTargetDescriptor> {
+    if let Some(allowed) = allowed {
+        targets.retain(|target| allowed.contains(&target.id));
+    }
+    let mut counts = BTreeMap::new();
+    for target in &mut targets {
+        let label = if target.id.is_local() { computer } else { &target.display_name };
+        let label = label.trim();
+        target.display_name = if label.is_empty() { target.id.to_string() } else { label.to_owned() };
+        *counts.entry(target.display_name.to_lowercase()).or_insert(0usize) += 1;
+    }
+    for target in &mut targets {
+        if !target.id.is_local() && counts[&target.display_name.to_lowercase()] > 1 {
+            target.display_name.push_str(" · ");
+            target.display_name.push_str(target.id.as_str());
+        }
+    }
+    targets
+}
+
+impl AppState {
+    pub(super) fn session_targets(
+        &self, allowed: Option<&BTreeSet<ExecutionTarget>>,
+    ) -> Vec<ExecutionTargetDescriptor> {
+        session_targets(self.targets.descriptors(), &self.host.host_name, allowed)
+    }
+}
 
 pub(super) fn pane_fingerprint(pane: &polar_station_protocol::TmuxPane, generation: &str) -> String {
     SessionReference::pane_fingerprint(&pane.id, pane.pid, generation)
@@ -171,7 +207,10 @@ impl SessionBackend for Backend {
             }
         }
         let revision = target.configuration_revision();
-        let desc = target.descriptor();
+        let Some(desc) = state.session_targets(None).into_iter()
+            .find(|item| item.id.as_str() == input.target_id) else {
+            return Ok(InputResolution::Gone);
+        };
         if desc.id.is_local() && tokio::time::timeout(
             Duration::from_millis(500), state.session_lifecycle.wait_for_local_catalog(),
         ).await.is_err() {
@@ -245,7 +284,7 @@ impl SessionBackend for Backend {
             targets: vec![],
             sessions: vec![],
         };
-        for desc in state.targets.descriptors().into_iter().filter(|d| {
+        for desc in state.session_targets(None).into_iter().filter(|d| {
             request
                 .target_id
                 .as_ref()

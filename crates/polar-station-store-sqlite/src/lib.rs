@@ -15,6 +15,8 @@ mod connector;
 pub use connector::{ConnectorDeliveryRow, ConnectorInboundRow, ConnectorStreamRow};
 mod inbox;
 mod file_downloads;
+mod file_received;
+pub use file_received::FileReceivedRecord;
 mod file_transfers;
 pub use file_transfers::{FileCheckpoint, SqliteFileTransfers};
 mod file_uploads;
@@ -51,6 +53,8 @@ impl std::fmt::Debug for HostDatabase {
 pub enum HostDocument {
     ColumbusPrompt,
     Voice,
+    AiServices,
+    AiServiceKeyStage,
     TranscreationPreferences,
     Settings,
     SessionRuntime,
@@ -67,6 +71,8 @@ impl HostDocument {
         match self {
             Self::TranscreationPreferences => "station.transcreation.preferences.v1",
             Self::ColumbusPrompt => "station.columbus.prompt.v1",
+            Self::AiServices => "station.ai-services.v1",
+            Self::AiServiceKeyStage => "station.ai-service-key-stage.v1",
             Self::Voice => "station.voice.v1",
             Self::Settings => "station.settings.v1",
             Self::SessionRuntime => "station.session_runtime.v1",
@@ -138,6 +144,7 @@ impl HostDatabase {
         let session_operations = include_str!("session_operations.sql");
         let mobile_grants_sql = include_str!("mobile_grants.sql");
         let mobile_snapshots_sql = include_str!("mobile_snapshots.sql");
+        let received_sql = include_str!("file_received.sql");
         let file_downloads_sql = include_str!("file_downloads.sql");
         let identity_sql = include_str!("session_identity.sql");
         let disabled_thread_sql = include_str!("codex_disabled_thread.sql");
@@ -373,6 +380,15 @@ impl HostDatabase {
                         sha256: format!("{:x}", Sha256::digest(codex_profiles.as_bytes())),
                         transaction_mode: TransactionMode::Required,
                     }, sql: codex_profiles, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 21,
+                        name: "file-received".into(),
+                        path: "crates/polar-station-store-sqlite/src/file_received.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(received_sql.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: received_sql, post_apply: None,
                 },
             ],
             )?;

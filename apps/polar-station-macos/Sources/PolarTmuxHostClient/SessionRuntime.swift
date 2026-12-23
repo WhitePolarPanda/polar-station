@@ -53,6 +53,7 @@ public struct PolarTmuxSessionProjection:
     public let key: PolarTmuxSessionKey
     public let displayName: String
     public let lifecycle: PolarTmuxSessionLifecycle
+    public var closeCodexPanes: Bool?
     public let transportGeneration: PolarTmuxSSHTransportGeneration?
     public let revision: UInt64
     public let attention: SessionAttentionProjectionV1?
@@ -77,6 +78,7 @@ public struct PolarTmuxSessionProjection:
         case key
         case displayName = "display_name"
         case lifecycle
+        case closeCodexPanes = "close_codex_panes"
         case transportGeneration = "transport_generation"
         case revision
         case attention

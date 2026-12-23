@@ -21,6 +21,8 @@ pub struct MobileSessionProjectV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MobileStationSessionV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
     pub locator: MobileSessionLocatorV1,
     pub kind: String,
     pub title: String,
@@ -65,6 +67,11 @@ pub struct MobileCatalogSnapshotV1 {
 }
 
 impl MobileCatalogSnapshotV1 {
+    /// Compare a capture in Session-key order without retaining a second copy.
+    pub fn matches_rows(&self, rows: &[MobileStationSessionV1]) -> bool {
+        self.sessions.values().eq(rows)
+    }
+
     pub fn new(
         revision: u64,
         rows: Vec<MobileStationSessionV1>,

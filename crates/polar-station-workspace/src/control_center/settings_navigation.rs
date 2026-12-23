@@ -2,6 +2,7 @@
 //! native adapters retain focus, scroll offsets and Workspace geometry.
 mod agents;
 pub use agents::AgentCatalog;
+use polar_station_settings::ai_services::Adapter;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,7 @@ pub enum SettingsRoute {
     AddPolar { target: String },
     Monitoring,
     Summaries,
+    AiServices,
     ColumbusPrompt,
     CodexNotify,
     Intelligence,
@@ -66,6 +68,19 @@ pub enum SettingsRoute {
 #[serde(rename_all = "snake_case")]
 pub enum TransferAction { Import, Export }
 impl SettingsRoute {
+    fn service_adapters(&self) -> Option<&'static [Adapter]> {
+        match self {
+            Self::Voice { section: Some(section) } if section == "transcription" => {
+                Some(&[Adapter::AudioTranscriptions])
+            }
+            Self::Summaries => Some(&[Adapter::Responses, Adapter::ChatCompletions]),
+            Self::Voice { section: Some(section) } if section == "text_processing" => {
+                Some(&[Adapter::Responses, Adapter::ChatCompletions])
+            }
+            _ => None,
+        }
+    }
+
     fn setup(remote: bool) -> Self {
         Self::Setup { remote, target: None, section: None }
     }
@@ -118,12 +133,14 @@ pub enum SettingsNavigationInput {
     AgentCatalog(AgentCatalog),
     Open { route: SettingsRoute },
     Navigate { route: SettingsRoute },
+    ProfileSaved { adapter: Adapter },
     Back,
     Show,
     ShowLayout,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingsNavigationView {
+    pub service_adapters: Option<&'static [Adapter]>,
     pub is_directory: bool,
     pub is_local_diagnostics: bool,
     pub empty_message: Option<&'static str>,
@@ -172,6 +189,12 @@ impl SettingsNavigation {
                             vec![SettingsRoute::Home],
                         (_, SettingsRoute::AddHost | SettingsRoute::HostTransfer { .. }) =>
                             vec![SettingsRoute::Home, SettingsRoute::setup(true)],
+                        (source @ (SettingsRoute::Voice { .. } | SettingsRoute::Summaries), SettingsRoute::AiServices) => {
+                            let mut history=self.history.clone();
+                            history.push(source.clone());
+                            history
+                        }
+                        (_, SettingsRoute::AiServices) => vec![SettingsRoute::Home, SettingsRoute::Agents],
                         (_, SettingsRoute::Voice { section: Some(_) }) => vec![SettingsRoute::Home, SettingsRoute::Voice { section: None }],
                         (source @ SettingsRoute::AgentHost { .. }, SettingsRoute::Setup { .. }) => vec![SettingsRoute::Home, SettingsRoute::Agents, source.clone()],
                         (_, SettingsRoute::Home) => vec![],
@@ -182,6 +205,9 @@ impl SettingsNavigation {
                 }
             }
             SettingsNavigationInput::Navigate { route } => {
+                if route == SettingsRoute::AiServices && self.route.service_adapters().is_some() {
+                    return self.dispatch(SettingsNavigationInput::Open { route });
+                }
                 let current = self.view();
                 if (current.is_directory || matches!(current.route, SettingsRoute::RemoteHost { .. }))
                     && current.entries.iter().any(|entry| entry.route == route)
@@ -194,6 +220,11 @@ impl SettingsNavigation {
                     self.history.push(self.route.clone()); self.route = route; self.visible = true;
                 }
             }
+            SettingsNavigationInput::ProfileSaved { adapter } => {
+                if self.visible && self.caller_adapters().is_some_and(|allowed| allowed.contains(&adapter)) {
+                    return self.dispatch(SettingsNavigationInput::Back);
+                }
+            }
             SettingsNavigationInput::Back => {
                 if let Some(route) = self.history.pop() { self.route = route; }
             }
@@ -202,8 +233,13 @@ impl SettingsNavigation {
         }
         self.view()
     }
+    fn caller_adapters(&self) -> Option<&'static [Adapter]> {
+        if self.route != SettingsRoute::AiServices { return None; }
+        self.history.last()?.service_adapters()
+    }
     pub fn view(&self) -> SettingsNavigationView {
         SettingsNavigationView {
+            service_adapters: self.caller_adapters(),
             back_label: match self.history.last() {
                 Some(route) if route.is_remote_directory() => "Back to Remote hosts",
                 Some(SettingsRoute::Setup { remote: false, .. }) => "Back to Local diagnostics",
@@ -212,6 +248,12 @@ impl SettingsNavigation {
                 Some(SettingsRoute::Agents) => "Back to Agents & connections",
                 Some(SettingsRoute::AgentHost { .. } | SettingsRoute::RemoteHost { .. }) => "Back to host",
                 Some(SettingsRoute::Intelligence) => "Back to Session intelligence",
+                Some(SettingsRoute::Summaries) => "Back to Automatic summaries",
+                Some(SettingsRoute::Voice { section: Some(section) }) if self.route == SettingsRoute::AiServices => match section.as_str() {
+                    "transcription" => "Back to Transcription",
+                    "text_processing" => "Back to Text processing",
+                    _ => "Back to Voice",
+                },
                 Some(SettingsRoute::Voice { .. }) => "Back to Voice",
                 _ => "Back to Settings",
             },
@@ -236,6 +278,7 @@ impl SettingsNavigation {
                 SettingsRoute::Monitoring => "Session monitoring",
                 SettingsRoute::ColumbusPrompt => "Columbus search instruction",
                 SettingsRoute::Summaries => "Automatic summaries",
+                SettingsRoute::AiServices => "AI services",
                 SettingsRoute::CodexNotify => "Codex Notify",
                 SettingsRoute::Intelligence => "Session intelligence",
                 SettingsRoute::Appearance => "Appearance",
@@ -255,7 +298,7 @@ impl SettingsNavigation {
             ] } else { Vec::new() },
             entries: match &self.route {
                 SettingsRoute::Voice { section: None } => voice_entries(),
-                SettingsRoute::Voice { .. } => Vec::new(),
+                SettingsRoute::Voice { .. } | SettingsRoute::AiServices => Vec::new(),
                 SettingsRoute::AppearanceGroup => vec![
                     entry("Appearance", "Theme and application text", "paintbrush", SettingsRoute::Appearance),
                     entry("tmux Status Bar", "Static Session fields", "terminal", SettingsRoute::TmuxStatusBar),
@@ -295,6 +338,7 @@ const VOICE_MENU: &[(&str, &str, &str, &str)] = &[
     ("", "voice_trial", "Dictate", "waveform"),
     ("Dictation", "output", "Recording output", "waveform"),
     ("Dictation", "transcription", "Transcription", "text.bubble"),
+    ("Dictation", "text_processing", "Text processing", "textformat"),
     ("Dictation", "shortcut", "Shortcut", "keyboard"),
     ("Language", "terminology", "Terminology", "character.book.closed"),
     ("Language", "learning", "Automatic learning", "lightbulb"),

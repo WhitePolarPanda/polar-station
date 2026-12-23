@@ -36,9 +36,15 @@ pub struct DiscoveredSession {
     tmux_session_id: String,
     display_name: String,
     lifecycle: SessionLifecycleV1,
+    close_codex_panes: bool,
 }
 
 impl DiscoveredSession {
+    pub(super) fn with_codex_exit(mut self, confirmed: bool) -> Self {
+        self.close_codex_panes = confirmed;
+        self
+    }
+
     pub fn with_lifecycle(mut self, lifecycle: SessionLifecycleV1) -> Self {
         self.lifecycle = lifecycle;
         self
@@ -52,6 +58,7 @@ impl DiscoveredSession {
             tmux_session_id: tmux_session_id.into(),
             display_name: display_name.into(),
             lifecycle: SessionLifecycleV1::Ready,
+            close_codex_panes: false,
         };
         SessionProjectionV1 {
             key: SessionKeyV1 {
@@ -60,6 +67,7 @@ impl DiscoveredSession {
             },
             display_name: candidate.display_name.clone(),
             lifecycle: SessionLifecycleV1::Ready,
+            close_codex_panes: false,
             transport_generation: None,
             revision: 1,
             attention: None,
@@ -161,6 +169,11 @@ impl SessionRegistry {
         }
     }
 
+    /// Check whether a retained projection is current without cloning its rows.
+    pub async fn revision(&self) -> u64 {
+        self.state.lock().await.revision
+    }
+
     pub async fn snapshot(&self) -> SessionFeedSnapshotV1 {
         let state = self.state.lock().await;
         SessionFeedSnapshotV1 {
@@ -194,7 +207,7 @@ impl SessionRegistry {
             };
             key.validate()?;
             if incoming
-                .insert(key, (session.display_name, session.lifecycle))
+                .insert(key, (session.display_name, session.lifecycle, session.close_codex_panes))
                 .is_some()
             {
                 return Err(ProtocolValidationError::InvalidIdentifier(
@@ -249,6 +262,7 @@ impl SessionRegistry {
                     {
                         let mut updated = session.clone();
                         updated.lifecycle = lifecycle;
+                        updated.close_codex_panes = false;
                         updated.transport_generation = transport_generation.clone();
                         updated.attention = None;
                         changes.push(SessionFeedChangeV1::Upsert { session: updated });
@@ -256,7 +270,7 @@ impl SessionRegistry {
                 }
             }
         }
-        for (key, (display_name, lifecycle)) in incoming {
+        for (key, (display_name, lifecycle, close_codex_panes)) in incoming {
             let attention = state
                 .sessions
                 .get(&key)
@@ -264,6 +278,7 @@ impl SessionRegistry {
             let changed = state.sessions.get(&key).is_none_or(|existing| {
                 existing.display_name != display_name
                     || existing.lifecycle != lifecycle
+                    || existing.close_codex_panes != close_codex_panes
                     || existing.transport_generation != transport_generation
             });
             if changed {
@@ -272,6 +287,7 @@ impl SessionRegistry {
                         key,
                         display_name,
                         lifecycle,
+                        close_codex_panes,
                         transport_generation: transport_generation.clone(),
                         revision: 0,
                         attention,
@@ -321,6 +337,7 @@ impl SessionRegistry {
             .cloned()
             .map(|mut session| {
                 session.lifecycle = lifecycle;
+                session.close_codex_panes = false;
                 session.transport_generation = transport_generation.clone();
                 SessionFeedChangeV1::Upsert { session }
             })

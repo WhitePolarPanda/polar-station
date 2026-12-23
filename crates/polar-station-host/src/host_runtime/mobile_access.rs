@@ -18,7 +18,7 @@ use polar_station_client::pairing_frames::{
 use polar_station_protocol::{
     mobile_pairing::{MobilePairingExchange, MobileQrInvitation},
     mobile_terminal_wire as terminal_wire, mobile_wire::*,
-    ExecutionTarget, HostDescriptor, MobileCatalogResultV1, MobileCatalogSnapshotV1,
+    ExecutionTarget, ExecutionTargetDescriptor, HostDescriptor, MobileCatalogResultV1, MobileCatalogSnapshotV1,
     MobileObservedSessionV1, MobileSessionCatalogReadV1, MobileSessionLocatorV1,
     MobileSessionReadScope, MobileStationSessionV1, ProtocolError, SessionKeyV1, SessionLifecycleV1,
     TerminalBridgeFrameV1, TerminalSizeV1,
@@ -58,6 +58,13 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 mod snapshots;
+mod mobile_feeds;
+
+
+#[cfg(unix)]
+mod files;
+#[cfg(all(unix, feature = "codex-control"))]
+mod reference;
 use zeroize::Zeroizing;
 
 type MobileSocket = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
@@ -121,8 +128,8 @@ enum EnrollmentSecret {
 
 struct RetainedCatalog {
     scope: String,
-    rows: Vec<MobileStationSessionV1>,
-    snapshot: MobileCatalogSnapshotV1,
+    source: (u64, u64, u64),
+    snapshot: Arc<MobileCatalogSnapshotV1>,
 }
 
 struct PublishedMobileSession {
@@ -201,9 +208,19 @@ impl ResumableHistory {
     }
 }
 
+// The terminal owns this binding. Files can only borrow it for the same grant.
+struct LiveFileBinding {
+    id: Uuid,
+    offset: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "codex-control")]
+    detail: DetailBinding,
+    #[cfg(feature = "codex-control")]
+    reference: SessionReference,
+}
+
 struct LiveTerminal {
     id: u64,
-    offset: u64,
+    files: Arc<LiveFileBinding>,
     output: mpsc::Receiver<Vec<u8>>,
     reader: tokio::task::JoinHandle<()>,
     control: Arc<Mutex<(tokio::net::unix::OwnedWriteHalf, TerminalSizeV1)>>,
@@ -214,6 +231,7 @@ struct LiveTerminal {
 
 impl Drop for LiveTerminal {
     fn drop(&mut self) {
+        self.files.offset.store(u64::MAX, Ordering::Release);
         self.reader.abort();
     }
 }
@@ -225,6 +243,7 @@ struct NoticeCacheEntry {
 }
 
 pub(super) struct MobileAccess {
+    keyboards: tokio::sync::OnceCell<Arc<super::mobile_keyboards::Keyboards>>,
     bind_ip: IpAddr,
     port: u16,
     host: HostDescriptor,
@@ -237,7 +256,9 @@ pub(super) struct MobileAccess {
     state: OnceLock<Weak<AppState>>,
     invitation: Mutex<Option<Arc<Invitation>>>,
     history: Mutex<CatalogHistory>,
+    live_files: Mutex<Vec<Weak<LiveFileBinding>>>,
     resumable_history: Mutex<VecDeque<ResumableHistory>>,
+    
     inbox_history: Mutex<VecDeque<NoticeCacheEntry>>,
     inbox_waiters: tokio::sync::Semaphore,
     cursor_key: Zeroizing<[u8; 32]>,
@@ -305,6 +326,7 @@ impl MobileAccess {
         OsRng.fill_bytes(cursor_key.as_mut());
         Ok((
             Arc::new(Self {
+                keyboards: Default::default(),
                 bind_ip,
                 port,
                 host: host.clone(),
@@ -317,7 +339,9 @@ impl MobileAccess {
                 state: OnceLock::new(),
                 invitation: Mutex::new(None),
                 history: Mutex::default(),
+                live_files: Mutex::default(),
                 resumable_history: Mutex::default(),
+                
                 inbox_history: Mutex::default(),
                 inbox_waiters: tokio::sync::Semaphore::new(16),
                 cursor_key,
@@ -441,19 +465,40 @@ impl MobileAccess {
         detail: &mut Option<DetailHistory>,
     ) -> Result<()> {
         let mut pending = VecDeque::new();
+        #[cfg(unix)]
+        let mut file_eligible = false;
         let mut terminal: Option<LiveTerminal> = None;
         #[cfg(feature = "codex-control")]
         let mut previous_head = Value::Null;
         let mut conversation_watch: Option<ConversationWatch> = None;
+        let mut feeds = None;
+        let mut keyboard_watch: Option<watch::Receiver<Arc<polar_station_client::keyboard::pack::Pack>>> = None;
         let mut terminal_revision = 0_u64;
         let mut revocations = self.revocations.subscribe();
         loop {
             let frame = tokio::select! {
+                ready = mobile_feeds::Subscription::ready(&mut feeds) => {
+                    ready?;
+                    if let Some(frame) = feeds.as_mut().expect("active subscription").frame(self, certificate).await? {
+                        timeout(HANDSHAKE_DURATION, ws.send(Message::Text(frame))).await??;
+                    }
+                    continue;
+                }
                 message=async {
                     if let Some(frame) = pending.pop_front() { Some(Ok(frame)) } else { ws.next().await }
                 } => {
                     let Some(message) = message else { break };
                     message?
+                }
+                _=async {
+                    if let Some(rx)=keyboard_watch.as_mut() { let _=rx.changed().await; }
+                    else { std::future::pending::<()>().await; }
+                }=>{
+                    if self.mobile_grant(certificate).await.is_err(){break}
+                    let pack=keyboard_watch.as_mut().unwrap().borrow_and_update().clone();
+                    let event=json!({"version":MOBILE_VERSION,"kind":"keyboard.changed","pack":*pack});
+                    timeout(HANDSHAKE_DURATION,ws.send(Message::Text(event.to_string()))).await??;
+                    continue;
                 }
                 bytes=async {
                     match &mut terminal {
@@ -464,8 +509,9 @@ impl MobileAccess {
                     if let Some(bytes) = bytes {
                         let live = terminal.as_mut().expect("active Terminal subscription");
                         let size = bytes.len() as u64;
-                        let frame = terminal_wire::encode_output(live.id, 1, live.offset, &bytes)?;
-                        live.offset += size;
+                        let offset = live.files.offset.load(Ordering::Acquire);
+                        let frame = terminal_wire::encode_output(live.id, 1, offset, &bytes)?;
+                        live.files.offset.store(offset + size, Ordering::Release);
                         timeout(LIVE_OUTPUT_STALL_TIMEOUT, ws.send(Message::Binary(frame))).await??;
                         continue;
                     }
@@ -512,6 +558,8 @@ impl MobileAccess {
             };
             let json = match frame {
                 Message::Binary(frame) => {
+                    #[cfg(unix)]
+                    { file_eligible = false; }
                     if matches!(frame.first(), Some(&terminal_wire::DETAIL | &terminal_wire::DETAIL_AUTO | &terminal_wire::DETAIL_CLOSE)) {
                         conversation_watch = None;
                     }
@@ -550,7 +598,25 @@ impl MobileAccess {
                     && !request.request_id.is_empty(),
                 "invalid Station mobile request"
             );
+            #[cfg(unix)]
+            if request.method == polar_station_protocol::mobile_file_wire::MOBILE_FILE_METHOD {
+                ensure!(file_eligible && pending.is_empty() && terminal.is_none() && detail.is_none()
+                    && feeds.is_none() && keyboard_watch.is_none() && conversation_watch.is_none(),
+                    "Files requires a dedicated activated connection");
+                return Box::pin(self.file_connection(ws, certificate, request)).await;
+            }
             let response = match request.method.as_str() {
+                #[cfg(unix)]
+                polar_station_protocol::mobile_file_wire::MOBILE_FILE_LIVE_METHOD |
+                polar_station_protocol::mobile_file_wire::MOBILE_FILE_REFERENCE_METHOD |
+                polar_station_protocol::mobile_file_wire::MOBILE_FILE_HISTORY_METHOD |
+                polar_station_protocol::mobile_file_wire::MOBILE_FILE_BROWSER_METHOD if file_eligible => {
+                    Box::pin(self.file_query(certificate, &request)).await.map(MobileReply::Json)
+                }
+                MOBILE_FEEDS_METHOD => self.watch_feeds(certificate, &request, &mut feeds).await,
+                MOBILE_KEYBOARD_METHOD => self.keyboard_request(
+                    certificate, &request.params, &mut keyboard_watch,
+                ).await.map(MobileReply::Json),
                 MOBILE_TERMINAL_OPEN_METHOD => {
                     conversation_watch = None;
                     terminal = None;
@@ -564,9 +630,12 @@ impl MobileAccess {
                             let size = live.control.lock().await.1;
                             let writable = live.writable;
                             let scroll_mode = live.scroll_mode;
+                            let live_id = live.files.id;
                             terminal = Some(live);
+                            let legacy = std::env::var_os("POLAR_STATION_MOBILE_KEYBOARD").is_some() && std::env::var_os("POLAR_STATION_KEYBOARDS").is_none();
+                            let keyboard = if legacy && writable { mobile_keyboard_file().await } else { None };
                             Ok(MobileReply::Json(
-                                json!({"subscription_id":terminal_revision,"generation":1,"columns":size.columns,"rows":size.rows,"writable":writable,"scroll_mode":scroll_mode}),
+                                json!({"live_id":live_id,"subscription_id":terminal_revision,"generation":1,"columns":size.columns,"rows":size.rows,"writable":writable,"extended_keys":true,"keyboard_packs":!legacy,"keyboard":keyboard,"scroll_mode":scroll_mode}),
                             ))
                         }
                         Err(error) => Err(error),
@@ -591,6 +660,8 @@ impl MobileAccess {
                 }
                 _ => self.dispatch(certificate, &request).await,
             };
+            #[cfg(unix)]
+            { file_eligible = request.method == MOBILE_ACTIVATE_METHOD && response.is_ok(); }
             let reply = match response {
                 #[cfg(feature = "codex-control")]
                 Ok(MobileReply::Conversation(mut value, watch)) => {
@@ -771,6 +842,33 @@ impl MobileAccess {
         }
     }
 
+    async fn keyboard_request(
+        &self,
+        certificate: &str,
+        args: &Value,
+        subscription: &mut Option<watch::Receiver<Arc<polar_station_client::keyboard::pack::Pack>>>,
+    ) -> Result<Value, ProtocolError> {
+        self.mobile_grant(certificate).await?;
+        let store = self.keyboards.get_or_try_init(|| async {
+            tokio::task::spawn_blocking(super::mobile_keyboards::Keyboards::open)
+                .await.map_err(|_| unavailable())?
+                .map(Arc::new).map_err(|_| unavailable())
+        }).await?.clone();
+        let watching = args["action"] == "watch";
+        let receiver = watching.then(|| store.subscribe());
+        let args = args.clone();
+        let grants = self.stores.grants.clone();
+        let peer = certificate.to_owned();
+        let reply = tokio::task::spawn_blocking(move || {
+            grants.lookup(&peer, now_ms()).map_err(|_| unavailable())?.ok_or_else(revoked)?;
+            store.apply(&args).map_err(|error| {
+                ProtocolError::new("keyboard_invalid", error.to_string(), false)
+            })
+        }).await.map_err(|_| unavailable())??;
+        if watching { *subscription = receiver; }
+        Ok(reply)
+    }
+
     async fn mobile_grant(&self, certificate: &str) -> Result<ActiveMobileGrant, ProtocolError> {
         let grants = self.stores.grants.clone();
         let certificate = certificate.to_owned();
@@ -898,6 +996,20 @@ impl MobileAccess {
                             }
                         }
                     }
+                    TerminalBridgeFrameV1::ControlStatus(status) if writable => {
+                        use polar_station_protocol::TerminalControlPhaseV1 as Phase;
+                        if status.phase == Phase::Observed {
+                            if let Some(actual) = status.geometry {
+                                tracing::debug!(subscription_id=id, columns=actual.window_columns,
+                                    rows=actual.window_rows, "Mobile tmux window size confirmed");
+                            }
+                        } else if status.phase == Phase::Failed && status.geometry.is_none() {
+                            // Do not keep feeding a clipped desktop viewport after
+                            // the guarded claim and its bounded retry both failed.
+                            tracing::warn!(subscription_id=id, "Mobile tmux size takeover failed");
+                            break;
+                        }
+                    }
                     TerminalBridgeFrameV1::Status(status) if writable && !focused && status.lifecycle == polar_station_protocol::TerminalConsumerLifecycleV1::Ready => {
                         let mut control = initial_control.lock().await;
                         let size = control.1;
@@ -921,9 +1033,20 @@ impl MobileAccess {
         });
         let scroll_mode = Backend { state: state.as_ref().clone() }
             .panes().mobile_terminal_scroll_mode(&reference).await.unwrap_or(MobileScrollMode::History);
+        let files = Arc::new(LiveFileBinding {
+            id: polar_identity::generation::new_uuid_v7(),
+            offset: Default::default(),
+            #[cfg(feature = "codex-control")]
+            detail: detail.clone(),
+            #[cfg(feature = "codex-control")]
+            reference: reference.clone(),
+        });
+        let mut active = self.live_files.lock().await;
+        active.retain(|binding| binding.strong_count() != 0);
+        active.push(Arc::downgrade(&files));
         Ok(LiveTerminal {
             id,
-            offset: 0,
+            files,
             output,
             reader,
             control,
@@ -987,6 +1110,20 @@ impl MobileAccess {
             state: state.as_ref().clone(),
         };
         match request.method.as_str() {
+            #[cfg(feature = "codex-control")]
+            MOBILE_QUERY_ANSWER_METHOD => {
+                let input: MobileQueryAnswerV1 = params(request)?;
+                let locator = input.locator;
+                let target = &locator.session_key.execution_target;
+                if locator.host_node_id != self.node_id || !permission.read.contains(target)
+                    || !permission.write.contains(target) { return Err(denied()); }
+                let (entry, _, _, _) = self.selected_session(&state, &locator).await?;
+                let binding = backend.original_codex_binding(&entry).await?;
+                let service = state.codex.as_ref().ok_or_else(unavailable)?;
+                service.answer_mobile_question(&binding, &input.token, &input.answers).await
+                    .map_err(|code| ProtocolError::new(code, "Question expired or delivery unconfirmed", false))?;
+                Ok(MobileReply::Json(json!("submitted")))
+            }
             MOBILE_SAVED_SNAPSHOT_METHOD => {
                 let result = self.read_saved_snapshot(&state, &permission.read, params(request)?).await?;
                 let current = self.mobile_grant(certificate).await?;
@@ -996,7 +1133,7 @@ impl MobileAccess {
                 Ok(MobileReply::Json(result))
             }
             MOBILE_LIST_METHOD => {
-                self.list(&state, &grant, &permission.read, params(request)?)
+                self.list(&state, &grant, &permission.read, params(request)?, false)
                     .await
                     .map(MobileReply::Catalog)
             }
@@ -1025,13 +1162,9 @@ impl MobileAccess {
                     ProtocolError::new(e.code, e.message, retryable)
                 };
                 let id = request.params["id"].as_str().ok_or_else(unavailable)?;
-                state.inbox.check_notice(&self.node_id,id,permission.read.iter().map(|t|t.as_str().to_owned()).collect()).await?;
-                let origin = state.inbox.mobile_codex_completion(&self.node_id, id).await?.origin;
-                let target = ExecutionTarget::new(&origin.execution_target_id).map_err(|_| changed_session())?;
-                if !permission.read.contains(&target) { return Err(denied()); }
+                let (origin, target) = self.notice_origin(&state, id, &permission).await?;
                 let writable = permission.write.contains(&target);
                 let service = state.codex.as_ref().ok_or_else(unavailable)?;
-                service.check_notice_origin(&origin).await.map_err(failure)?;
                 let current = self.mobile_grant(certificate).await?;
                 if current.grant_id != grant.grant_id || current.revision != grant.revision { return Err(revoked()); }
                 match request.method.as_str() {
@@ -1044,13 +1177,12 @@ impl MobileAccess {
                             Some(ConversationWatch { changes, endpoint, thread: origin.thread_id.clone(),
                                 grant_revision: grant.revision, grant_id: grant.grant_id.clone() })
                         } else { None };
-                        let CodexResultV1::ThreadPage { mut page } = service.end_rpc("mobile-notice-reader", &origin.owner_host_id,
-                            CodexCommandV1::ReadThreadPage { endpoint_id: origin.endpoint_id, thread_id: origin.thread_id, before: input.before, watch: watch.is_some() })
+                        let CodexResultV1::ThreadPage { page } = service.end_rpc("mobile-notice-reader", &origin.owner_host_id,
+                            CodexCommandV1::ReadThreadPage { turn_id: None, endpoint_id: origin.endpoint_id, thread_id: origin.thread_id, before: input.before, watch: watch.is_some() })
                             .await.map_err(failure)? else { return Err(unavailable()); };
                         let current = self.mobile_grant(certificate).await?;
                         if current.grant_id != grant.grant_id || current.revision != grant.revision { return Err(revoked()); }
-                        if head { acknowledge_conversation_head(&mut page, input.if_fingerprint.as_deref())?; }
-                        let mut value = serde_json::to_value(page).map_err(|_| unavailable())?;
+                        let mut value = conversation_projection(page, head, input.if_fingerprint.as_deref(), true)?;
                         if head { value["can_reply"] = json!(writable); }
                         Ok(match watch { Some(watch) => MobileReply::Conversation(value, watch), None => MobileReply::Json(value) })
                     }
@@ -1166,7 +1298,7 @@ impl MobileAccess {
                             changes: service.subscribe_conversation_changes(), endpoint: binding.endpoint_id.clone(),
                             thread: binding.thread_id.clone(), grant_revision: grant.revision, grant_id: grant.grant_id.clone(),
                         });
-                        let mut page = match turn.as_deref() {
+                        let page = match turn.as_deref() {
                             Some(turn) => service.read_conversation_turn(&binding, turn, before).await,
                             None => service.read_conversation(&binding, before).await,
                         }.map_err(crate::host::codex_control::CodexControlService::conversation_read_error)?;
@@ -1178,12 +1310,9 @@ impl MobileAccess {
                         if current.grant_id != grant.grant_id || current.revision != grant.revision {
                             return Err(revoked());
                         }
-                        if first_page {
-                            acknowledge_conversation_head(&mut page, if_fingerprint.as_deref())?;
-                        }
+                        let mut value = conversation_projection(page, first_page, if_fingerprint.as_deref(), turn.is_none())?;
                         tracing::info!(target: "polar_station_operation", component="Mobile", event="conversation_page_ready",
                             elapsed_ms=started.elapsed().as_millis() as u64, first_page);
-                        let mut value = serde_json::to_value(page).map_err(|_| unavailable())?;
                         if first_page {
                             value["can_reply"] = json!(permission.write.contains(&locator.session_key.execution_target));
                         }
@@ -1195,6 +1324,9 @@ impl MobileAccess {
                         }
                         if let Some(watch) = watch {
                             value["activity"] = json!(service.conversation_activity(&binding).await);
+                            if permission.write.contains(&locator.session_key.execution_target) {
+                                value["queries"] = json!(service.mobile_questions(&binding).await);
+                            }
                             return Ok(MobileReply::Conversation(value, watch));
                         }
                         return Ok(MobileReply::Json(value));
@@ -1234,6 +1366,9 @@ impl MobileAccess {
                 }
                 let lifecycle = state.sessions.session_lifecycle(&locator.session_key).await.unwrap_or(SessionLifecycleV1::Ready);
                 let mut row = session_summary_with_lifecycle(locator.clone(), &entry, lifecycle);
+                row.target_label = state.session_targets(Some(&permission.read)).into_iter()
+                    .find(|target| target.id == locator.session_key.execution_target)
+                    .map(|target| target.display_name);
                 row.preview = entry
                     .agent
                     .as_ref()
@@ -1292,7 +1427,8 @@ impl MobileAccess {
         let now = now_ms().max(0) as u64;
         pages.retain(|entry| entry.expires > now);
         let revision = state.inbox.notice_revision().await?;
-        let scope = fingerprint(&serde_json::to_vec(&(&self.node_id,&grant.grant_id,grant.revision,&permission.read,revision))
+        let hosts = state.session_targets(Some(&permission.read));
+        let scope = fingerprint(&serde_json::to_vec(&(&self.node_id,&grant.grant_id,grant.revision,&permission.read,revision,&hosts))
             .map_err(|_|unavailable())?);
         let before = input.before.as_ref().map(|p| {
             if p.created_at_ms > i64::MAX as u64 || p.created_at_ms.saturating_add(NOTICE_RETENTION_MS) <= now ||
@@ -1318,7 +1454,7 @@ impl MobileAccess {
         let (records,more,read_revision) = state.inbox.mobile_notice_page(targets,before).await?;
         if revision != read_revision { return Err(unavailable()); }
         let mut page = MobileInboxPageV1 {
-            items:records.iter().map(|record|mobile_inbox_item(&[],record,&self.node_id)).collect(),
+            items:records.iter().map(|record|mobile_inbox_item(&[],record,&self.node_id,&hosts)).collect(),
             removed:Vec::new(),next:None,cursor:None,replace:true,
         };
         let body = loop {
@@ -1583,7 +1719,7 @@ impl MobileAccess {
         #[cfg(not(feature = "codex-control"))]
         let agents = Vec::new();
         let mut rows = Vec::new();
-        for descriptor in state.targets.descriptors().into_iter().filter(|target| allowed.contains(&target.id)) {
+        for descriptor in state.session_targets(Some(allowed)) {
             let Some(target) = state.targets.get(descriptor.id.as_str()) else { continue };
             let target_revision = target.configuration_revision();
             let published = state.session_lifecycle.published_sessions(descriptor.id.as_str(), target_revision).await;
@@ -1593,6 +1729,7 @@ impl MobileAccess {
                 locator.validate().ok()?;
                 let runtime_id = published.binding.map(|binding| binding.session_id);
                 let mut row = session_summary(locator, &entry, feed);
+                row.target_label = Some(descriptor.display_name.clone());
                 if !published.available {
                     row.lifecycle = SessionLifecycleV1::Unavailable;
                     row.status = "unavailable".into();
@@ -1609,19 +1746,27 @@ impl MobileAccess {
         grant: &ActiveMobileGrant,
         allowed: &BTreeSet<ExecutionTarget>,
         input: MobileSessionCatalogReadV1,
+        reuse_capture: bool,
     ) -> Result<MobileCatalogResultV1, ProtocolError> {
-        let feed = state.sessions.snapshot().await;
+        let epoch = state.sessions.epoch();
         let scope = MobileSessionReadScope {
             host_node_id: &self.node_id,
             grant_id: &grant.grant_id,
             grant_revision: grant.revision,
-            host_epoch: &feed.epoch,
+            host_epoch: epoch,
             status_filter: input.status_filter.as_deref(),
             view: input.view.as_ref(),
         };
-        let history_key = format!("{}:{}:{}", grant.grant_id, grant.revision, feed.epoch);
+        let history_key = fingerprint(&serde_json::to_vec(&(epoch, allowed)).map_err(|_| unavailable())?);
         let mut history = self.history.lock().await;
-        if input.page_cursor.is_none() {
+        // Sample before reading any source. A commit during capture changes
+        // the stamp and leaves the receivers armed for the next batch.
+        let source = (state.sessions.revision().await, state.session_lifecycle.catalog_revision(),
+            state.application_state.revision());
+        let current = reuse_capture && history.retained.iter().rev()
+            .find(|item|item.scope == history_key).is_some_and(|item|item.source == source);
+        if input.page_cursor.is_none() && !current {
+            let feed = state.sessions.snapshot().await;
             #[cfg(feature = "codex-control")]
             let completions = if let Some(codex) = &state.codex {
                 codex.latest_success_by_thread().await.map_err(|_| unavailable())?
@@ -1645,27 +1790,30 @@ impl MobileAccess {
                 .iter()
                 .rev()
                 .find(|item| item.scope == history_key)
-                .is_none_or(|item| item.rows != rows)
+                .is_none_or(|item| !item.snapshot.matches_rows(&rows))
             {
                 history.revision = history.revision.checked_add(1).ok_or_else(unavailable)?;
-                let snapshot = MobileCatalogSnapshotV1::new(history.revision, rows.clone())
+                let snapshot = MobileCatalogSnapshotV1::new(history.revision, rows)
                     .map_err(|_| unavailable())?;
                 history.retained.push_back(RetainedCatalog {
                     scope: history_key.clone(),
-                    rows,
-                    snapshot,
+                    source,
+                    snapshot: Arc::new(snapshot),
                 });
                 while history.retained.len() > RETAINED_CATALOGS {
                     history.retained.pop_front();
                 }
+            } else if let Some(item) = history.retained.iter_mut().rev().find(|item|item.scope == history_key) {
+                item.source = source;
             }
         }
         let snapshots: Vec<_> = history
             .retained
             .iter()
             .filter(|item| item.scope == history_key)
-            .map(|item| &item.snapshot)
+            .map(|item| Arc::clone(&item.snapshot))
             .collect();
+        drop(history);
         let page =
             MobileCatalogSnapshotV1::read(&snapshots, &input, &scope, allowed, &self.cursor_key)
                 .map_err(|error| match error {
@@ -1901,7 +2049,7 @@ impl MobileAccess {
             device_node_id: application.device_node_id,
             certificate_fingerprint: fingerprint(leaf.as_ref()),
             authorization: serde_json::to_string(&offer.authorization)?,
-            consent: json!({"host_signature": offer.host_signature, "device_signature": signature})
+            consent: json!({"host_signature": offer.host_signature, "device_signature": signature, "device_name": application.device_name})
                 .to_string(),
             activate_by_ms: invitation.activate_by_ms,
             expires_at_ms: now_ms().saturating_add(90 * 24 * 60 * 60 * 1000),
@@ -2069,15 +2217,41 @@ fn changed_session() -> ProtocolError {
 }
 
 #[cfg(feature = "codex-control")]
-fn acknowledge_conversation_head(page: &mut polar_station_session::ConversationPage, previous: Option<&str>) -> Result<(), ProtocolError> {
-    let version = fingerprint(&serde_json::to_vec(&page).map_err(|_| unavailable())?);
-    if Some(version.as_str()) == previous {
-        page.parts.clear();
-        page.next = None;
-        page.unchanged = true;
+impl MobileAccess {
+    async fn notice_origin(
+        &self, state: &AppState, id: &str, permission: &MobileAuthorizationV1,
+    ) -> Result<(polar_station_inbox::CodexCompletionOrigin, ExecutionTarget), ProtocolError> {
+        let targets = permission.read.iter().map(|t| t.as_str().to_owned()).collect();
+        state.inbox.check_notice(&self.node_id, id, targets).await?;
+        let origin = state.inbox.mobile_codex_completion(&self.node_id, id).await?.origin;
+        let target = ExecutionTarget::new(&origin.execution_target_id).map_err(|_| changed_session())?;
+        if !permission.read.contains(&target) { return Err(denied()); }
+        state.codex.as_ref().ok_or_else(unavailable)?.check_notice_origin(&origin).await
+            .map_err(|e| ProtocolError::new(e.code, e.message, true))?;
+        Ok((origin, target))
     }
-    page.fingerprint = Some(version);
-    Ok(())
+}
+
+#[cfg(feature = "codex-control")]
+fn conversation_projection(
+    page: polar_station_session::ConversationPage, head: bool, previous: Option<&str>, mark_files: bool,
+) -> Result<Value, ProtocolError> {
+    let mut value = serde_json::to_value(page).map_err(|_| unavailable())?;
+    #[cfg(unix)]
+    if mark_files { reference::mark_file_hits(&mut value); }
+    #[cfg(not(unix))]
+    let _ = mark_files;
+    // Cached heads must be refreshed when the Host adds new link ranges.
+    if head {
+        let version = fingerprint(&serde_json::to_vec(&value).map_err(|_| unavailable())?);
+        if Some(version.as_str()) == previous {
+            value["parts"] = json!([]);
+            value["next"] = Value::Null;
+            value["unchanged"] = json!(true);
+        }
+        value["fingerprint"] = json!(version);
+    }
+    Ok(value)
 }
 
 #[cfg(feature = "codex-control")]
@@ -2137,6 +2311,7 @@ fn session_summary_with_lifecycle(
         "unavailable"
     };
     MobileStationSessionV1 {
+        target_label: None,
         locator,
         lifecycle,
         kind: entry.kind.clone(),
@@ -2170,7 +2345,7 @@ fn session_summary_with_lifecycle(
 }
 
 fn mobile_inbox_item(
-    catalog: &[PublishedMobileSession], notice: &MobileInboxRecord, host: &str,
+    catalog: &[PublishedMobileSession], notice: &MobileInboxRecord, host: &str, hosts: &[ExecutionTargetDescriptor],
 ) -> MobileInboxItemV1 {
     let record = &notice.row;
     let entry = record.session.as_ref().and_then(|key| {
@@ -2210,6 +2385,9 @@ fn mobile_inbox_item(
         _ => None,
     };
     MobileInboxItemV1 {
+        execution_target_id: record.execution_target_id.clone(),
+        target_label: hosts.iter().find(|t| t.id.as_str() == record.execution_target_id)
+            .map(|t| t.display_name.clone()),
         id: format!("{host}/{}", record.id),
         title: bounded(title, 192), summary: bounded(&record.summary, 192),
         turn_id: notice.turn_id.clone(), session_ended: false,
@@ -2234,6 +2412,21 @@ fn history_expired() -> ProtocolError {
 fn detail_binding_matches(left: &DetailBinding, right: &DetailBinding) -> bool {
     left.grant_id == right.grant_id && left.grant_revision == right.grant_revision
         && left.locator == right.locator && left.session == right.session && left.pane == right.pane
+}
+
+/// Only an explicitly configured file is offered to authenticated writers.
+/// Strip comments and reject unrelated TOML before sending the layout.
+async fn mobile_keyboard_file() -> Option<String> {
+    let path = std::env::var_os("POLAR_STATION_MOBILE_KEYBOARD")?;
+    let metadata = tokio::fs::metadata(&path).await.ok()?;
+    if !metadata.is_file() || metadata.len() > 32768 { return None; }
+    let source = tokio::fs::read_to_string(path).await.ok()?;
+    let value: toml::Table = toml::from_str(&source).ok()?;
+    if value.get("version")?.as_integer()? != 1 || value.get("toolbar")?.get("rows")?.as_array()?.is_empty()
+        || value.keys().any(|k| !matches!(k.as_str(),"version"|"toolbar"|"panels"|"keys"|"scroll"|"landscape"|"portrait")) {
+        return None;
+    }
+    toml::to_string(&value).ok()
 }
 
 async fn apply_live_input(

@@ -362,6 +362,11 @@ fn record_options(host_id: &str) -> io::Result<PasswordOptions> {
     Ok(options)
 }
 
+pub(crate) fn access_unavailable(error: &io::Error) -> bool {
+    error.get_ref().and_then(|e| e.downcast_ref::<security_framework::base::Error>())
+        .is_some_and(|e| e.code() == -25308 /* errSecInteractionNotAllowed */)
+}
+
 fn saved_binding(host_id: &str) -> io::Result<Option<Vec<u8>>> {
     match passwords::generic_password(record_options(host_id)?) {
         Ok(record) => Ok(Some(record)),

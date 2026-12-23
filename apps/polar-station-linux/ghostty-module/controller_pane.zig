@@ -48,6 +48,8 @@ const MapBodyRef = layout_view.Body;
 const PaneButtonRef = layout_view.PaneButtonRef;
 
 const controller_css =
+    \\.station-visible-pane .station-pane-visibility { opacity: 0; min-width: 22px; min-height: 22px; padding: 0; }
+    \\.station-visible-pane:hover .station-pane-visibility, .station-visible-pane .station-pane-visibility:focus-visible { opacity: 1; }
     \\.polar-station-controller-root .search-destination { border-bottom: 2px solid currentColor; border-radius: 0; }
     \\.pane-selected { outline: 2px solid @accent_color; outline-offset: -2px; background-color: alpha(@accent_bg_color, 0.1); }
     \\.pane-working { box-shadow: inset 3px 0 #3476ce; }
@@ -154,6 +156,7 @@ pub const Controller = struct {
     allocator: std.mem.Allocator,
     app: *Application,
     model: *control.Model,
+    map_rows: @import("native_workspace_view.zig").View = .{},
     inbox_model: *inbox.Model,
     native_executor: ?*presentation_executor.Executor,
     action_fn: ActionFn,
@@ -738,7 +741,7 @@ pub const Controller = struct {
         const inbox_box = gtk.Box.new(.vertical, 10);
         setMargins(inbox_box.as(gtk.Widget), 12);
         const inbox_scroller = gtk.ScrolledWindow.new();
-        inbox_scroller.setPolicy(.never, .never);
+        inbox_scroller.setPolicy(.external, .never);
         inbox_scroller.setChild(inbox_box.as(gtk.Widget));
         inbox_scroller.as(gtk.Widget).setSizeRequest(340, -1);
         inbox_scroller.as(gtk.Widget).setVexpand(1);
@@ -1096,6 +1099,7 @@ pub const Controller = struct {
     }
 
     pub fn deinit(self: *Controller) void {
+        self.map_rows.close();
         if (self.tab_numbers) |numbers| numbers.deinit();
         if (self.host_alive and self.workspace_manager != null) self.host_window.setExpandedWorkspaceLayout(null);
         self.settings_page.deinit();
@@ -1115,6 +1119,7 @@ pub const Controller = struct {
         self.collapsed_session_groups.deinit(self.allocator);
         self.sessions_inputs.deinit(self.allocator);
         self.map_inputs.deinit(self.allocator);
+        self.map_rows.close();
         self.inbox_inputs.deinit(self.allocator);
         self.resetColumbus();
         for (self.inbox_filter_values) |value| if (value) |v| self.allocator.free(v);
@@ -1200,6 +1205,9 @@ pub const Controller = struct {
         if (self.lifecycle.control_center != .visible) {
             self.lifecycle.control_center = .visible;
         }
+        // Initial render runs while hidden. Opening must not depend on the
+        // next Host event, including after hide() released the previous view.
+        if (self.active_tab == .layout and self.map_rows.handle == null) self.render();
         self.host_window.showPolarStationPane(
             self.pane_content,
             self.controllerWidth(),
@@ -1236,6 +1244,7 @@ pub const Controller = struct {
         self.cancelPaneDrag();
         if (self.lifecycle.control_center == .absent) return;
         self.lifecycle.controlCenterHidden();
+        self.map_rows.close();
         if (!self.host_alive) return;
         self.host_window.hidePolarStationPane(self.pane_content);
         self.host_window.refreshStationShortcutHud();
@@ -1338,28 +1347,27 @@ pub const Controller = struct {
             return;
         };
         self.restorePanelVisibility();
-        var native_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer native_arena.deinit();
-        const workspace_map = if (self.native_executor) |executor|
-            executor.nativeWorkspaceMap(
-                native_arena.allocator(),
-                projection,
-                self.model.session_cache,
-            ) catch null orelse return
-        else
-            return;
+        const bound_executor = self.native_executor orelse return;
+        const snapshot = bound_executor.nativeWorkspaceSnapshot() orelse return;
 
         self.window_title.setSubtitle("Control Center");
-        self.renderWorkspaceMenu(projection, &workspace_map);
+        self.renderWorkspaceMenu(projection, &snapshot);
         // GTK owns composition; Host data cannot omit or reorder native regions.
         self.renderHeader(projection);
         self.queueSessionRefresh(projection);
         self.refreshEditorEndpoints(projection);
         if (self.located_pane_id) |id| {
             const executor = self.native_executor;
-            if (executor == null or executor.?.nativePaneView(id) == null or !std.mem.eql(u8, self.located_workspace_id orelse "", workspace_map.workspace_id)) self.clearSessionLocate();
+            if (executor == null or executor.?.nativePaneView(id) == null or !std.mem.eql(u8, self.located_workspace_id orelse "", snapshot.workspace_id)) self.clearSessionLocate();
         }
-        self.renderWorkspaceMap(&workspace_map);
+        const preview = self.sessions_visible and if (self.workspace_manager) |manager| manager.isPreview() else false;
+        if (self.isVisible() and self.active_tab == .layout and !preview) {
+            var native_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer native_arena.deinit();
+            if (bound_executor.nativeWorkspaceMap(native_arena.allocator(), &self.map_rows, self.model) catch null) |workspace_map| {
+                self.renderWorkspaceMap(&workspace_map);
+            }
+        } else self.map_rows.close();
         self.renderBottomBar(projection);
         self.renderInbox();
         self.focusColumbusIfRequested();
@@ -1385,6 +1393,7 @@ pub const Controller = struct {
         self.more_inputs.deinit(self.allocator);
         self.sessions_inputs.deinit(self.allocator);
         self.map_inputs.deinit(self.allocator);
+        self.map_rows.close();
         self.inbox_inputs.deinit(self.allocator);
         self.resetColumbus();
         self.clearWorkspaceMap();
@@ -1473,7 +1482,7 @@ pub const Controller = struct {
     fn renderWorkspaceMenu(
         self: *Controller,
         projection: *const control.Projection,
-        workspace_map: *const control.WorkspaceMap,
+        workspace_map: *const @import("workspace_rendering.zig").Snapshot,
     ) void {
         if (!self.workspace_menu_inputs.changed(self.allocator, .{ .name = workspace_map.workspace_name, .catalog = if (self.native_executor) |executor| executor.nativeWorkspaceCatalog() else null, .detach = projection.header.workspace_menu_detach_action, .delete = projection.action("workspace.archive"), .new_window = projection.action("workspace.window.new") })) return;
         clearBox(self.workspace_menu_box);
@@ -3653,6 +3662,11 @@ pub const Controller = struct {
 
     fn setControlCenterWidth(self: *Controller, requested: c_int, commit: bool) void {
         const selected = layout_policy.resizedPageWidth(self.active_tab, false, @min(requested, self.availablePanelWidth()));
+        if (selected == self.map_width) {
+            // The final release still commits the last live resize.
+            if (commit) if (self.width_preferences_store) |*preferences| { preferences.save(selected) catch {}; };
+            return;
+        }
         self.map_width = selected;
         self.inbox_scroller.as(gtk.Widget).setSizeRequest(selected, -1);
         self.updateMapBodyGeometry();
@@ -3710,7 +3724,12 @@ pub const Controller = struct {
         if (self.active_tab != .layout) return;
         if (!self.map_inputs.changed(self.allocator, .{
             .workspace_id = workspace_map.workspace_id,
-            .tabs = workspace_map.tabs,
+            .revision = workspace_map.desired_revision,
+            .structure = workspace_map.structure_fingerprint,
+            .selected_tab = workspace_map.selected_tab_id,
+            .selected_pane = workspace_map.selected_pane_id,
+            .generation = self.map_rows.generation,
+            .sequence = self.map_rows.sequence,
             .located_pane = self.located_pane_id,
             .folded_expanded = workspace_map.folded_tabs_expanded,
             .expanded = self.sessions_visible,
@@ -3735,12 +3754,20 @@ pub const Controller = struct {
         for (workspace_map.tabs, 0..) |tab, index| {
             if (tab.folded and !group_open) continue;
             const number = ordinalAt(numbers, index);
-            const fingerprint = rowFingerprint(.{
+            // Selection can move without a structural receipt. Keep it separate
+            // from row content when deciding whether to reuse the card.
+            const group = self.map_rows.tabs.getPtr(tab.id);
+            const selected = tab.selected or for (tab.panes) |pane| {
+                if (pane.selected) break true;
+            } else false;
+            const cached = if (group) |rows| rows.card_fingerprint else null;
+            const fingerprint = (if (selected) null else cached) orelse rowFingerprint(.{
                 .workspace = workspace_map.workspace_id,
                 .tab = tab,
                 .index = index,
                 .count = workspace_map.tabs.len,
             });
+            if (group) |rows| rows.card_fingerprint = if (selected) null else fingerprint;
             const existing = for (self.layout_cards.items) |card| {
                 if (card.fingerprint == fingerprint) break card;
             } else null;
@@ -4229,6 +4256,12 @@ pub const Controller = struct {
         card_actions.append(delete.as(gtk.Widget));
         try self.map_bodies.append(self.allocator, view.body);
         for (view.tiles[0..view.count]) |pane| try self.connectPaneTile(tab, pane);
+        for (view.visibility[0..view.visibility_count]) |change| {
+            const binding = try self.makePaneButtonContext(tab.id, change.id);
+            binding.hide = change.hidden;
+            change.button.as(gobject.Object).weakRef(paneButtonContextWeakNotify, binding);
+            connect(change.button, PaneButtonContext, visibilityClicked, binding);
+        }
         return .{ .fingerprint = fingerprint, .root = card.as(gtk.Widget), .tab_number = view.tab_number, .fold_button = fold_widget };
     }
 
@@ -5176,6 +5209,7 @@ pub const Controller = struct {
         }
         if (matchesRequest(self.columbus_open_request, id)) {
             self.clearRequest(&self.columbus_open_request);
+            self.closeColumbusPreview();
             self.clearColumbusDestination();
             self.refreshColumbusChecks();
         } else if (matchesRequest(self.columbus_preview_request, id)) {
@@ -5248,9 +5282,8 @@ pub const Controller = struct {
             defer page.deinit();
             self.clearRequest(&self.columbus_open_request);
             defer self.clearColumbusDestination();
-            self.finishColumbusOpen(page.value.response.result) catch |err| {
-                if (self.columbus_status) |status| status.setText(@errorName(err));
-            };
+            self.finishColumbusOpen(page.value.response.result) catch |err| self.columbusPlacementFailed(err);
+            self.closeColumbusPreview();
             self.refreshColumbusChecks();
             return true;
         }
@@ -5732,12 +5765,38 @@ pub const Controller = struct {
         const hits = page.value.response.result.hits;
         return if (index < hits.len) hits[index] else null;
     }
-    fn columbusTerminals(self: *Controller, hit: ColumbusHit) []const control.SessionIdentity {
-        if (self.model.projection()) |projection| for (projection.agent_sessions) |agent| {
-            if (std.mem.eql(u8, agent.owner_host_id, hit.source.owner) and std.mem.eql(u8, agent.endpoint_id, hit.source.endpoint) and std.mem.eql(u8, agent.thread_id, hit.source.thread)) return agent.live_terminals;
+    fn columbusAgent(self: *Controller, hit: ColumbusHit) ?*const control.AgentSession {
+        if (self.model.projection()) |projection| for (projection.agent_sessions) |*agent| {
+            if (std.mem.eql(u8, agent.owner_host_id, hit.source.owner) and std.mem.eql(u8, agent.endpoint_id, hit.source.endpoint) and std.mem.eql(u8, agent.thread_id, hit.source.thread)) return agent;
         };
-        return &.{};
+        return null;
     }
+    // The shared terminal can be anywhere. Only a Pane in this Tab can be reused.
+    fn columbusTerminal(self: *Controller, hit: ColumbusHit) !?control.SessionIdentity {
+        const executor = self.native_executor orelse return error.NativeWorkspaceUnavailable;
+        const workspace = executor.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const tab = workspace.tab(workspace.selected_tab_id) orelse return error.UnknownTab;
+        if (self.columbusAgent(hit)) |agent| {
+            for (agent.live_terminals) |terminal| {
+                if (tab.sessionPane(terminal.execution_target_id, terminal.tmux_session_id) != null) return terminal;
+            }
+            if (agent.live_terminals.len > 0) return agent.live_terminals[0];
+            // An associated but offline Pane may be resumed in place. Only
+            // verified live bindings may bypass the normal Host Open above.
+            if (paneForSession(tab.*, agent.terminals) != null) return null;
+        }
+        try executor.checkColumbusCapacity();
+        return null;
+    }
+
+    fn columbusPlacementFailed(self: *Controller, err: anyerror) void {
+        if (self.columbus_status) |status| status.setText(switch (err) {
+            error.TabFull => "This Tab is full. Free a Pane or choose another Tab.",
+            error.WorkspaceChanged, error.UnknownTab => "The selected Tab changed. Choose the Session again.",
+            else => @errorName(err),
+        });
+    }
+
     fn closeColumbusPreview(self: *Controller) void {
         self.clearRequest(&self.columbus_preview_request);
         self.cancelColumbusClick();
@@ -5804,6 +5863,10 @@ pub const Controller = struct {
             self.openColumbusRow(index);
             return;
         }
+        if (self.columbus_open_request != null or self.columbus_asking) return;
+        // Capture before GTK's double-click delay. An existing preview still
+        // owns its destination until it is dismissed or promoted.
+        if (self.columbus_preview == null) self.captureColumbusDestination(false) catch return;
         self.columbus_click_index = index;
         var interval: c_int = 400;
         if (gtk.Settings.getDefault()) |settings| {
@@ -5828,11 +5891,20 @@ pub const Controller = struct {
         self.columbus_click_index = null;
         if (self.active_tab != .inbox) return 0;
         const hit = self.hitAt(index) orelse return 0;
+        if (self.columbus_open_request != null) return 0;
         if (self.columbus_preview_index == index) {
             self.closeColumbusPreview();
             return 0;
         }
         self.closeColumbusExplorer();
+        if (!self.columbusDestinationIsCurrent()) {
+            self.columbusPlacementFailed(error.WorkspaceChanged);
+            return 0;
+        }
+        const terminal = self.columbusTerminal(hit) catch |err| {
+            self.columbusPlacementFailed(err);
+            return 0;
+        };
         const box = gtk.Box.new(.vertical, 0);
         _ = box.as(gobject.Object).refSink();
         box.as(gtk.Widget).addCssClass("background");
@@ -5841,10 +5913,7 @@ pub const Controller = struct {
         self.columbus_preview = box;
         self.columbus_preview_index = index;
         if (self.columbus_rows) |rows| if (self.columbus_checks.items[index].as(gtk.Widget).getAncestor(gtk.ListBoxRow.getGObjectType())) |w| rows.selectRow(gobject.ext.cast(gtk.ListBoxRow, w));
-        const terminals = self.columbusTerminals(hit);
-        if (terminals.len > 0) {
-            self.showColumbusTerminal(terminals[0]);
-        } else self.resumeColumbusPreview();
+        if (terminal) |live| self.showColumbusTerminal(live) else self.resumeColumbusPreview();
         return 0;
     }
 
@@ -5872,46 +5941,58 @@ pub const Controller = struct {
     fn showColumbusTerminal(self: *Controller, identity: control.SessionIdentity) void {
         const box = self.columbus_preview orelse return;
         const executor = self.native_executor orelse return;
+        if (!self.columbusDestinationIsCurrent()) {
+            self.closeColumbusPreview();
+            self.columbusPlacementFailed(error.WorkspaceChanged);
+            return;
+        }
         self.host_window.setExpandedWorkspaceLayout(null);
         @import("lgp_workspace.zig").coverWindowComposer(self.host_window, false);
         executor.previewColumbusPane(identity) catch |err| {
+            if (err == error.TabFull or err == error.WorkspaceChanged) {
+                self.closeColumbusPreview();
+                self.columbusPlacementFailed(err);
+                return;
+            }
             self.host_window.setExpandedWorkspaceLayout(box.as(gtk.Widget));
             self.columbusPreviewFailure(@errorName(err));
         };
     }
-    fn revealColumbusPane(self: *Controller, workspace_id: []const u8, pane_id: []const u8) void {
-        // Switching the sidebar saves its visibility and replaces the catalog
-        // that owns both IDs. Keep the destination until navigation completes.
-        const workspace = self.allocator.dupe(u8, workspace_id) catch return;
-        defer self.allocator.free(workspace);
-        const pane = self.allocator.dupe(u8, pane_id) catch return;
-        defer self.allocator.free(pane);
-        self.selectTab(.layout);
-        self.jumpToSession(workspace, pane);
-    }
+
     fn columbusActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, self: *Controller) callconv(.c) void {
         self.cancelColumbusClick();
         self.openColumbusRow(indexOfResult(row));
     }
     fn openColumbusRow(self: *Controller, index: usize) void {
-        if (self.active_tab != .inbox) return;
+        if (self.active_tab != .inbox or self.columbus_open_request != null or self.columbus_asking) return;
         const hit = self.hitAt(index) orelse return;
         const executor = self.native_executor orelse return;
-        const workspace = executor.nativeWorkspaceSnapshot() orelse return;
-        const identities = self.columbusTerminals(hit);
-        if (workspace.tab(workspace.selected_tab_id)) |tab| if (paneForSession(tab.*, identities)) |pane| {
-            return self.revealColumbusPane(workspace.workspace_id, pane);
+        const retaining = self.columbus_preview_index == index;
+        if (!retaining) self.closeColumbusPreview();
+        if (retaining and self.columbus_preview_request != null) {
+            // Keep the loading view until the same Open finishes placing the Pane.
+            self.columbus_open_request = self.columbus_preview_request;
+            self.columbus_preview_request = null;
+            self.refreshColumbusChecks();
+            return;
+        }
+        const preview = if (retaining) executor.columbusPreviewSession() else null;
+        const live = preview orelse (self.columbusTerminal(hit) catch |err| {
+            self.columbusPlacementFailed(err);
+            return;
+        }) orelse {
+            self.openColumbusSources(&.{hit.source}, false);
+            return;
         };
-        for (workspace.tabs) |tab| if (paneForSession(tab, identities)) |pane| {
-            return self.revealColumbusPane(workspace.workspace_id, pane);
+        if (!retaining) self.captureColumbusDestination(false) catch return;
+        const destination = self.columbus_destination orelse return;
+        executor.placeColumbus(destination.workspace, destination.tab, &.{live}, false) catch |err| {
+            self.columbusPlacementFailed(err);
+            return;
         };
-        if (executor.nativeWorkspaceCatalog()) |catalog| for (catalog.workspaces) |other| {
-            if (std.mem.eql(u8, workspace.workspace_id, other.workspace_id) or !catalog.isOpen(other.workspace_id)) continue;
-            for (other.tabs) |tab| if (paneForSession(tab, identities)) |pane| {
-                return self.revealColumbusPane(other.workspace_id, pane);
-            };
-        };
-        self.openColumbusSources(&.{hit.source}, false);
+        self.closeColumbusPreview();
+        self.clearColumbusDestination();
+        self.openCompactLayout();
     }
     fn columbusOpenChecked(_: *gtk.Button, self: *Controller) callconv(.c) void {
         var sources: std.ArrayList(ColumbusSource) = .empty;
@@ -5935,13 +6016,25 @@ pub const Controller = struct {
             self.columbus_destination = null;
         }
     }
+    fn columbusDestinationIsCurrent(self: *Controller) bool {
+        const destination = self.columbus_destination orelse return false;
+        const executor = self.native_executor orelse return false;
+        const current = executor.nativeWorkspaceSnapshot() orelse return false;
+        return std.mem.eql(u8, destination.workspace, current.workspace_id) and
+            std.mem.eql(u8, destination.tab, current.selected_tab_id);
+    }
+    fn captureColumbusDestination(self: *Controller, batch: bool) !void {
+        const snapshot = (self.native_executor orelse return error.NativeWorkspaceUnavailable).nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const workspace = try self.allocator.dupe(u8, snapshot.workspace_id);
+        errdefer self.allocator.free(workspace);
+        const tab = try self.allocator.dupe(u8, snapshot.selected_tab_id);
+        self.clearColumbusDestination();
+        self.columbus_destination = .{ .workspace = workspace, .tab = tab, .batch = batch };
+    }
     fn openColumbusSources(self: *Controller, sources: []const ColumbusSource, batch: bool) void {
         if (sources.len == 0 or self.columbus_open_request != null or self.columbus_asking) return;
-        const snapshot = (self.native_executor orelse return).nativeWorkspaceSnapshot() orelse return;
-        self.clearColumbusDestination();
-        const workspace = self.allocator.dupe(u8, snapshot.workspace_id) catch return;
-        const tab = self.allocator.dupe(u8, snapshot.selected_tab_id) catch { self.allocator.free(workspace); return; };
-        self.columbus_destination = .{ .workspace = workspace, .tab = tab, .batch = batch };
+        self.closeColumbusPreview();
+        self.captureColumbusDestination(batch) catch return;
         self.columbus_status.?.setText("Opening Sessions…");
         @import("main.zig").requestColumbusResult(self.controller_id, .open, .{ .kind = "open", .sources = sources });
         self.refreshColumbusChecks();
@@ -6291,7 +6384,15 @@ pub const Controller = struct {
         self.session_create_window.?.as(gtk.Window).present();
         self.refreshEditorEndpoints(projection);
         self.requestCreationDirectory();
-        const focus = if (bind_pane != null) self.session_history_search else self.session_create_directory;
+        self.focusNewSessionField();
+    }
+
+    fn focusNewSessionField(self: *Controller) void {
+        const kind = self.session_create_kind;
+        const focus = if (self.session_create_mode.?.getSelected() == 1)
+            self.session_history_search
+        else if (kind == .codex_agent or kind == .codex)
+            self.session_create_name else self.session_create_directory;
         if (focus) |entry| _ = entry.as(gtk.Widget).grabFocus();
     }
 
@@ -6749,7 +6850,7 @@ pub const Controller = struct {
         return switch (action) {
             .place_sessions, .toggle_session_assignment, .quick_create_session, .use_existing_session, .create_session,
             .create_codex_session, .create_agent_session, .rename_workspace,
-            .select_tab, .rename_tab, .add_tab, .delete_tab, .reorder_tab, .tab_group,
+            .select_tab, .rename_tab, .add_tab, .delete_tab, .reorder_tab, .tab_group, .set_pane_hidden,
             .reorder_pane, .move_pane, .remove_pane, .select_pane, .activate_pane,
             .toggle_display_mode => true,
             else => false,
@@ -7463,6 +7564,12 @@ pub const Controller = struct {
         popover.as(gtk.Widget).unparent();
     }
 
+    fn visibilityClicked(_: *gtk.Button, context: *PaneButtonContext) callconv(.c) void {
+        context.controller.dispatch(.{ .set_pane_hidden = .{
+            .tab_id = context.tab_id, .pane_id = context.pane_id, .hidden = context.hide,
+        } });
+    }
+
     fn paneClicked(
         _: *gtk.Button,
         context: *PaneButtonContext,
@@ -7500,11 +7607,10 @@ pub const Controller = struct {
         pane_id: []const u8,
     ) void {
         const anchor = if (self.findPaneButton(pane_id)) |button| button.as(gtk.Widget) else self.mode_button.as(gtk.Widget);
-        const projection = self.model.projection() orelse return;
         const executor = self.native_executor orelse return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const map = (executor.nativeWorkspaceMap(arena.allocator(), projection, self.model.session_cache) catch return) orelse return;
+        const map = (executor.nativeWorkspaceMap(arena.allocator(), &self.map_rows, self.model) catch return) orelse return;
         var pane: ?control.Pane = null;
         for (map.tabs) |tab| for (tab.panes) |candidate| {
             if (std.mem.eql(u8, candidate.id, pane_id)) {
@@ -8237,8 +8343,9 @@ pub const Controller = struct {
     pub fn sessionEditorResult(self: *Controller, meta_json: []const u8, payload: []const u8) void {
         const meta = std.json.parseFromSlice(EditorMeta, self.allocator, meta_json, .{}) catch return;
         defer meta.deinit();
-        // A visibility acknowledgement must never complete an editor operation.
-        if (std.mem.eql(u8, meta.value.kind, "sessions_visible")) return;
+        // Background acknowledgements must never complete an editor operation.
+        if (std.mem.eql(u8, meta.value.kind, "sessions_visible") or
+            std.mem.eql(u8, meta.value.kind, "begin_ssh_startup")) return;
         const raw = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch {
             self.sessionEditorFailure(meta_json, "The Host returned an invalid editor response.", null);
             return;
@@ -8257,8 +8364,9 @@ pub const Controller = struct {
     pub fn sessionEditorFailure(self: *Controller, meta_json: []const u8, message: []const u8, code: ?[]const u8) void {
         const meta = std.json.parseFromSlice(EditorMeta, self.allocator, meta_json, .{}) catch return;
         defer meta.deinit();
-        // A visibility acknowledgement must never complete an editor operation.
-        if (std.mem.eql(u8, meta.value.kind, "sessions_visible")) return;
+        // Background acknowledgements must never complete an editor operation.
+        if (std.mem.eql(u8, meta.value.kind, "sessions_visible") or
+            std.mem.eql(u8, meta.value.kind, "begin_ssh_startup")) return;
         const input = .{ .type = "complete", .token = meta.value.generation, .result = @as(?u8, null), .@"error" = message };
         if (std.mem.eql(u8, meta.value.kind, "connections")) {
             if (self.connections) |panel| panel.sshReply(meta.value.generation, .null, message, code);
@@ -8678,6 +8786,12 @@ pub const Controller = struct {
             self.renderCodexRestart(view);
             return;
         }
+        if (self.editor.tmux_notice) |notice| {
+            const text = self.allocator.dupeSentinel(u8, view.tmux_notice orelse "", 0) catch return;
+            defer self.allocator.free(text);
+            notice.setText(text);
+            notice.as(gtk.Widget).setVisible(@intFromBool(view.tmux_notice != null));
+        }
         if(self.editor.prepare_tools) |button| {
             button.as(gtk.Widget).setVisible(@intFromBool(view.prepare_label!=null));
             button.as(gtk.Widget).setSensitive(@intFromBool(view.can_prepare));
@@ -9081,6 +9195,10 @@ pub const Controller = struct {
         if (self.editor_applying or self.session_create_configuring) return;
         self.updateSessionCreateChoices();
         if (source != self.session_create_mode.?.as(gobject.Object) or self.session_history_rows.?.getRowAtIndex(0) == null) self.requestSessionHistory(true);
+        if ((source == self.session_create_type.?.as(gobject.Object) or source == self.session_create_mode.?.as(gobject.Object)) and
+            self.session_create_mode.?.getSelected() == 0 and
+            (self.session_create_kind == .codex_agent or self.session_create_kind == .codex))
+            self.focusNewSessionField();
     }
 
     fn updateSessionCreateChoices(self: *Controller) void {
@@ -9690,6 +9808,7 @@ const PendingPaneAction = union(enum) {
 const PendingPaneMove = pane_interaction.PaneDrop;
 
 const PaneButtonContext = struct {
+    hide: bool = false,
     allocator: std.mem.Allocator,
     controller: *Controller,
     tab_id: []u8,

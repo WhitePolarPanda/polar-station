@@ -18,9 +18,11 @@ pub struct MobileGrantRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveMobileGrant {
     pub grant_id: String,
+    pub device_name: Option<String>,
     pub device_node_id: String,
     pub authorization: String,
     pub revision: u64,
+    pub expires_at_ms: i64,
 }
 
 #[derive(Clone)]
@@ -123,7 +125,8 @@ fn lookup(
     now_ms: i64,
 ) -> rusqlite::Result<Option<ActiveMobileGrant>> {
     db.query_row(
-        "SELECT offer_id, device_node_id, authorization, revision
+        "SELECT offer_id, device_node_id, authorization, revision,
+                CASE WHEN json_valid(consent) THEN json_extract(consent, '$.device_name') END, expires_at_ms
          FROM station_mobile_grant
          WHERE certificate_fingerprint=?1 AND revoked=0
            AND activated_at_ms IS NOT NULL AND expires_at_ms>?2",
@@ -131,6 +134,8 @@ fn lookup(
         |row| {
             Ok(ActiveMobileGrant {
                 grant_id: row.get(0)?,
+                device_name: row.get(4)?,
+                expires_at_ms: row.get(5)?,
                 device_node_id: row.get(1)?,
                 authorization: row.get(2)?,
                 revision: row.get::<_, i64>(3)? as u64,

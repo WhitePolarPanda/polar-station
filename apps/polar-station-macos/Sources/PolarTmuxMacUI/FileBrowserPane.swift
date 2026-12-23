@@ -64,6 +64,12 @@ public struct FileBrowserPane: View {
     @State private var uploadReview: UploadReview?
     @State private var uploadFilename = ""
 
+    @ObservedObject private var clipboard = BrowserClipboard.shared
+    @State private var filePrompt: FilePrompt?
+    @State private var editName = ""
+    @FocusState private var nameFocused: Bool
+    @State private var selectingAll = false
+    @State private var browserJobs: [String:(Location,UUID)] = [:]
     @State private var historyQuery = ""
     @State private var editingPath = false
     @State private var searching = false
@@ -91,7 +97,7 @@ public struct FileBrowserPane: View {
                         showTransfers = true
                     } label: {
                         Label((current.path as NSString).lastPathComponent + " · " + current.summary,
-                              systemImage: current.upload ? "arrow.up.circle" : "arrow.down.circle")
+                              systemImage: current.icon)
                             .lineLimit(1).truncationMode(.middle)
                     }.buttonStyle(.plain).font(.caption).help("Show transfer")
                 }
@@ -103,6 +109,7 @@ public struct FileBrowserPane: View {
             editPath()
             return .handled
         }
+        .sheet(item: $filePrompt, onDismiss: { tableFocused = true }) { item in fileDialog(item) }
         .sheet(item: $uploadReview) { review in
             uploadEditor(review)
                 .interactiveDismissDisabled()
@@ -148,7 +155,7 @@ public struct FileBrowserPane: View {
             Table(visibleRows, selection: tableSelection) {
                 TableColumn("Name") { row in
                     HStack(spacing: 5) {
-                        if history, row.origin != nil {
+                        if history, row.origin != nil || row.received {
                             Button { toggleAttachment(row) } label: {
                                 Image(systemName: attached.contains(where: { $0.id == row.id }) ? "checkmark.square.fill" : "square")
                             }.buttonStyle(.plain).disabled(!canAttach(row))
@@ -156,6 +163,7 @@ public struct FileBrowserPane: View {
                         }
                         VStack(alignment: .leading) {
                             Label(row.name, systemImage: row.icon).lineLimit(1).help(row.upload?.detail ?? row.name)
+                                .opacity(!history && clipboard.host == location.target_id && clipboard.cutPaths.contains(row.id) ? 0.48 : 1)
                             if history && historyLayout > 1 {
                                 if historyLayout == 2 {
                                     Text(row.source.path).font(.caption).lineLimit(1).truncationMode(.middle).help(row.detail)
@@ -192,28 +200,34 @@ public struct FileBrowserPane: View {
             }
             .onGeometryChange(for: Int.self) { $0.size.width < 430 ? 3 : ($0.size.width < 800 ? 2 : 1) } action: { historyLayout = $0 }
             .focused($tableFocused)
+            .onKeyPress(phases: .down, action: fileKey)
             .contextMenu(forSelectionType: String.self) { ids in
                 if ids.count == 1, (!history || attached.count < 2), let row = rows.first(where: { ids.contains($0.id) }) {
                     Button("Open") { open(row) }
-                    Button("Copy Remote Path") { copyPath(row.source.path) }
+                    if !row.received { Button(!history && location.target_id == "local" ? "Copy Path" : "Copy Remote Path") { copyPath(row.source.path) } }
                     if let local = row.local { Button("Copy Local Path") { copyPath(local) } }
                     if row.canDownload { Button("Download To…") { chooseDownload(row) } }
                     if row.local != nil {
                         Button("Open With…") { openWith(row) }
                         Button("Show in Finder") { reveal(row) }
-                        Button("Show Remote Directory") { showRemote(row) }
-                        Button("Upload to Original Folder…") { prepareUpload(downloadID: row.id) }
-                        Button("Switch to This Session") {
-                            if let key = row.origin, let title = row.session {
-                                bar.pick?(key, title, row.source.target_id)
-                            }
-                        }.disabled(row.origin == nil)
+                        if !row.received {
+                            Button("Show Remote Directory") { showRemote(row) }
+                            Button("Upload to Original Folder…") { prepareUpload(downloadID: row.id) }
+                            Button("Switch to This Session") {
+                                if let key = row.origin, let title = row.session {
+                                    bar.pick?(key, title, row.source.target_id)
+                                }
+                            }.disabled(row.origin == nil)
+                        }
                     } else if let upload = row.upload {
                         Button("Show Remote Directory") { showRemote(row) }
                         if upload.canRetryNotification {
                             Button("Check or Retry Notification") { retryNotification(upload) }
                         }
                     }
+                }
+                if !history && !actions.isEmpty {
+                    fileMenu(ids).disabled(!canManage)
                 }
             } primaryAction: { ids in
                 if ids.count == 1, (!history || attached.count < 2), let row = rows.first(where: { ids.contains($0.id) }) { open(row) }
@@ -228,7 +242,7 @@ public struct FileBrowserPane: View {
             }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
-                if let message { Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                if let message { Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(message).textSelection(.enabled) }
                 Spacer()
                 if let transferID {
                     Button("Cancel Transfer…") { cancelling = transferID }
@@ -278,10 +292,13 @@ public struct FileBrowserPane: View {
     private struct Transfer: Decodable, Identifiable {
         let id, target_id, path, phase: String
         let upload, pause, resume, check, cancel: Bool
+        let dismiss, clear_cut: Bool?
+        var icon: String { id.hasPrefix("fm-") ? "doc.on.doc" : upload ? "arrow.up.circle" : "arrow.down.circle" }
         let message: String?
         let bytes: Int64
         let total: Int64?
         var summary: String {
+            if dismiss == true { return message ?? "Result" }
             let amount = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
             let size = total.map { " / " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? ""
             return phase.replacingOccurrences(of: "_", with: " ").capitalized + " · " + amount + size
@@ -295,7 +312,7 @@ public struct FileBrowserPane: View {
     private var transferList: some View {
         List(transfers, selection: $transferSelection) { item in
             HStack(spacing: 8) {
-                Image(systemName: item.upload ? "arrow.up.circle" : "arrow.down.circle")
+                Image(systemName: item.icon)
                 VStack(alignment: .leading, spacing: 3) {
                     Text((item.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).help(item.path)
                     Text(item.target_id + " · " + item.summary).font(.caption).foregroundStyle(.secondary)
@@ -312,6 +329,7 @@ public struct FileBrowserPane: View {
 
     @ViewBuilder private var transferActions: some View {
         if let item = activeTransfer {
+            if item.dismiss == true { Button("Dismiss") { control(item, "cancel_transfer") } }
             if item.pause { Button("Pause") { control(item, "pause_transfer") } }
             if item.resume { Button("Resume") { control(item, "resume_transfer") } }
             if item.check { Button("Check result") { control(item, "check_transfer") } }
@@ -345,6 +363,7 @@ public struct FileBrowserPane: View {
                 let reply = try JSONDecoder().decode(Reply.self, from: JSONEncoder().encode(result))
                 let previous = transfers
                 transfers = reply.rows ?? []
+                finishBrowserJobs()
                 if activeTransfer == nil { transferSelection = transfers.first?.id }
                 if history && !showTransfers && !loading && previous.count > transfers.count { refresh() }
             } catch {
@@ -411,12 +430,13 @@ public struct FileBrowserPane: View {
         bar.taskLabel = ""
         bar.taskAction = nil
         if showTransfers, let item = activeTransfer {
-            let command = item.pause ? "pause" : item.resume ? "resume" : item.check ? "check" : item.cancel ? "cancel" : ""
+            let command = item.dismiss == true ? "dismiss" : item.pause ? "pause" : item.resume ? "resume" : item.check ? "check" : item.cancel ? "cancel" : ""
             bar.taskLabel = command.capitalized
             if !command.isEmpty {
                 bar.taskAction = {
                     guard activeTransfer?.id == item.id else { return }
-                    if command == "cancel" { cancelling = item.id }
+                    if command == "dismiss" { control(item, "cancel_transfer") }
+                    else if command == "cancel" { cancelling = item.id }
                     else { control(item, command + "_transfer") }
                 }
             }
@@ -432,7 +452,7 @@ public struct FileBrowserPane: View {
                 viewPicker
                 if showTransfers { transferActions }
                 else if history { historyActions }
-                else { directoryControls.frame(minWidth: 570).disabled(transferID != nil) }
+                else { directoryControls.frame(minWidth: actions.isEmpty ? 570 : 638).disabled(transferID != nil) }
                 if !showTransfers { searchButton }
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -498,8 +518,8 @@ public struct FileBrowserPane: View {
                 if row.local != nil {
                     Button { reveal(row) } label: { Label("Local folder", systemImage: "folder") }.help("Local folder")
                 }
-                Button { showRemote(row) } label: { Label("Remote folder", systemImage: "network") }.help("Remote folder")
-                if row.local != nil {
+                if !row.received { Button { showRemote(row) } label: { Label("Remote folder", systemImage: "network") }.help("Remote folder") }
+                if row.local != nil && !row.received {
                     Button { prepareUpload(downloadID: row.id) } label: {
                         Label("Upload to Original Folder…", systemImage: "square.and.arrow.up")
                     }.help("Upload to Original Folder…")
@@ -541,6 +561,12 @@ public struct FileBrowserPane: View {
             HStack(spacing: 4) {
                 Button { refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .disabled(loading || location.target_id.isEmpty).help("Refresh")
+                if actions.contains("new_folder") {
+                    Button { prompt("new_folder", "New Folder") } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                        .disabled(!canManage).help("New Folder (⇧⌘N)")
+                    Button { prompt("new_file", "New File") } label: { Label("New File", systemImage: "doc.badge.plus") }
+                        .disabled(!canManage).help("New File")
+                }
                 Button { chooseUpload() } label: { Label("Upload…", systemImage: "square.and.arrow.up") }
                     .disabled(loading || snapshot == nil || location.target_id == "local").help("Upload…")
                 Button { copyPath(location.path) } label: { Label("Copy directory path", systemImage: "doc.on.doc") }
@@ -602,6 +628,192 @@ public struct FileBrowserPane: View {
         tableFocused = true
     }
 
+    // The pasteboard belongs to the desktop, never to the Thread input.
+    @MainActor private final class BrowserClipboard: ObservableObject {
+        static let shared = BrowserClipboard()
+        @Published var value: PolarTmuxJSONValue?
+        var generation = UUID()
+        var host = ""
+        var cutPaths = Set<String>()
+        func update(_ payload: PolarTmuxJSONValue?, host: String = "", paths: Set<String> = []) {
+            self.host = host
+            cutPaths = paths
+            generation = UUID()
+            value = payload
+        }
+    }
+    private struct FilePrompt: Identifiable {
+        let id = UUID()
+        let action: String
+        let title: String
+        let paths: Set<String>
+        var detail = ""
+        var directory = false
+        var editable: Bool { ["new_folder", "new_file", "rename"].contains(action) }
+    }
+    private var actions: [String] { hosts.first { $0.id == location.target_id }?.actions ?? [] }
+    private var canManage: Bool {
+        !history && !showTransfers && !loading && !editingPath && !searching &&
+        snapshot != nil && transferID == nil && !actions.isEmpty
+    }
+    private var canPaste: Bool { clipboard.value != nil && clipboard.host == location.target_id }
+
+    @ViewBuilder private func fileMenu(_ paths: Set<String>) -> some View {
+        if paths.isEmpty {
+            Button("New Folder…") { prompt("new_folder", "New Folder") }
+            Button("New File…") { prompt("new_file", "New File") }
+        } else {
+            if paths.count == 1 {
+                Button("Rename…") { prompt("rename", "Rename", paths) }
+                Button("Properties") { manage("properties", paths) }
+            }
+            Button("Copy") { manage("copy", paths) }
+            Button("Cut") { manage("cut", paths) }
+            if paths.count > 1 { Button("Copy Paths") { copyPath(paths.sorted().joined(separator: "\n")) } }
+            if actions.contains("trash") {
+                Button("Move to Trash…") { prompt("trash", "Move to Trash?", paths) }
+            }
+        }
+        Button("Paste") { manage("paste") }.disabled(!canPaste)
+            .help(canPaste ? "Paste here" : "Copy or cut on this Host. Use Upload or Download between Hosts.")
+        Button("Select All") { selectAllFiles() }
+        if paths.isEmpty {
+            Button(hidden ? "Hide Hidden Files" : "Show Hidden Files") { hidden.toggle(); browse("filter") }
+            Button("Refresh") { refresh() }
+        }
+    }
+
+    private func selectAllFiles() {
+        selectingAll = true
+        if hasMore { more() }
+        else { tableSelection.wrappedValue = Set(rows.map(\.id)); selectingAll = false }
+    }
+    private func fileKey(_ press: KeyPress) -> KeyPress.Result {
+        guard tableFocused, canManage, filePrompt == nil else { return .ignored }
+        let key = String(press.key.character).lowercased()
+        if press.modifiers == [.command,.shift], key == "n" { prompt("new_folder", "New Folder") }
+        else if press.key.character == Character(UnicodeScalar(NSF2FunctionKey)!), selectedPaths.count == 1 {
+            prompt("rename", "Rename", selectedPaths)
+        } else if press.modifiers == [.option], press.key == .return, selectedPaths.count == 1 {
+            manage("properties",selectedPaths)
+        } else if press.modifiers == .command {
+            switch key {
+            case "a": selectAllFiles()
+            case "i" where selectedPaths.count == 1: manage("properties", selectedPaths)
+            case "c" where !selectedPaths.isEmpty: manage("copy", selectedPaths)
+            case "x" where !selectedPaths.isEmpty: manage("cut", selectedPaths)
+            case "v": manage("paste")
+            case "\u{7f}", "\u{8}":
+                guard actions.contains("trash"), !selectedPaths.isEmpty else { return .ignored }
+                prompt("trash", "Move to Trash?", selectedPaths)
+            default: return .ignored
+            }
+        } else { return .ignored }
+        return .handled
+    }
+
+    private func prompt(_ action: String, _ title: String, _ paths: Set<String> = []) {
+        guard canManage else { return }
+        editName = action == "rename" ? paths.first.map { ($0 as NSString).lastPathComponent } ?? "" : ""
+        filePrompt = FilePrompt(action: action, title: title, paths: paths,
+            detail: action == "trash" ? paths.sorted().joined(separator:"\n") : "")
+    }
+    private func fileDialog(_ p: FilePrompt) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(p.title).font(.headline)
+            Text(location.target_id + " · " + location.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            if p.editable { TextField("Name", text: $editName).focused($nameFocused).onAppear { nameFocused = true } }
+            if !p.detail.isEmpty {
+                ScrollView { Text(p.detail).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                    .frame(maxHeight: 180)
+            }
+            HStack {
+                Spacer()
+                Button(p.action == "properties" ? "Close" : "Cancel") { filePrompt = nil }.keyboardShortcut(.cancelAction)
+                if p.editable {
+                    Button(p.action == "rename" ? "Rename" : "Create") {
+                        manage(p.action, p.paths, name: editName)
+                    }.keyboardShortcut(.defaultAction).disabled(editName.isEmpty || loading)
+                } else if p.action == "paste" {
+                    Button("Skip") { manage("paste", conflict: "skip") }
+                    Button("Keep Both") { manage("paste", conflict: "keep_both") }
+                } else if p.action == "trash" {
+                    Button("Move to Trash", role: .destructive) { manage("trash", p.paths) }
+                } else if p.directory {
+                    Button("Calculate size") { manage("calculate_size", p.paths) }
+                }
+            }
+        }.padding(20).frame(width: 440)
+    }
+    private func manage(_ action: String, _ paths: Set<String> = [], name: String? = nil, conflict: String = "ask") {
+        guard canManage, let snapshot, actions.contains(action) else { return }
+        if action == "paste" && !canPaste { message = "Paste requires the same Host. Use Upload or Download."; return }
+        let prior = filePrompt
+        let tag = clipboard.generation
+        var command: [String: PolarTmuxJSONValue] = [
+            "kind": .string("manage"), "snapshot": .string(snapshot), "location": location.wire,
+            "action": .string(action), "conflict": .string(conflict),
+            "names": .array(paths.sorted().map { .string(($0 as NSString).lastPathComponent) })
+        ]
+        if let name { command["name"] = .string(name) }
+        if action == "paste" { command["clipboard"] = clipboard.value }
+        filePrompt = nil
+        submit(command, failed: { detail in
+            if var p = prior, p.editable { p.detail = detail; filePrompt = p }
+        }) { reply in
+            message = reply.notice
+            if let value = reply.clipboard {
+                clipboard.update(value, host: location.target_id, paths: action == "cut" ? paths : [])
+            } else if let existing = reply.conflict {
+                guard tag == clipboard.generation else { return }
+                filePrompt = FilePrompt(action:"paste", title:"Name already exists", paths:[],
+                    detail:existing + "\nApply this choice to all conflicts in this paste.")
+            } else if let job = reply.job_id {
+                browserJobs[job] = (location,tag)
+                refreshTransfers()
+                message = "Started · see Transfers"
+            } else if action == "properties" {
+                filePrompt = FilePrompt(action: action, title:"Properties", paths:paths, detail:reply.notice ?? "", directory:reply.directory == true)
+                message = nil
+            } else if action == "trash", location.target_id == "local", let files = reply.trash_paths, Set(files) == paths {
+                moveToTrash(files)
+            } else if let reveal = reply.reveal {
+                revealName = reveal
+                refresh()
+            }
+        }
+    }
+
+    private func moveToTrash(_ files: [String]) {
+        let current = generation
+        loading = true
+        task = Task { @MainActor in
+            let result = await Task.detached {
+                var failures = [String]()
+                for file in files {
+                    do { try FileManager.default.trashItem(at: URL(fileURLWithPath:file), resultingItemURL:nil) }
+                    catch { failures.append(file + " · " + error.localizedDescription) }
+                }
+                return failures.joined(separator:"\n")
+            }.value
+            guard generation == current else { return }
+            loading = false
+            refresh()
+            if !result.isEmpty { filePrompt = FilePrompt(action:"error", title:"Move to Trash failed", paths:[], detail:result) }
+        }
+    }
+
+    private func finishBrowserJobs() {
+        for row in transfers where row.dismiss == true {
+            guard let (folder,tag) = browserJobs.removeValue(forKey: row.id) else { continue }
+            if row.clear_cut == true, tag == clipboard.generation { clipboard.update(nil) }
+            if folder.target_id == location.target_id, folder.path == location.path, !history {
+                if !loading && !showTransfers { refresh() }
+                message = row.message
+            }
+        }
+    }
+
     private func copyPath(_ path: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
@@ -609,6 +821,7 @@ public struct FileBrowserPane: View {
 
     private func switchHost(_ id: String) {
         cancelRequest()
+        filePrompt = nil
         closeDirectory()
         rows = []
         selection = nil
@@ -687,6 +900,7 @@ public struct FileBrowserPane: View {
         }
         remoteSelection = nil
         if !order.isEmpty { command["order"] = .string(order) }
+        if action != "more" { selectingAll = false }
         if action == "more" { command["offset"] = .number(Double(rows.count)) }
         submit(command) { reply in accept(reply, append: action == "more") }
     }
@@ -699,7 +913,7 @@ public struct FileBrowserPane: View {
         }
     }
 
-    private func submit(_ value: [String: PolarTmuxJSONValue], transfer: String? = nil, receive: @escaping @MainActor (Reply) -> Void) {
+    private func submit(_ value: [String: PolarTmuxJSONValue], transfer: String? = nil, failed: (@MainActor (String) -> Void)? = nil, receive: @escaping @MainActor (Reply) -> Void) {
         cancelRequest()
         let current = generation
         transferID = transfer
@@ -724,6 +938,8 @@ public struct FileBrowserPane: View {
                 transferID = nil
                 if !editingPath { pathDraft = location.path }
                 message = error.localizedDescription
+                selectingAll = false
+                failed?(error.localizedDescription)
             }
         }
     }
@@ -732,19 +948,25 @@ public struct FileBrowserPane: View {
         let updates: [Row]
         if history {
             acceptFolder(reply)
-            let downloads = (reply.downloads ?? []).map(Row.init)
-            let uploads = reply.uploads ?? []
-            if let order = reply.order, !order.isEmpty {
-                var files = downloads.makeIterator()
-                var receipts = uploads.makeIterator()
-                updates = order.compactMap { cursor in
-                    if cursor.upload == true {
-                        return receipts.next().map { Row($0, date: cursor.date) }
-                    }
-                    return files.next()
+            guard let order = reply.order, let downloads = reply.downloads,
+                  let uploads = reply.uploads, let received = reply.received,
+                  order.count == downloads.count + uploads.count + received.count else {
+                message = "Invalid History page. Refresh to try again."
+                return
+            }
+            var files = downloads.makeIterator()
+            var receipts = uploads.makeIterator()
+            var incoming = received.makeIterator()
+            updates = order.compactMap { cursor in
+                switch cursor.kind {
+                case .received: return incoming.next().map(Row.init)
+                case .upload: return receipts.next().map { Row($0, date: cursor.date) }
+                case .download: return files.next().map(Row.init)
                 }
-            } else {
-                updates = uploads.map { Row($0) } + downloads
+            }
+            guard updates.count == order.count else {
+                message = "Invalid History order. Refresh to try again."
+                return
             }
             historyCursor = reply.next
         } else if let folder = reply.location {
@@ -765,6 +987,7 @@ public struct FileBrowserPane: View {
         if append {
             let seen = Set(rows.map(\.id))
             rows.append(contentsOf: updates.filter { !seen.contains($0.id) })
+            if selectingAll && !history { selectAllFiles() }
         } else {
             rows = updates
             if !history { selectedPaths = Set([reply.selected_path].compactMap { $0 }) }
@@ -1007,6 +1230,7 @@ public struct FileBrowserPane: View {
     private struct Host: Decodable, Identifiable {
         let id: String
         let name: String
+        let actions: [String]?
     }
     private struct Location: Decodable {
         var target_id: String
@@ -1017,10 +1241,11 @@ public struct FileBrowserPane: View {
     private struct HistoryCursor: Decodable {
         let created_unix_ms: Double
         let download_id: String
-        let upload: Bool?
+        enum Kind: String, Decodable { case download, upload, received }
+        let kind: Kind
         var date: Date { Date(timeIntervalSince1970: created_unix_ms / 1000) }
 
-        var wire: PolarTmuxJSONValue { .object(["created_unix_ms": .number(created_unix_ms), "download_id": .string(download_id), "upload": .bool(upload ?? false)]) }
+        var wire: PolarTmuxJSONValue { .object(["created_unix_ms": .number(created_unix_ms), "download_id": .string(download_id), "kind": .string(kind.rawValue)]) }
     }
     private struct SortOption: Decodable, Identifiable {
         let id: String
@@ -1031,6 +1256,11 @@ public struct FileBrowserPane: View {
         let name: String
         let kind: String
         let size: Int64?
+    }
+    private struct Received: Decodable {
+        let attachment_id, device_name, platform, local_path: String
+        let size_bytes: Int64
+        let cursor: HistoryCursor
     }
     private struct Download: Decodable {
         let host_name: String?
@@ -1046,6 +1276,10 @@ public struct FileBrowserPane: View {
         let kind: String?
         let rows: [Transfer]?
         let transfers_enabled: Bool?
+        let clipboard: PolarTmuxJSONValue?
+        let reveal, conflict, job_id: String?
+        let trash_paths: [String]?
+        let directory: Bool?
         let hosts: [Host]?
         let orders: [SortOption]?
         let selected_path: String?
@@ -1062,6 +1296,7 @@ public struct FileBrowserPane: View {
         let download_directory: String?
         let custom_directory: Bool?
         let downloads: [Download]?
+        let received: [Received]?
         let download: Download?
         let order: [HistoryCursor]?
         let next: HistoryCursor?
@@ -1078,6 +1313,7 @@ public struct FileBrowserPane: View {
         let local: String?
         let upload: UploadStatus?
 
+        var received = false
         var origin: String?
         var host = ""
         var title = ""
@@ -1085,6 +1321,7 @@ public struct FileBrowserPane: View {
         var modified: Date?
         var date: Date?
         var icon: String {
+            if received { return "tray.and.arrow.down" }
             if upload != nil { return "arrow.up.doc" }
             if local != nil { return "arrow.down.doc" }
             return kind == "directory" ? "folder" : "doc"
@@ -1106,6 +1343,20 @@ public struct FileBrowserPane: View {
             modified = entry.modified_unix_seconds.map { Date(timeIntervalSince1970: $0) }
             source = Location(target_id: folder.target_id, path: path)
             local = nil
+            upload = nil
+        }
+
+        init(_ receipt: Received) {
+            received = true
+            id = receipt.attachment_id
+            date = receipt.cursor.date
+            name = (receipt.local_path as NSString).lastPathComponent
+            kind = "file"
+            host = receipt.device_name
+            title = receipt.platform == "ios" ? "Received · iOS" : "Received · Android"
+            size = receipt.size_bytes
+            source = Location(target_id: "local", path: receipt.local_path)
+            local = receipt.local_path
             upload = nil
         }
 

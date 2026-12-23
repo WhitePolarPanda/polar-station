@@ -267,7 +267,7 @@ macro_rules! canonical_tmux_execution_path {
 /// Homebrew-aware shell profile.
 pub const TMUX_EXECUTION_PATH: &str = canonical_tmux_execution_path!();
 
-pub const REMOTE_TMUX_PATH_ASSIGNMENT: &str = concat!("PATH=", canonical_tmux_execution_path!(), ":$HOME/.local/bin");
+pub const REMOTE_TMUX_PATH_ASSIGNMENT: &str = concat!("PATH=$HOME/.local/share/tmux/bin:", canonical_tmux_execution_path!(), ":$HOME/.local/bin");
 
 impl TmuxAttachPlan {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
@@ -320,7 +320,7 @@ pub fn is_canonical_tmux_socket_name(value: &str) -> bool {
 pub use polar_ssh::{is_canonical_ssh_destination, is_canonical_ssh_control_socket};
 
 fn is_user_tmux_program(program: &str) -> bool {
-    program == "tmux" || (program.starts_with('/') && program.ends_with("/.local/bin/tmux")
+    program == "tmux" || (program.starts_with('/') && (program.ends_with("/.local/bin/tmux") || program.ends_with("/.local/share/tmux/bin/tmux"))
         && !program.contains("//") && !program.chars().any(char::is_control)
         && !program.split('/').any(|part| matches!(part, "." | "..")))
 }
@@ -344,7 +344,7 @@ fn exact_tmux_attach_session(args: &[String]) -> Option<&str> {
 fn exact_remote_tmux_attach_session(command: &str) -> Option<&str> {
     let words = command.split(' ').collect::<Vec<_>>();
     let command_words = match words.as_slice() {
-        [path_assignment, remaining @ ..] if *path_assignment == REMOTE_TMUX_PATH_ASSIGNMENT || *path_assignment == concat!("PATH=", canonical_tmux_execution_path!()) => {
+        [path_assignment, remaining @ ..] if *path_assignment == REMOTE_TMUX_PATH_ASSIGNMENT || *path_assignment == concat!("PATH=", canonical_tmux_execution_path!(), ":$HOME/.local/bin") || *path_assignment == concat!("PATH=", canonical_tmux_execution_path!()) => {
             remaining
         }
         legacy => legacy,

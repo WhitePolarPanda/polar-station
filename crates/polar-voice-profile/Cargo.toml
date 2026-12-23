@@ -5,6 +5,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+polar-backend-profile.workspace = true
 serde.workspace=true
-url="2"
 anyhow.workspace=true

@@ -13,6 +13,7 @@ pub(super) struct EndpointEvent {
     pub endpoint_id: String,
     pub generation: u64,
     pub event: AppServerEvent,
+    pub callback: Option<polar_inhouse_backend_codex::client::Callback>,
 }
 
 pub(super) struct CodexEndpoint {
@@ -61,12 +62,16 @@ impl CodexEndpoint {
             loop {
                 let event = tokio::select! {
                     _ = &mut cancelled => break,
-                    event = next_event(&mut client) => event.map(|received| received.event),
+                    event = next_event(&mut client) => event,
                 };
                 let event = if transport.as_ref().is_some_and(|f| !f.current()) {
                     None
                 } else {
                     event
+                };
+                let (event, callback) = match event {
+                    Some(received) => (Some(received.event), received.callback),
+                    None => (None, None),
                 };
                 let disconnected = event
                     .as_ref()
@@ -89,6 +94,7 @@ impl CodexEndpoint {
                     send = events.send(EndpointEvent {
                         endpoint_id: endpoint_id.clone(),
                         generation,
+                        callback,
                         event,
                     }) => send,
                 };
@@ -170,7 +176,8 @@ impl Drop for CodexEndpoint {
 pub(super) fn relevant_event(event: &AppServerEvent) -> bool {
     match event {
         AppServerEvent::ServerNotification(n) => match n.as_ref() {
-            ServerNotification::ThreadStarted(_)
+            ServerNotification::ServerRequestResolved(_)
+            | ServerNotification::ThreadStarted(_)
             | ServerNotification::ThreadStatusChanged(_)
             | ServerNotification::ThreadNameUpdated(_)
             | ServerNotification::ThreadClosed(_)

@@ -1,4 +1,6 @@
 //! Shared mobile client operations used by native Station bridges.
+mod recovery;
+pub(super) mod feeds;
 use super::cache::{CatalogQuery, MobileCache, SavedDraft};
 use super::routes::{connect_routes, socket_addresses, ConnectedRoute};
 use super::{MobileConnection, MobileProfile, PendingPairing, TerminalOutput};
@@ -111,6 +113,7 @@ impl Drop for Lease {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    Files,
     Browse,
     Detail,
 }
@@ -126,6 +129,7 @@ pub struct LeaseRequest {
 #[derive(Default)]
 struct Slots {
     identity: Option<(String, uuid::Uuid)>,
+    files: Option<(u64, Weak<Lease>)>,
     browse: Option<(u64, Weak<Lease>)>,
     detail: Option<(u64, Weak<Lease>)>,
 }
@@ -139,6 +143,7 @@ impl Slots {
 }
 
 pub struct ConnectionPool {
+    environment: recovery::Environment,
     cache: Option<Arc<Mutex<MobileCache>>>,
     slots: Mutex<Slots>,
 }
@@ -148,11 +153,14 @@ impl ConnectionPool {
         Self {
             cache: cache.map(|cache| Arc::new(Mutex::new(cache))),
             slots: Mutex::default(),
+            environment: recovery::Environment::default(),
         }
     }
 
     pub fn local(&self) -> Arc<Lease> {
-        Arc::new(Lease(Arc::new(Client::new(self.cache.clone(), None, None))))
+        let mut client = Client::new(self.cache.clone(), None, None);
+        client.environment = self.environment.clone();
+        Arc::new(Lease(Arc::new(client)))
     }
 
     pub fn acquire(&self, request: LeaseRequest) -> Arc<Lease> {
@@ -167,11 +175,13 @@ impl ConnectionPool {
         let mut slots = self.slots.lock().expect("Station pool lock");
         let identity = (request.host, request.offer);
         if slots.identity.as_ref() != Some(&identity) {
+            Slots::release(&mut slots.files);
             Slots::release(&mut slots.browse);
             Slots::release(&mut slots.detail);
             slots.identity = Some(identity.clone());
         }
         let slot = match request.role {
+            Role::Files => &mut slots.files,
             Role::Browse => &mut slots.browse,
             Role::Detail => &mut slots.detail,
         };
@@ -185,6 +195,7 @@ impl ConnectionPool {
         }
         Slots::release(slot);
         let mut client = Client::new(self.cache.clone(), Some(identity), Some(request.role));
+        client.environment = self.environment.clone();
         client.state.get_mut().configured = route;
         let lease = Arc::new(Lease(Arc::new(client)));
         *slot = Some((request.generation, Arc::downgrade(&lease)));
@@ -195,6 +206,7 @@ impl ConnectionPool {
 impl Drop for ConnectionPool {
     fn drop(&mut self) {
         let slots = self.slots.get_mut().expect("Station pool lock");
+        Slots::release(&mut slots.files);
         Slots::release(&mut slots.browse);
         Slots::release(&mut slots.detail);
     }
@@ -221,6 +233,8 @@ pub enum Operation {
     Receipt,
     SavedSnapshot,
     Send,
+    KeyboardPack,
+    QueryAnswer,
     Resize,
     Input,
 }
@@ -269,6 +283,8 @@ impl Operation {
             Self::History => MOBILE_TERMINAL_HISTORY_METHOD,
             Self::Receipt => MOBILE_RECEIPT_METHOD,
             Self::Send => MOBILE_SEND_METHOD,
+            Self::KeyboardPack => MOBILE_KEYBOARD_METHOD,
+            Self::QueryAnswer => polar_station_protocol::mobile_wire::MOBILE_QUERY_ANSWER_METHOD,
             Self::Resize => MOBILE_TERMINAL_RESIZE_METHOD,
             Self::Input => MOBILE_TERMINAL_INPUT_METHOD,
         }
@@ -287,6 +303,7 @@ impl Operation {
             | Self::History
             | Self::Receipt
             | Self::Send
+            | Self::KeyboardPack | Self::QueryAnswer
             | Self::Resize
             | Self::Input => Role::Detail,
         }
@@ -360,7 +377,7 @@ impl Operation {
 
     fn repeatable(self) -> bool {
         match self {
-            Self::SavedSnapshot | Self::Send | Self::Resize | Self::Input | Self::NoticeResume | Self::NoticeSend => false,
+            Self::SavedSnapshot | Self::Send | Self::KeyboardPack | Self::QueryAnswer | Self::Resize | Self::Input | Self::NoticeResume | Self::NoticeSend => false,
             Self::Sessions
             | Self::DesktopTabs
             | Self::Addresses
@@ -385,6 +402,7 @@ enum FeedHead {
     CatalogPage(String),
     Connect(String, uuid::Uuid),
     Page(Operation, String),
+    File(String, std::path::PathBuf),
 }
 
 pub(super) type HeadRead = BoxFuture<'static, Result<Arc<Value>, Arc<anyhow::Error>>>;
@@ -433,6 +451,7 @@ type LiveOutput = Arc<Mutex<Option<Arc<TerminalOutput>>>>;
 pub struct Client {
     reader_storage: Option<Arc<Mutex<MobileCache>>>,
     pairing_host: Option<String>,
+    pub(super) pairing_offer: Option<uuid::Uuid>,
     role: Option<Role>,
     heads: ReadFlights<FeedHead>,
     state: AsyncMutex<State>,
@@ -440,12 +459,15 @@ pub struct Client {
     cancel: watch::Sender<u64>,
     discovered: watch::Sender<Vec<MobileAddressV1>>,
     interactive: watch::Sender<u64>,
+    feed_waiter: watch::Sender<Option<usize>>,
     closed: AtomicBool,
-    reconnect: Mutex<crate::reconnect::ReconnectBackoff>,
+    reconnect: recovery::Reconnect,
+    environment: recovery::Environment,
 }
 
 #[derive(Default)]
 struct State {
+    connected_path: u64,
     history_binding: Option<(MobileSessionLocatorV1, uuid::Uuid)>,
     configured: Option<OpenRequest>,
     reopen: Option<OpenRequest>,
@@ -471,6 +493,18 @@ pub enum DraftIdentity {
 #[derive(Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Call {
+    #[serde(rename = "files.browse")]
+    FileBrowser(polar_station_protocol::mobile_file_wire::MobileFileBrowserV1),
+    #[serde(rename = "files.live")]
+    LiveFile(Box<polar_station_protocol::mobile_file_wire::MobileLiveFileHitV1>),
+    #[serde(rename = "files.reference")]
+    FileReference(Box<polar_station_protocol::mobile_file_wire::MobileFileReferenceV1>),
+    #[serde(rename = "files.history")]
+    FileHistory(polar_station_protocol::mobile_file_wire::MobileFileHistoryV1),
+    #[serde(rename = "files.upload")]
+    FileUpload { path: std::path::PathBuf, platform: polar_station_protocol::mobile_file_wire::MobileFilePlatformV1 },
+    #[serde(rename = "files.open")]
+    FileOpen { source: polar_station_protocol::mobile_file_wire::MobileFileSourceV1, cache_root: std::path::PathBuf },
     #[serde(rename = "pair.scan")]
     PairScan { invitation: String },
     #[serde(rename = "pair.open_qr")]
@@ -627,6 +661,7 @@ impl Client {
         Self {
             reader_storage: storage.clone(),
             pairing_host: expected_pairing.as_ref().map(|(host, _)| host.clone()),
+            pairing_offer: expected_pairing.as_ref().map(|(_, offer)| *offer),
             role,
             heads: Mutex::default(),
             state: AsyncMutex::new(State {
@@ -639,10 +674,10 @@ impl Client {
             cancel: watch::channel(0).0,
             discovered: watch::channel(Vec::new()).0,
             interactive: watch::channel(0).0,
+            feed_waiter: watch::channel(None).0,
             closed: AtomicBool::new(false),
-            reconnect: Mutex::new(crate::reconnect::ReconnectBackoff::new(
-                std::time::Duration::from_secs(1), std::time::Duration::from_secs(16),
-            )),
+            reconnect: recovery::Reconnect::new(role),
+            environment: recovery::Environment::default(),
         }
     }
 
@@ -675,6 +710,7 @@ impl Client {
     pub async fn call(self: &Arc<Self>, input: Call) -> Result<Value> {
         let required = match &input {
             Call::Host { operation, .. } => Some(operation.role()),
+            Call::FileUpload { .. } | Call::FileOpen { .. } | Call::LiveFile(_) | Call::FileReference(_) | Call::FileHistory(_) | Call::FileBrowser(_) => Some(Role::Files),
             Call::SyncCatalog { .. } => Some(Role::Browse),
             Call::TerminalOpen { .. }
             | Call::TerminalNext
@@ -696,6 +732,12 @@ impl Client {
                     route.profile.host.host_node_id.clone(),
                     route.profile.offer_id,
                 )
+            }
+            // A Files lease is scoped to one Host, pairing and generation.
+            // Only concurrent reads share a result. A subsequent open must
+            // validate the current version and authorization again.
+            Call::FileOpen { source, cache_root } if self.role == Some(Role::Files) => {
+                FeedHead::File(serde_json::to_string(source)?, cache_root.clone())
             }
             Call::SyncCatalog { page: None } => FeedHead::Sessions,
             Call::SyncCatalog { page: Some(page) } => FeedHead::CatalogPage(page.clone()),
@@ -737,15 +779,11 @@ impl Client {
             "Station request canceled"
         );
         if let Call::RetryDelay { reset } = input {
-            let mut backoff = self.reconnect.lock().expect("Station reconnect lock");
             if reset {
-                backoff.reset();
+                self.recovered();
                 return Ok(json!(0));
             }
-            use rand_core::RngCore;
-            let milliseconds = backoff.next_delay().as_millis() as u64;
-            let jitter = u64::from(rand_core::OsRng.next_u32()) % (milliseconds / 4 + 1);
-            return Ok(json!(milliseconds - jitter));
+            return Ok(json!(self.retry_delay().as_millis() as u64));
         }
         if let Call::Discovered { address } = input {
             ensure!(address.validate(), "Invalid Station address");
@@ -770,10 +808,6 @@ impl Client {
             Value::Null
         };
         let mut interactive = self.interactive.subscribe();
-        if !waiting_for_output {
-            self.interactive
-                .send_modify(|value| *value = value.wrapping_add(1));
-        }
         let output = self.live_output.lock().expect("Live subscription lock").clone();
         let resize = match &input {
             Call::Host { operation: Operation::Resize, params } => {
@@ -800,8 +834,20 @@ impl Client {
                 },
                 lock = self.state.lock() => lock,
             }
-        } else {
+        } else if waiting_for_output {
             self.state.lock().await
+        } else {
+            // Join the mutex FIFO before waking an idle stream. Otherwise a
+            // rescheduled feed could miss the signal and wait ahead of us.
+            let lock = self.state.lock();
+            tokio::pin!(lock);
+            match futures_util::poll!(&mut lock) {
+                std::task::Poll::Ready(state) => state,
+                std::task::Poll::Pending => {
+                    self.interactive.send_modify(|value| *value = value.wrapping_add(1));
+                    lock.await
+                }
+            }
         };
         if self.closed.load(Ordering::Acquire) || cancel.has_changed().unwrap_or(true) {
             anyhow::bail!("Station request canceled");
@@ -820,7 +866,9 @@ impl Client {
                 state.disconnect();
                 anyhow::bail!("Station request canceled")
             },
-            reply = state.execute(input, self.discovered.subscribe()) => {
+            // Keep the largest request (including SFTP) out of every caller's
+            // future, particularly the nested Reader and feed operations.
+            reply = Box::pin(state.execute(input, self.discovered.subscribe(), self.environment())) => {
                 if let Some((_, revision)) = resize {
                     reply.map(|_| json!({"applied":true,"revision":revision}))
                 } else {
@@ -863,15 +911,33 @@ impl State {
         &mut self,
         input: Call,
         hints: watch::Receiver<Vec<MobileAddressV1>>,
+        environment: &polar_system_events::SystemEvents,
     ) -> Result<Value> {
+        let path = environment.snapshot();
         let terminal_output = matches!(&input, Call::TerminalNext);
+        let watching = terminal_output || matches!(input, Call::ConversationNext);
+        if watching && !path.offline && self.connected_path != path.path_revision {
+            if let Some(connection) = &mut self.connection {
+                if let Err(error) = connection.probe_path().await {
+                    self.connection = None;
+                    anyhow::bail!("transport_lost: {error}");
+                }
+            }
+            self.connected_path = path.path_revision;
+        }
         let network = matches!(
             &input,
             Call::FrozenHistory { .. }
+                | Call::FileBrowser(_) | Call::LiveFile(_) | Call::FileReference(_) | Call::FileHistory(_) | Call::FileUpload { .. } | Call::FileOpen { .. }
                 | Call::Host { .. }
                 | Call::SyncCatalog { .. }
                 | Call::TerminalOpen { .. }
         );
+        let opening = matches!(input, Call::Open(_)) || (network && self.connection.as_ref().is_none_or(|connection| connection.unusable));
+        if opening {
+            ensure!(!path.suspended && !path.offline, "transport_lost: waiting for network");
+            self.connected_path = path.path_revision;
+        }
         if network && self.connection.as_ref().is_none_or(|connection| connection.unusable) {
             if let Some(route) = self.configured.clone().or_else(|| self.reopen.clone()) {
                 self.call(Call::Open(route), hints.clone()).await?;
@@ -889,7 +955,10 @@ impl State {
         }
         if network && result.as_ref().is_err_and(lost_transport) {
             self.connection = None;
+            let path = environment.snapshot();
+            if path.offline || path.suspended { anyhow::bail!("transport_lost: waiting for network"); }
             if let (Some(read), Some(route)) = (retry, self.reopen.take()) {
+                self.connected_path = path.path_revision;
                 if let Err(error) = self.call(Call::Open(route), hints.clone()).await {
                     if error.to_string().starts_with("grant_revoked")
                         || error.to_string().starts_with("mobile_version_mismatch")
@@ -945,6 +1014,53 @@ impl State {
         hints: watch::Receiver<Vec<MobileAddressV1>>,
     ) -> Result<Value> {
         match input {
+            Call::LiveFile(request) => {
+                let mut connection = self.connection.take().context("Files connection unavailable")?;
+                connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_LIVE_METHOD, serde_json::to_value(request)?).await
+            }
+            Call::FileReference(request) => {
+                let mut connection = self.connection.take().context("Files connection unavailable")?;
+                connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_REFERENCE_METHOD, serde_json::to_value(request)?).await
+            }
+            Call::FileBrowser(request) => {
+                let mut connection = self.connection.take().context("Files connection unavailable")?;
+                connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_BROWSER_METHOD, serde_json::to_value(request)?).await
+            }
+            Call::FileHistory(request) => {
+                let mut connection = self.connection.take().context("Files connection unavailable")?;
+                let mut page = connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_HISTORY_METHOD, serde_json::to_value(&request)?).await?;
+                if let Some(storage) = &self.storage {
+                    let host = self.host_id.as_deref().context("Files Host unavailable")?;
+                    let offer = self.activated.as_ref().context("Files pairing unavailable")?.0;
+                    let cache = storage.lock().expect("Station cache lock");
+                    if let Some(id) = request.receipt_id.filter(|_| page["receipt_name"].is_string()) {
+                        cache.confirm_upload(host, offer, &id)?;
+                    }
+                    page["pending_uploads"] = Value::Array(cache.pending_uploads(host, offer)?);
+                }
+                Ok(page)
+            }
+            Call::FileUpload { path, platform } => {
+                let connection = self.connection.take().context("Files connection unavailable")?;
+                let host = self.host_id.as_deref().context("Files Host unavailable")?;
+                let offer = self.activated.as_ref().context("Files pairing unavailable")?.0;
+                let ready = super::files::upload_on(connection, &path, platform, |receipt| {
+                    if let Some(storage) = &self.storage {
+                        storage.lock().expect("Station cache lock")
+                            .remember_upload(host, offer, &receipt.id, &receipt.name)?;
+                    }
+                    Ok(())
+                }).await?;
+                if let Some(storage) = &self.storage {
+                    storage.lock().expect("Station cache lock").confirm_upload(host, offer, &ready.id)?;
+                }
+                Ok(serde_json::to_value(ready)?)
+            }
+            Call::FileOpen { source, cache_root } => {
+                let connection = self.connection.take().context("Files connection unavailable")?;
+                let offer = self.activated.as_ref().context("Files pairing unavailable")?.0;
+                Ok(serde_json::to_value(super::files::open_on(connection, offer, source, &cache_root).await?)?)
+            }
             Call::PairScan { invitation } => {
                 let invitation = Zeroizing::new(invitation);
                 self.pending = None;
@@ -1356,7 +1472,9 @@ impl State {
                 if matches!(operation, Operation::NoticeConversation | Operation::Inbox) {
                     if let Some(fields) = wire.as_object_mut() { fields.remove("group"); }
                 }
+                let subscribing = operation == Operation::KeyboardPack && wire["action"] == "watch";
                 let mut reply = conn.call(method, wire).await;
+                if subscribing && reply.is_ok() { conn.keyboard_subscribed = true; }
                 if let Ok(open) = &mut reply {
                     if operation == Operation::OpenSession
                         && params["screen"].is_object()
@@ -1424,6 +1542,7 @@ impl State {
                         if value["unchanged"] == true {
                             let mut head = cached_head
                                 .context("The cached conversation page is unavailable")?;
+                            head["queries"] = value["queries"].clone();
                             head["activity"] = value["activity"].clone();
                             head["can_reply"] = value["can_reply"].clone();
                             return Ok(head);
@@ -1435,12 +1554,14 @@ impl State {
                             cached_head.as_ref(),
                         )
                         .context("Invalid conversation page reference")?;
+                        let queries = page.as_object_mut().and_then(|o| o.remove("queries"));
                         cache.write_conversation_scope(
                             host, conversation_scope.as_ref().unwrap(),
                             before,
                             params["turn_id"].as_str(),
                             &page,
                         )?;
+                        if let Some(queries) = queries { page["queries"] = queries; }
                         return Ok(page);
                     }
                     (Ok(value), Some(cache), Some(host)) if method == MOBILE_ADDRESSES_METHOD => {

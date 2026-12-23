@@ -30,13 +30,14 @@ import AppKit
     public let providerTestResult: String?
     public let codexNotifyStatus: CodexNotifyConfigStateV1?
     public let reload: () -> Void
-    public let updateAppearance: (AppearanceSettingsV1) -> Void
+    public let updateAppearance: (AppearancePatchV1) -> Void
     public let updateAttention: (AttentionSettingsV1) -> Void
     public let updateMonitoring: (MonitoringSettingsV1) -> Void
     public let updateSessionSummary: (SessionSummarySettingsV1) -> Void
     public let testSessionSummary: (SessionSummarySettingsV1) -> Void
     public let inspectCodexNotify: () -> Void
     public let openConnections: () -> Void
+    private let openAI: () -> Void
     public let openResources: () -> Void
     public let dismiss: @MainActor () -> Void
 
@@ -64,13 +65,13 @@ import AppKit
     public init(
         projection: SettingsProjectionV1?, isLoading: Bool, errorMessage: String?,
         providerTestResult: String?, codexNotifyStatus: CodexNotifyConfigStateV1?, reload: @escaping () -> Void,
-        updateAppearance: @escaping (AppearanceSettingsV1) -> Void,
+        updateAppearance: @escaping (AppearancePatchV1) -> Void,
         updateAttention: @escaping (AttentionSettingsV1) -> Void,
         updateMonitoring: @escaping (MonitoringSettingsV1) -> Void,
         updateSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         testSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         inspectCodexNotify: @escaping () -> Void,
-        openConnections: @escaping () -> Void, openResources: @escaping () -> Void,
+        openConnections: @escaping () -> Void, openAI: @escaping () -> Void = {}, openResources: @escaping () -> Void,
         openConnectors: @escaping () -> Void = {},
         dismiss: @escaping @MainActor () -> Void,
         messagesSettings: ImessageSenderSettingsV1? = nil,
@@ -115,6 +116,7 @@ import AppKit
         self.updateMonitoring = updateMonitoring
         self.updateSessionSummary = updateSessionSummary; self.testSessionSummary = testSessionSummary
         self.inspectCodexNotify = inspectCodexNotify
+        self.openAI = openAI
         self.openConnections = openConnections; self.openResources = openResources
         self.dismiss = dismiss;self.openConnectors=openConnectors
         self.messagesSettings = messagesSettings; self.messagesStatus = messagesStatus
@@ -181,7 +183,10 @@ import AppKit
         case .voice:
             VoiceSettingsView(platform: voicePlatform, openSetup:openSetup,promptEditor:promptEditor,formBuffer:voiceFormBuffer)
         case .appearance:
-            Section("Theme") { StationThemePicker(projection: projection, save: updateAppearance) }
+            Section("Theme") {
+                StationThemePicker(projection: projection) { updateAppearance(.theme($0)) }
+                    .disabled(isLoading)
+            }
             Section("Monitor views") {
                 Text("Layout, Inbox and Settings share one width. Sessions adds a column only on Layout.")
                     .foregroundStyle(.secondary)
@@ -193,27 +198,20 @@ import AppKit
             Section("Control Center width") {
                 TextField("Adaptive, or 200–390", text: $widthText)
                 HStack {
-                    Button("Use Adaptive Width") {
-                        appearance.layoutMapWidth = nil
-                        appearance.inboxWidth = nil
-                        appearance.interfaceTextScalePercent = UInt16(interfaceTextScale)
-                        updateAppearance(appearance)
-                    }
+                    Button("Use Adaptive Width") { updateAppearance(.layoutMapWidth(nil)) }.disabled(isLoading)
                     Button("Save Appearance") {
-                        appearance.layoutMapWidth = UInt16(widthText)
-                        appearance.inboxWidth = nil
-                        appearance.interfaceTextScalePercent = UInt16(interfaceTextScale)
-                        updateAppearance(appearance)
+                        updateAppearance(.controls(width: UInt16(widthText), scale: UInt16(interfaceTextScale),
+                                                   delivery: appearance.terminalDeliveryMode))
                     }
                     .disabled(
-                        UInt16(widthText).map { !(200...390).contains($0) } ?? !widthText.isEmpty
+                        isLoading || (UInt16(widthText).map { !(200...390).contains($0) } ?? !widthText.isEmpty)
                     )
                 }
             }
             Section("Chat memory — in memory only") {
                 TextField("Messages and index (MiB)", value: $appearance.lgpCache.messageMiB, format: .number)
                 TextField("Rendered content (MiB)", value: $appearance.lgpCache.presentationMiB, format: .number)
-                Button("Save Chat Memory") { updateAppearance(appearance) }
+                Button("Save Chat Memory") { updateAppearance(.lgpCache(appearance.lgpCache)) }.disabled(isLoading)
             }
             Section("Application text size") {
                 Slider(value: $interfaceTextScale, in: 80...200, step: 10)
@@ -239,8 +237,8 @@ import AppKit
             }
             }
             if selectedPage == .intelligence || selectedPage == .summaries { Section("Automatic summaries") {
-                Toggle("Use Codex app-server summaries", isOn: $summary.enabled)
-                TextField("Model (Auto when empty)", text: Binding(get: { summary.model ?? "" }, set: { summary.model = $0.isEmpty ? nil : $0 }))
+                Toggle("Use Adam summaries", isOn: $summary.enabled)
+                AIServiceSettingsView(purpose:"summary", summary:$summary.model, manage:openAI)
                 Stepper("Timeout: \(summary.timeoutMilliseconds / 1000) seconds", value: $summary.timeoutMilliseconds, in: 1_000...60_000, step: 1_000)
                 HStack { Button("Test Provider") { testSessionSummary(summary) }.disabled(!summary.enabled); Button("Save") { updateSessionSummary(summary) } }
                 if let providerTestResult { Text(providerTestResult).foregroundStyle(.green) }

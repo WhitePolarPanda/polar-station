@@ -52,6 +52,10 @@ impl ControlCenterService {
                 SessionEditorRequestV1::PrepareHardwareKey { key } | SessionEditorRequestV1::ReadCreatedHardwareKey { key } => private_kind(key),
                 SessionEditorRequestV1::PrepareDeviceKey { tpm_key } => tpm_key.as_ref().is_some_and(private_kind),
                 SessionEditorRequestV1::SaveFidoHandle { .. } | SessionEditorRequestV1::RestoreFidoHandle => true,
+                SessionEditorRequestV1::BeginSshStartup {}
+                | SessionEditorRequestV1::ListHardwareKeyTypes { source: polar_ssh::HardwareKeySource::Piv }
+                | SessionEditorRequestV1::LockPivCard { .. }
+                | SessionEditorRequestV1::ListSshKeys { source: polar_ssh::AgentSource::Piv, .. } => true,
                 SessionEditorRequestV1::ReleaseSshKey { identity } => private(identity),
                 SessionEditorRequestV1::DiscoverSshHostKey { route_profile, .. } => private_jump(route_profile),
                 SessionEditorRequestV1::ProbeSshDestination { identity, route_profile, .. }
@@ -71,7 +75,8 @@ impl ControlCenterService {
                     ConnectionChangeV1::RemoveMachine { id } => saved(id),
                     _ => false,
                 },
-                ControlCenterIntentV1::SetSshTarget { target_id, .. } => saved(target_id),
+                ControlCenterIntentV1::CheckConnection { target_id, polar: false }
+                | ControlCenterIntentV1::SetSshTarget { target_id, .. } => saved(target_id),
                 _ => false,
             },
             _ => false,
@@ -125,7 +130,9 @@ impl ControlCenterService {
     async fn hardware_key_setup(key: Option<&polar_ssh::HardwareKeyRequest>) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(key) = key.filter(|key| key.kind.source().agent_source().requires_station_ssh()) {
-            let key = if key.kind.source() == polar_ssh::HardwareKeySource::PasswordFido2 {
+            let key = if key.kind.source() == polar_ssh::HardwareKeySource::Piv {
+                polar_ssh::create_piv_key(key.clone()).await
+            } else if key.kind.source() == polar_ssh::HardwareKeySource::PasswordFido2 {
                 polar_ssh::create_password_fido_key(key.clone()).await
             } else if key.kind.source() == polar_ssh::HardwareKeySource::PrivateFido2 {
                 polar_ssh::create_private_fido_key(key.clone(), false).await
@@ -154,7 +161,8 @@ impl ControlCenterService {
     async fn check_ssh_draft(
         &self,
         machine: MachineConnectionV1,
-    ) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
+        saving: bool,
+    ) -> Result<(SessionEditorResultV1, Option<polar_ssh::SshConnectionManager>), ControlCenterErrorV1> {
         let profile = machine.route_profile.as_ref().map(crate::target_registry::route_profile_from_protocol)
             .transpose().map_err(|_| control_error("ssh_route_invalid", "Invalid SSH route."))?;
         let identity = machine.identity.as_ref();
@@ -165,12 +173,18 @@ impl ControlCenterService {
         let previous_host_identity = self.targets.saved_ssh_host_identity(&machine.id);
         let deadline = SessionEditorRequestV1::ssh_probe_timeout(identity.map(|k| k.source),
             profile.as_ref().is_some_and(|p| p.uses_jump_hosts()));
+        let mut save_grant = None;
         let checked = tokio::time::timeout(deadline, async {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let ssh = if let Some(key) = identity.filter(|key| key.source == polar_ssh::AgentSource::PasswordFido2) {
+            let ssh = if let Some(key) = identity.filter(|key| matches!(key.source, polar_ssh::AgentSource::PasswordFido2 | polar_ssh::AgentSource::Piv)) {
                 let pin = profile.as_ref().and_then(|profile| profile.managed_host_key())
                     .ok_or_else(|| control_error("ssh_private_binding_missing", "Confirm the server fingerprint first."))?;
-                let probe = ssh.password_fido_probe(key.clone(), &machine.destination, pin).await
+                let probe = if key.source == polar_ssh::AgentSource::Piv {
+                    ssh.piv_probe(key, &machine.destination, pin, saving.then_some(machine.id.as_str())).await
+                        .inspect(|probe| { if saving { save_grant = Some(probe.clone()); } })
+                } else {
+                    ssh.password_fido_probe(key.clone(), &machine.destination, pin).await
+                }
                     .map_err(|error| control_error("ssh_key_unlock", error.to_string()))?;
                 crate::ssh_connection_manager::SshConnectionManager::from_shared(probe)
             } else if let Some(key) = identity.filter(|key| key.source.requires_station_ssh()) {
@@ -189,7 +203,7 @@ impl ControlCenterService {
             {
                 change.expected.clone_from(expected);
             }
-            return Ok(SessionEditorResultV1::SshHostKeyChanged { change });
+            return Ok((SessionEditorResultV1::SshHostKeyChanged { change }, None));
         }
         if let Some(receipt) = &receipt {
             if let Some(pane) = receipt.pending(store).map_err(receipt_error)? {
@@ -205,10 +219,10 @@ impl ControlCenterService {
             error.setup_failure().map_or("ssh_unavailable", polar_ssh::SetupProbeFailure::code),
             error.to_string().chars().take(2000).collect::<String>()
         ))?;
-        Ok(SessionEditorResultV1::SshDestinationVerified {
+        Ok((SessionEditorResultV1::SshDestinationVerified {
             connected_address: host.address.clone(), used_key_fingerprint,
             host_identity: Some(Box::new(host)), previous_host_identity: previous_host_identity.map(Box::new), machine, apply_state: None,
-        })
+        }, save_grant))
     }
 
     
@@ -238,6 +252,9 @@ impl ControlCenterService {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if matches!(key.kind.source(), polar_ssh::HardwareKeySource::PrivateFido2 | polar_ssh::HardwareKeySource::PasswordFido2) {
                     return Err(control_error("ssh_key_setup", "Select the created FIDO2 identity in Choose key."));
+                }
+                if key.kind.source() == polar_ssh::HardwareKeySource::Piv {
+                    return Err(control_error("ssh_key_setup", "Select the created PIV identity in Choose key."));
                 }
                 if key.kind == polar_ssh::HardwareKeyType::StationPrivateP384 {
                     let keys = polar_ssh::list_keys("", polar_ssh::AgentSource::StationPrivate).await
@@ -286,46 +303,36 @@ impl ControlCenterService {
             SessionEditorRequestV1::SaveFidoHandle { .. } | SessionEditorRequestV1::RestoreFidoHandle =>
                 Err(control_error("ssh_provider_external","FIDO2 handle transfer is unavailable on this Host.")),
             SessionEditorRequestV1::ListSshKeys { destination, source } => {
-                let keys = polar_ssh::list_keys(&destination,source).await.map_err(|_|control_error("ssh_agent_unavailable","Cannot read the selected SSH agent on this device."))?;
+                let keys = self.ssh_connections.available_keys(&destination, source).await.map_err(|error| {
+                    if source == polar_ssh::AgentSource::Piv {
+                        control_error("ssh_card_unavailable", error.to_string())
+                    } else {
+                        control_error("ssh_agent_unavailable","Cannot read the selected SSH agent on this device.")
+                    }
+                })?;
                 Ok(SessionEditorResultV1::SshKeys { keys })
             }
+            SessionEditorRequestV1::BeginSshStartup {} => {
+                self.key_authorization.start(&self.targets, &self.ssh_connections, &self.state_events);
+                Ok(SessionEditorResultV1::SshStartupNoted)
+            }
+            SessionEditorRequestV1::LockPivCard { identity } => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    self.ssh_connections.lock_piv(&identity).await
+                        .map_err(|error| control_error("ssh_card_release", error.to_string()))?;
+                    self.state_events.publish(ApplicationStateApiV1::ControlCenterV1);
+                    Ok(SessionEditorResultV1::SshCardLocked)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = identity;
+                    Err(control_error("ssh_provider_external", "PIV is unavailable on this Host."))
+                }
+            }
             SessionEditorRequestV1::ReleaseSshKey { identity } => {
-                if !self.targets.ssh_targets().iter().any(|host| host.identity.as_ref() == Some(&identity)) {
-                    return Err(control_error("ssh_key_changed", "No configured host uses this key. Refresh Hosts."));
-                }
-                if identity.source == polar_ssh::AgentSource::PasswordFido2 {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    {
-                        let approved = self.targets.ssh_targets().into_iter()
-                            .filter(|host| host.identity.as_ref() == Some(&identity))
-                            .filter_map(|host| Some((host.target_id, polar_ssh::PrivateKeyBinding {
-                                identity: identity.clone(),
-                                user: polar_ssh::destination_parts(&host.destination).0.into(),
-                                server_fingerprint: host.route_profile.as_ref()?.managed_host_key()?.to_owned(),
-                            }))).collect();
-                        self.ssh_connections.release_password_fido(identity.clone(), approved).await
-                            .map_err(|e| control_error("ssh_key_unlock", e.to_string()))?;
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    return Err(control_error("ssh_key_unlock", "FIDO2 is unavailable on this platform."));
-                } else if identity.source.requires_station_ssh() {
-                    self.ssh_connections.unlock_private_key(&identity).await
-                        .map_err(|error| control_error("ssh_key_unlock", error.to_string()))?;
-                } else {
-                    self.ssh_connections.release_key(&identity);
-                }
-                let mut failures = Vec::new();
-                // The user may have edited a host while Touch ID was open.
-                for host in self.targets.requested_hosts_for_key(&identity) {
-                    if let Err(error) = host.ensure_supervisor(&self.ssh_connections) {
-                        failures.push(error.to_string());
-                    }
-                }
-                if failures.is_empty() {
-                    Ok(SessionEditorResultV1::SshKeyReleased)
-                } else {
-                    Err(control_error("ssh_start_failed", failures.join("\n")))
-                }
+                self.key_authorization.release(&self.targets, &self.ssh_connections, identity).await?;
+                Ok(SessionEditorResultV1::SshKeyReleased)
             }
             SessionEditorRequestV1::ListTpmKeyTypes => {
                 let kinds = Self::hardware_key_types(polar_ssh::HardwareKeySource::Tpm).await?;
@@ -418,7 +425,7 @@ impl ControlCenterService {
                     display_name: destination.clone(),
                     identity, destination, route_profile, clear_identity: false, clear_address_list: false, auto_connect: None,
                 };
-                self.check_ssh_draft(machine).await
+                self.check_ssh_draft(machine, false).await.map(|(reply, _)| reply)
             }
             SessionEditorRequestV1::ApplySshHost { machine, expected_revision, confirmation } => {
                 let before = self.targets.connections();
@@ -437,7 +444,7 @@ impl ControlCenterService {
                         return Err(control_error("ssh_key_changed", "Review the changed server fingerprint in Edit SSH."));
                     }
                 }
-                let mut result = self.check_ssh_draft(machine).await?;
+                let (mut result, save_grant) = self.check_ssh_draft(machine, true).await?;
                 if let SessionEditorResultV1::SshDestinationVerified {
                     machine, host_identity: Some(host), previous_host_identity, apply_state, ..
                 } = &mut result {
@@ -449,6 +456,18 @@ impl ControlCenterService {
                     } else {
                         self.save_connection(expected_revision, ConnectionChangeV1::SaveMachine { machine: machine.clone() },
                             before, Some((**host).clone())).await?;
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        if let Some(key) = machine.identity.as_ref().filter(|_| save_grant.is_some_and(|probe| probe.retain_saved_piv()))
+                        {
+                            for target in self.targets.requested_hosts_for_key(key) {
+                                if target.target_id == machine.id {
+                                    if let Err(error) = target.ensure_supervisor(&self.ssh_connections) {
+                                        tracing::warn!(%error, "PIV host saved, connection pending");
+                                    }
+                                }
+                            }
+                            self.state_events.publish(ApplicationStateApiV1::ControlCenterV1);
+                        }
                         SshApplyStateV1::Saved
                     });
                 }
@@ -482,6 +501,7 @@ impl ControlCenterService {
                 };
                 #[cfg(not(feature="codex-control"))]
                 if codex {return Err(control_error("codex_unsupported","This Host does not support Codex."))}
+                if tmux { self.tmux_checks.invalidate(&execution_target_id).await; }
                 let script = super::super::target_tools::prepared_script(
                     &client, lease.as_ref().map(|lease| (&self.ssh_connections, lease)),
                     tmux, codex, codex_service, claude, claude_login,
@@ -754,6 +774,21 @@ impl ControlCenterService {
         }
     }
 
+    /// This event observer must never initiate SSH authentication or tool installation.
+    pub(crate) async fn observe_tmux(&self,id:&str) {
+        let Some(target)=self.targets.get(id) else {return;};
+        let lease=target.connected_file_lease(&self.ssh_connections).await;
+        let client=match &lease {
+            Some(lease)=>match target.client_for_lease(&self.ssh_connections,lease.clone()){
+                Ok(client)=>client,
+                Err(_)=>return,
+            },
+            None if target.descriptor().id.is_local()=>target.configured_client().clone(),
+            None=>return,
+        };
+        self.tmux_checks.inspect(&client,id,target.configuration_revision(),lease.as_ref(),true,false).await;
+    }
+
     async fn editor_tool_facts(&self, id: &str, diagnostic: bool) -> Vec<polar_station_protocol::SessionTargetToolsV1> {
         #[cfg(feature = "codex-control")]
         let enabled = self.codex.get().is_some();
@@ -777,11 +812,13 @@ impl ControlCenterService {
                 let client=if let Some(lease)=&lease {
                     target.client_for_lease(&self.ssh_connections, lease.clone()).ok()?
                 } else { target.configured_client().clone() };
-                let facts=super::super::target_tools::inspect(&client,&id,enabled,diagnostic).await;
+                let facts=super::super::target_tools::inspect(&client,&id,enabled,diagnostic,
+                    &self.tmux_checks,target.configuration_revision(),lease.as_ref()).await;
+                if self.targets.get(&id)?.configuration_revision()!=target.configuration_revision(){return None;}
                 if let Some(lease)=&lease{self.ssh_connections.validate(lease).await.ok()?;}
                 Some(facts)
             }).await.ok().flatten();
-            result.unwrap_or(polar_station_protocol::SessionTargetToolsV1{native_setup:true,execution_target_id:id,tmux:polar_station_protocol::SessionToolStateV1::Unavailable,codex:polar_station_protocol::SessionToolStateV1::Unavailable,codex_control_enabled:enabled,default_local_codex_endpoint:None,claude:Some(polar_station_protocol::SessionToolStateV1::Unavailable), setup_checks: None})
+            result.unwrap_or(polar_station_protocol::SessionTargetToolsV1{tmux_setup:None,native_setup:true,execution_target_id:id,tmux:polar_station_protocol::SessionToolStateV1::Unavailable,codex:polar_station_protocol::SessionToolStateV1::Unavailable,codex_control_enabled:enabled,default_local_codex_endpoint:None,claude:Some(polar_station_protocol::SessionToolStateV1::Unavailable), setup_checks: None})
         };
         let inspect_required = async {
             let local = crate::target_registry::LOCAL_TARGET_ID;

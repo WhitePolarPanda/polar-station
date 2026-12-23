@@ -85,6 +85,10 @@ pub struct SessionProjectionV1 {
     pub key: SessionKeyV1,
     pub display_name: String,
     pub lifecycle: SessionLifecycleV1,
+    /// The Host verified completion of this managed Codex execution.
+    /// Only local presentation removal is permitted, never Session End.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_codex_panes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_generation: Option<SshTransportGenerationV1>,
     pub revision: u64,
@@ -95,6 +99,12 @@ pub struct SessionProjectionV1 {
 impl SessionProjectionV1 {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         self.key.validate()?;
+        if self.close_codex_panes
+            && (!matches!(self.lifecycle, SessionLifecycleV1::Ended | SessionLifecycleV1::Unavailable)
+                || !self.key.tmux_session_id.starts_with("station-session-"))
+        {
+            return Err(ProtocolValidationError::InvalidIdentifier("managed Codex exit"));
+        }
         validate_display_label(&self.display_name, "Session display name")?;
         require_positive(self.revision, "Session revision")?;
         if let Some(generation) = &self.transport_generation {
@@ -276,6 +286,9 @@ pub enum TerminalConsumerLifecycleV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalConsumerStatusV1 {
+    /// Verified managed Codex TUI on a writable attachment. Ignore until Ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_tui: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Box<TerminalRecoveryViewV1>>,
     pub consumer_id: String,

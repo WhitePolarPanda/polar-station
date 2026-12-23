@@ -1,11 +1,6 @@
 //! Read-only local Station backend facts, obtained without a desktop lease.
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StationBackendCompositionV1 {
-    Compact,
-    Full,
-}
+pub use polar_station_settings::StationBackendCompositionV1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StationBackendAdmissionV1 {

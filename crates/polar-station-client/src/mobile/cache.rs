@@ -84,6 +84,7 @@ impl MobileCache {
                  value TEXT NOT NULL, read_at INTEGER NOT NULL,
                  PRIMARY KEY(host, locator)
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS feed_owner (host TEXT PRIMARY KEY, offer TEXT NOT NULL, revision INTEGER) STRICT;
              CREATE TABLE IF NOT EXISTS sync_cursor (
                  host TEXT PRIMARY KEY, label TEXT NOT NULL, cursor TEXT,
                  updated_at_ms INTEGER NOT NULL
@@ -120,6 +121,10 @@ impl MobileCache {
              ) STRICT;
              CREATE TABLE IF NOT EXISTS host_connected_lan (
                  host TEXT PRIMARY KEY, value TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS pending_upload (
+                 host TEXT NOT NULL, offer TEXT NOT NULL, receipt TEXT NOT NULL,
+                 name TEXT NOT NULL, PRIMARY KEY(host, offer, receipt)
              ) STRICT;
              CREATE TABLE IF NOT EXISTS host_alias (
                  host TEXT PRIMARY KEY, name TEXT NOT NULL
@@ -443,7 +448,10 @@ impl MobileCache {
         for item in &page.items {
             ensure!(item.id.split_once('/').is_some_and(|(owner, id)| owner == host && !id.is_empty()),
                 "Invalid Station notification ID");
-            ensure!(item.locator.as_ref().is_none_or(|locator| locator.host_node_id == host && locator.validate().is_ok()),
+            let target = polar_station_protocol::ExecutionTarget::new(item.execution_target_id.clone())
+                .map_err(|_| anyhow::anyhow!("Invalid Station notification target"))?;
+            ensure!(item.locator.as_ref().is_none_or(|locator| locator.host_node_id == host
+                && locator.session_key.execution_target == target && locator.validate().is_ok()),
                 "Invalid Station notification destination");
         }
         let Some(cursor) = page.cursor else {
@@ -560,7 +568,34 @@ impl MobileCache {
         Ok(())
     }
 
+    pub(super) fn remember_upload(&self, host: &str, offer: uuid::Uuid, receipt: &str, name: &str) -> Result<()> {
+        self.durable.execute(
+            "INSERT INTO pending_upload (host,offer,receipt,name) VALUES (?1,?2,?3,?4)",
+            params![host, offer.to_string(), receipt, name],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn confirm_upload(&self, host: &str, offer: uuid::Uuid, receipt: &str) -> Result<()> {
+        self.durable.execute(
+            "DELETE FROM pending_upload WHERE host=?1 AND offer=?2 AND receipt=?3",
+            params![host, offer.to_string(), receipt],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn pending_uploads(&self, host: &str, offer: uuid::Uuid) -> Result<Vec<Value>> {
+        let mut query = self.durable.prepare(
+            "SELECT receipt,name FROM pending_upload WHERE host=?1 AND offer=?2 ORDER BY receipt DESC"
+        )?;
+        let rows = query.query_map(params![host, offer.to_string()], |row| {
+            Ok(serde_json::json!({"id":row.get::<_,String>(0)?, "name":row.get::<_,String>(1)?}))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn purge_host(&mut self, host: &str) -> Result<()> {
+        self.durable.execute("DELETE FROM pending_upload WHERE host=?1", [host])?;
         self.terminal.purge(host)?;
         let transaction = self.cache.transaction()?;
         transaction.execute("DELETE FROM session_summary WHERE host=?1", [host])?;
@@ -571,6 +606,7 @@ impl MobileCache {
         transaction.execute("DELETE FROM notice_content WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM browse_page WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM sync_cursor WHERE host=?1", [host])?;
+        transaction.execute("DELETE FROM feed_owner WHERE host=?1", [host])?;
         transaction.commit()?;
         Ok(())
     }
@@ -785,3 +821,28 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+
+impl MobileCache {
+    /// Keep drafts and receipts independent of disposable list projections.
+    pub(super) fn bind_feeds(&mut self, host:&str, offer:&str, revision:Option<u64>) -> Result<()> {
+        let revision = revision.map(i64::try_from).transpose()?;
+        let saved:Option<(String,Option<i64>)> = self.cache.query_row(
+            "SELECT offer,revision FROM feed_owner WHERE host=?1", [host],
+            |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((id,rev))=&saved {
+            if id==offer && (revision.is_none() || revision==*rev) { return Ok(()); }
+        }
+        let tx=self.cache.transaction()?;
+        if saved.is_none_or(|(id,rev)|id!=offer || rev.is_some()) {
+            tx.execute("DELETE FROM session_summary WHERE host=?1",[host])?;
+            tx.execute("DELETE FROM sync_cursor WHERE host=?1",[host])?;
+            tx.execute("DELETE FROM inbox_notice WHERE host=?1",[host])?;
+            tx.execute("DELETE FROM browse_page WHERE host=?1",[host])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO feed_owner VALUES (?1,?2,?3)",params![host,offer,revision])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+

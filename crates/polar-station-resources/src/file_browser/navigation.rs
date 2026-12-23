@@ -190,7 +190,7 @@ impl Browse {
         let more = entries.len() > limit;
         entries.truncate(limit);
         let selected_path = restored
-            .and_then(|row| self.location.child(&row.name).ok())
+            .and_then(|row| self.location.browser_child(&row.name).ok())
             .map(|loc| loc.path);
         if restored.is_none() {
             if let Some(current) = &mut self.trail.current {
@@ -201,7 +201,7 @@ impl Browse {
             Some(format!(
                 "Could not locate {}",
                 self.location
-                    .child(name)
+                    .browser_child(name)
                     .map(|l| l.path)
                     .unwrap_or_default()
             ))

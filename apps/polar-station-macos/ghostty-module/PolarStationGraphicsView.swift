@@ -3,6 +3,21 @@ import AppKit
 import MetalKit
 import CoreVideo
 
+/// Diagnostic events only. Match the temporary layer key in IOSurfaceLayer.
+@MainActor
+enum PolarStationRenderTrace {
+    static let enabled = ProcessInfo.processInfo.environment["POLAR_STATION_RENDER_TRACE"] == "1"
+
+    static func record(_ event: StaticString, window: @autoclosure () -> NSWindow? = nil,
+                       view: NSView? = nil) {
+        guard enabled else { return }
+        let key = view?.layer.map { (UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque()) >> 4) & 0xffffff }
+        let number = window()?.windowNumber ?? view?.window?.windowNumber ?? -1
+        NSLog("PS_RENDER %@ window=%ld layer=%@", String(describing: event), number,
+              key.map { String($0, radix: 16) } ?? "-")
+    }
+}
+
 /// AppKit presentation only. Godot owns the scene and all navigation semantics.
 /// One engine context survives Pane retirement; each drawable shares its textures.
 @MainActor
@@ -80,7 +95,18 @@ final class PolarStationGraphicsEngine: NSObject {
     private var bootstrap: Bootstrap?
     private var shuttingDown = false
 
+    private struct UnsupportedGPU: LocalizedError {
+        var errorDescription: String? {
+            "Idea Tree requires an Apple GPU. Open this workspace on a Mac with Apple silicon."
+        }
+    }
+
     nonisolated private static func loadNative(root: URL, executable: String) throws -> NativeResources {
+        // Godot 4.7.2's Metal driver requires Apple4. Mac2 alone (including
+        // the x86_64 test VM) can present terminals but cannot create this RD.
+        guard MTLCreateSystemDefaultDevice()?.supportsFamily(.apple4) == true else {
+            throw UnsupportedGPU()
+        }
         guard let library = dlopen(root.appendingPathComponent("libgodot.dylib").path, RTLD_NOW | RTLD_LOCAL) else {
             throw Failure(message: "Idea Tree runtime unavailable: \(String(cString: dlerror()))")
         }
@@ -181,7 +207,12 @@ final class PolarStationGraphicsEngine: NSObject {
             // CVDisplayLink supports the existing macOS 13 deployment target.
             // Its coalescing source crosses onto the engine's main-thread owner.
             let frames = DispatchSource.makeUserDataAddSource(queue: .main)
-            frames.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.tick() } }
+            frames.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    PolarStationRenderTrace.record("graphics-display-link")
+                    self?.tick()
+                }
+            }
             frameSource = frames; frames.resume()
             var link: CVDisplayLink?
             guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess, let link else {
@@ -203,7 +234,9 @@ final class PolarStationGraphicsEngine: NSObject {
             started = false
             loadFailure = error
             for view in views.allObjects { view.showFailure(error) }
-            NSLog("Idea Explorer startup failed: %@", String(describing: error))
+            if !(error is UnsupportedGPU) {
+                NSLog("Idea Explorer startup failed: %@", String(describing: error))
+            }
         }
     }
     func shutdown() {
@@ -227,12 +260,14 @@ final class PolarStationGraphicsEngine: NSObject {
         // Do not dlclose: the engine cannot reinitialize in this process.
     }
     func register(_ view: PolarStationGraphicsView) throws {
-        if let loadFailure { throw loadFailure }
+        if let loadFailure, !(loadFailure is UnsupportedGPU) { throw loadFailure }
         guard !shuttingDown, identities.insert(view.identity).inserted else {
             throw Failure(message: "Idea Tree identity unavailable")
         }
         views.add(view)
-        if started {
+        if let loadFailure {
+            view.showFailure(loadFailure)
+        } else if started {
             do { try view.mountEngine() } catch { detach(view); throw error }
         } else {
             prepare()
@@ -329,6 +364,7 @@ final class PolarStationGraphicsEngine: NSObject {
         }
         let pending = visible.filter { needsFrame($0.viewHandle) != 0 }
         guard !pending.isEmpty else { stopFrames(); return }
+        PolarStationRenderTrace.record("godot-step")
         guard step(0) == 0 else { stopFrames(); NSLog("POLAR_GRAPHICS engine stopped"); return }
         for view in pending { view.draw() }
         if visible.contains(where: { needsFrame($0.viewHandle) != 0 }) {
@@ -515,6 +551,7 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
         encoder.setRenderPipelineState(engine.pipeline); encoder.setFragmentTexture(image, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3); encoder.endEncoding()
         command.present(drawable); command.commit()
+        PolarStationRenderTrace.record("graphics-present", view: self)
         return true
     }
     override func viewDidMoveToWindow() {

@@ -370,7 +370,7 @@ impl DictateRuntime {
             crate::TranscriptionMode::Realtime => polar_voice::pcm::PcmTranscriptionMode::Incremental,
             crate::TranscriptionMode::Segmented => polar_voice::pcm::PcmTranscriptionMode::Buffered,
         };
-        settings.reference_policy(settings.profiles.asr.is_none() && self.voice.transcription_reference_support(mode) != polar_voice::TranscriptionReferenceSupport::Unsupported)
+        settings.reference_policy(!settings.profiles.has_asr() && self.voice.transcription_reference_support(mode) != polar_voice::TranscriptionReferenceSupport::Unsupported)
     }
 
     pub(crate) fn realtime_instruction(&self) -> Result<Option<String>> {

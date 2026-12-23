@@ -102,6 +102,7 @@ impl ResourcesRequestEnvelopeV1 {
 pub enum FileBrowserRequestV1 {
     Hosts,
     Browse(Box<Browse>),
+    Manage(Box<polar_station_resources::FileManagement>),
     Directory {
         location: RemoteFileLocation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +172,11 @@ pub enum FileBrowserRequestV1 {
 impl FileBrowserRequestV1 {
     fn validate(&self) -> Result<(), ProtocolValidationError> {
         match self {
+            Self::Manage(command) => {
+                validate_stable_identifier(&command.location.target_id, "SSH target")?;
+                validate_stable_identifier(&command.snapshot, "directory cursor")?;
+                command.validate().map_err(|_| ProtocolValidationError::InvalidResourcesCommand)
+            }
             Self::Browse(browse) => {
                 validate_stable_identifier(&browse.location.target_id, "SSH target")?;
                 if let Some(cursor) = &browse.snapshot {
@@ -314,10 +320,21 @@ impl FileBrowserRequestV1 {
     }
 }
 
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct ReceivedHistoryEntry {
+    pub attachment_id: String,
+    pub cursor: DownloadCursor,
+    pub device_name: String,
+    pub platform: String,
+    pub local_path: String,
+    pub size_bytes: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FileBrowserResultV1 {
     Listing(Box<Listing>),
+    Managed(Box<polar_station_resources::FileOutcome>),
     Hosts {
         hosts: Vec<FileBrowserHost>,
         #[serde(default)]
@@ -334,14 +351,12 @@ pub enum FileBrowserResultV1 {
     },
     DownloadDirectory { download_directory: String, custom_directory: bool },
     History {
-        #[serde(default)]
         download_directory: String,
-        #[serde(default)]
         custom_directory: bool,
         downloads: Vec<DownloadHistoryEntry>,
+        received: Vec<ReceivedHistoryEntry>,
         next: Option<DownloadCursor>,
         uploads: Vec<UploadStatus>,
-        #[serde(default)]
         order: Vec<DownloadCursor>,
     },
     Transfers { rows: Vec<polar_station_resources::TransferView> },

@@ -167,13 +167,17 @@ const State = struct {
     next_controller_sequence: u64 = 1,
     next_request_sequence: u64 = 1,
     backend_state: BackendState = .starting,
+    workspace_tabs_enabled: bool = false,
+    workspace_tabs_sent: ?struct { id: u64, revision: u64 } = null,
+    workspace_tabs_sequence: u64 = 0,
+    ssh_startup_notified: bool = false,
     native_dirty: bool = true,
     closing: bool = false,
     quitting: bool = false,
-    quit_revision: ?u64 = null,
+    pending_resume: ?struct { controller: u64, token: u64, revision: u64 } = null,
+    pending_relay: ?struct { request: workspace_relay.Request, revision: u64, initial: u64 } = null,
     quit_ready: bool = false,
     restore_initialized: bool = false,
-    number_badges_visible: bool = false,
     pending_unbound_windows: usize = 0,
     resource_file_flow: @import("resource_file_open.zig").Adapter = .{},
     resource_file_presentation: @import("file_open_presentation.zig").Presentation = .{},
@@ -235,7 +239,7 @@ const State = struct {
         return executor;
     }
     fn initializeWindowRestoration(self: *State) void {
-        if (self.restore_initialized) return;
+        if (!self.executor.catalog_loaded or self.restore_initialized) return;
         self.restore_initialized = true;
         // Startup mounts only the selected Workspace. Saved open IDs are
         // bookkeeping, never an instruction to create additional windows.
@@ -275,6 +279,7 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
+        if (self.pending_relay) |*relay| relay.request.deinit();
         if(self.pending_session_show) |pending| pending.deinit(self.allocator);
         clearPendingDiagnosticEditor(self);
         for (std.enums.values(DiagnosticEditorKind)) |kind| detachDiagnosticEditor(self, kind, false);
@@ -336,16 +341,45 @@ const State = struct {
         }
     }
 
+    fn publishTabLayout(self: *State) void {
+        if (!self.workspace_tabs_enabled or self.backend_state != .ready) return;
+        const catalog = self.activeExecutor().nativeWorkspaceCatalog() orelse return;
+        const workspace = catalog.selected() orelse return;
+        const id = std.hash.Wyhash.hash(0, workspace.workspace_id);
+        if (self.workspace_tabs_sent) |last| {
+            if (last.id == id and last.revision == catalog.catalog_revision) return;
+        }
+        self.workspace_tabs_sequence +%= 1;
+        var buf: [48]u8 = undefined;
+        const request_id = std.fmt.bufPrint(&buf, "tabs-{d}", .{self.workspace_tabs_sequence}) catch return;
+        const bytes = std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "extension_request",
+            .request = .{
+                .extension = "polar.station.workspace-tabs",
+                .version = 1,
+                .request_id = request_id,
+                .timeout_ms = 2000,
+                .payload = .{ .workspace_id = workspace.workspace_id, .revision = catalog.catalog_revision },
+            },
+        }, .{}) catch return;
+        defer self.allocator.free(bytes);
+        self.client.sendJson(bytes) catch return;
+        self.workspace_tabs_sent = .{ .id = id, .revision = catalog.catalog_revision };
+    }
+
     fn renderControllers(self: *State) void {
+        self.publishTabLayout();
         self.presentMigratedSettings();
         renderDiagnostics(self);
         self.rememberOpenWindows();
         for (self.controllers.items) |controller| {
             if (controller.workspace_manager) |manager| refreshWorkspaceManager(self, controller, manager);
         }
-        if (self.number_badges_visible) {
-            if (activeGhosttyWindow(self.app)) |window|
-                self.activeExecutor().setNumberBadgesVisible(window, true);
+        if (activeGhosttyWindow(self.app)) |window| {
+            if (self.executorForWindow(window)) |executor| {
+                if (executor.pane_badge_mode != .hidden)
+                    executor.setPaneBadgeMode(window, executor.pane_badge_mode, self.client.workspace_source);
+            }
         }
         for (self.controllers.items) |controller| {
             if (!controller.isOrphaned()) {
@@ -519,6 +553,7 @@ pub fn init(app: *Application) !void {
     _ = gio.SimpleAction.signals.activate.connect(notice_action, *Application, notificationActivated, app, .{});
     app.as(gio.ActionMap).addAction(notice_action.as(gio.Action));
     try state.?.client.start();
+    state.?.controller_model.workspace_source = state.?.client.workspace_source;
     state.?.lgp = try lgp_workspace.Workspace.create(allocator, app, sendLgpFrame, openLgpContent, &state.?);
     state.?.lgp.?.dictate.settings_context = &state.?;
     state.?.lgp.?.dictate.show_settings = showVoiceSettings;
@@ -534,7 +569,9 @@ pub fn init(app: *Application) !void {
     state.?.executor.content_lifecycle.submit_context = &state.?.client;
     state.?.executor.content_lifecycle.submit_content = submitPaneContent;
     state.?.executor.content_lifecycle.submit_native_state = submitNativeState;
-    state.?.executor.enqueueInitialStateRead() catch {};
+    state.?.executor.enqueueInitialStateRead() catch |err| {
+        state.?.controller_model.setLocalError(@errorName(err));
+    };
     _ = gtk.Application.signals.window_removed.connect(app.as(gtk.Application), ?*anyopaque, nativeWindowRemoved, null, .{});
     _ = gtk.Application.signals.window_added.connect(app.as(gtk.Application), ?*anyopaque, nativeWindowAdded, null, .{});
     _ = gobject.Object.signals.notify.connect(app.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "active-window" });
@@ -639,28 +676,17 @@ pub fn tick(app: *Application) void {
                 },
                 .native_state_completed => |response| {
                     current.client.syncBackendSocket() catch {};
-                    if (current.quitting) {
-                        const receipt = std.json.parseFromSlice(struct { revision: u64, @"error": ?[]const u8 = null }, current.allocator, response, .{ .ignore_unknown_fields = true }) catch continue;
-                        defer receipt.deinit();
-                        if (current.quit_revision == receipt.value.revision) {
-                            if (receipt.value.@"error") |message| {
-                                current.quitting = false; current.quit_revision = null;
-                                current.controller_model.setLocalError(message);
-                                if (activeGhosttyWindow(current.app)) |window| showNativeError(current, window, "Could not save before Quit", message);
-                            } else { current.quit_ready = true; current.app.quitNow(); return; }
-                        }
-                    }
-
                     const owner = if (current.executor.pending_lifecycle) |pending| pending.owner else current.activeExecutor();
                     const failed_window = if (current.workspace_font_save != null)
                         null
                     else if (owner) |executor| executor.managed_window else null;
+                    var edit_failed = false;
                     const changed = current.executor.applyNativeStateResponse(response) catch |err| failed: {
+                        edit_failed = true;
                         std.log.warn("Polar Station native persistence completion failed: {s}", .{@errorName(err)});
                         // A failed admitted save cancels Quit as well as the
                         // mutation. Do not hide it behind a later successful flush.
                         current.quitting = false;
-                        current.quit_revision = null;
                         current.controller_model.setLocalError(@errorName(err));
                         if (failed_window) |window| {
                             const parsed = std.json.parseFromSlice(struct { @"error": ?[]const u8 = null }, current.allocator, response, .{ .ignore_unknown_fields = true }) catch break :failed true;
@@ -669,6 +695,18 @@ pub fn tick(app: *Application) void {
                         }
                         break :failed true;
                     };
+                    completePendingRelay(current, edit_failed);
+                    if (current.pending_resume) |pending| {
+                        if (pending.revision == current.executor.acknowledged_revision) {
+                            current.pending_resume = null;
+                            if (controllerById(current, pending.controller)) |controller| {
+                                if (controller.editor_submission == pending.token and controller.session_create_window != null) {
+                                    if (edit_failed) controller.sessionCreateRejected("The original Tab could not be saved.")
+                                    else controller.sessionCreateAccepted();
+                                }
+                            }
+                        }
+                    }
                     if(current.backend_page)|page|{
                         const saved=std.json.parseFromSlice(struct{revision:u64,@"error":?[]const u8=null},current.allocator,response,.{.ignore_unknown_fields=true}) catch null;
                         if(saved)|v|{defer v.deinit();page.saved(v.value.revision,v.value.@"error"!=null);}
@@ -677,12 +715,13 @@ pub fn tick(app: *Application) void {
                         manager.importReceipt(response);
                     };
                     completeWorkspaceFontSave(current, response);
+                    current.publishTabLayout();
                     for (current.controllers.items) |controller| refreshWorkspaceFont(controller);
                     current.initializeWindowRestoration();
                     // Window callbacks during a lifecycle save cannot write a
                     // competing snapshot. Recompute from live windows once the
                     // transaction finishes instead of dropping that update.
-                    current.rememberOpenWindows();
+                    if (!edit_failed) current.rememberOpenWindows();
                     finishQuitIfDrained(current);
                     if (changed) batch.requestRender();
                 },
@@ -703,6 +742,8 @@ pub fn tick(app: *Application) void {
             }
         }
         if (batch.takeSessionProjection()) {
+            closeCompletedCodexPanes(current, &current.executor);
+            for (current.window_executors.items) |executor| closeCompletedCodexPanes(current, executor);
             current.controller_model.applySessionRuntime(
                 &current.session_cache,
             );
@@ -716,6 +757,30 @@ pub fn tick(app: *Application) void {
         if (native_changed) current.activeExecutor().activateSelectedConversation();
         if (current.client.hasPending()) current.app.wakeup();
         syncFocusCycleActions(current);
+    }
+}
+
+fn closeCompletedCodexPanes(current: *State, executor: *presentation_executor.Executor) void {
+    // remove_pane replaces the workspace snapshot. Never retain borrowed
+    // identifiers across the commit or remove a rebound or foreign terminal.
+    while (executor.nativeWorkspaceSnapshot()) |snapshot| {
+        const id = find: {
+            for (snapshot.tabs) |tab| {
+                for (tab.panes) |pane| {
+                    if (pane.isTerminal() and pane.source == null and
+                        current.session_cache.shouldCloseCodexPane(pane.execution_target_id, pane.tmux_session_id))
+                        break :find current.allocator.dupe(u8, pane.id) catch return;
+                }
+            }
+            return;
+        };
+        defer current.allocator.free(id);
+        _ = executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = id } }) catch |err| {
+            std.log.warn("Could not close completed Codex view: {s}", .{@errorName(err)});
+            return;
+        };
+        const updated = executor.nativeWorkspaceSnapshot() orelse return;
+        if (updated.pane(id) != null) return;
     }
 }
 
@@ -1407,7 +1472,23 @@ fn ensureWindowController(current: *State, host_window: *Window) ?*controller_pa
         controller.deinit();
         return null;
     };
+    notifySshStartup(current);
     return controller;
+}
+
+// All workspace windows share one backend registration. The Host decides
+// if any keys need user interaction, including after a Host restart.
+fn notifySshStartup(current: *State) void {
+    if (current.ssh_startup_notified or current.backend_state != .ready or
+        current.controller_model.projection() == null) return;
+    const window = activeGhosttyWindow(current.app) orelse return;
+    if (window.as(gtk.Window).isActive() == 0) return;
+    const controller = windowController(current, window) orelse return;
+    current.ssh_startup_notified = true;
+    sendControllerRequest(current, controller.controller_id, .{ .session_editor = .{
+        .request = .{ .type = "begin_ssh_startup" },
+        .generation = 0,
+    } });
 }
 
 fn resourceEditorProjection(context:?*anyopaque) ?*const resources.Projection {
@@ -1494,25 +1575,11 @@ fn saveWorkspaceFont(raw: ?*anyopaque, id: []const u8, points: i64) !bool {
     const executor = controller.native_executor orelse return error.NativeWorkspaceUnavailable;
     const workspace = executor.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
     if (!std.mem.eql(u8, id, workspace.workspace_id)) return error.WorkspaceChanged;
-    var arena = std.heap.ArenaAllocator.init(current.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const native_catalog = current.executor.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable;
-    const document = try @import("native_workspace_store.zig").encodeCatalog(allocator, native_catalog);
-    const catalog = try std.json.parseFromSlice(std.json.Value, allocator, document, .{});
-    defer catalog.deinit();
-    const edited = try workspace_local.local(allocator, .{
-        .action = "set_workspace_font", .catalog = catalog.value, .workspace_id = id, .points = points,
-    });
-    defer edited.deinit();
-    const message = workspace_local.string(edited.value, "error");
-    if (message.len != 0) return error.InvalidWorkspaceFont;
     if (workspace.font_size_points == points) {
         try executor.applySavedWorkspaceFont();
         return false;
     }
-    const bytes = try std.json.Stringify.valueAlloc(allocator, edited.value, .{});
-    const revision = try executor.manageBackendCatalog(bytes);
+    const revision = try executor.setWorkspaceFont(points);
     current.workspace_font_save = .{ .revision = revision, .controller_id = controller.controller_id };
     return true;
 }
@@ -1563,12 +1630,13 @@ fn backendAction(context:?*anyopaque,action:[]const u8,bytes:[]const u8) void {
             if(!lgp.flushDrafts()){page.problem("Cannot save drafts. Keep this backend open.");return;}
         }
         backendWindowsSensitive(current,false);
-        page.save_revision=current.executor.manageBackendCatalog(bytes) catch |err|{page.problem(@errorName(err));backendWindowsSensitive(current,true);return;};
+        page.save_revision=current.executor.commitBackendReferences(bytes) catch |err|{page.problem(@errorName(err));backendWindowsSensitive(current,true);return;};
     }else if(std.mem.eql(u8,action,"suspend")){
         current.executor.suspendBackend();for(current.window_executors.items)|executor|executor.suspendBackend();
     }else if(std.mem.eql(u8,action,"switched")){
         current.client.syncBackendSocket() catch {};
         current.controller_model.deinit();current.controller_model=controller_model.Model.init(current.allocator);
+        current.controller_model.workspace_source = current.client.workspace_source;
         current.session_cache.deinit();current.session_cache=session_runtime.Cache.init(current.allocator);
         current.resources_model.deinit();current.resources_model=resources.Model.init(current.allocator);
     }else if(std.mem.eql(u8,action,"restore") or std.mem.eql(u8,action,"recover")){
@@ -1616,6 +1684,9 @@ fn workspaceLayoutChanged(controller: *controller_pane.Controller, preview: ?[]c
         manager.context = manager;
         manager.transfer.context = manager;
         manager.get_projection = workspaceManagerProjection;
+        manager.workspace_source = current.client.workspace_source;
+        manager.runtime = &current.session_cache;
+        manager.get_catalog = workspaceManagerCatalog;
         manager.transfer.send = sendLgpFrame;
         manager.transfer.send_context = current;
         controller.workspace_manager = manager;
@@ -1625,6 +1696,11 @@ fn workspaceLayoutChanged(controller: *controller_pane.Controller, preview: ?[]c
     refreshWorkspaceManager(current, controller, manager);
     if (preview) |id| manager.select(id) catch return;
     controller.host_window.setExpandedWorkspaceLayout(widget);
+}
+
+fn workspaceManagerCatalog() ?@import("native_workspace_store.zig").Catalog {
+    const current = if (state) |*value| value else return null;
+    return (current.executor.workspace.catalog orelse return null).value;
 }
 
 fn workspaceManagerProjection(_: ?*anyopaque) ?*const controller_model.Projection {
@@ -1639,7 +1715,7 @@ fn workspaceManagerAction(context: ?*anyopaque, action: []const u8, target: []co
     const opening = std.mem.eql(u8, action, "open") or std.mem.eql(u8, action, "open_new");
     if (opening and (manager.transfer.pending_id != null or manager.transfer.dialog != null or manager.open_after_save != null)) return;
     if (std.mem.eql(u8, action, "export") or opening) {
-        if(manager.catalog)|catalog|for(catalog.value.workspaces)|w|if(std.mem.eql(u8,w.workspace_id,target)){
+        if(workspaceManagerCatalog())|catalog|for(catalog.workspaces)|w|if(std.mem.eql(u8,w.workspace_id,target)){
             const bytes=@import("native_workspace_store.zig").encodeWorkspace(current.allocator,w) catch return;defer current.allocator.free(bytes);
             if(std.mem.eql(u8,action,"export")) {
                 if(current.lgp)|lgp| {
@@ -1664,7 +1740,7 @@ fn workspaceManagerAction(context: ?*anyopaque, action: []const u8, target: []co
         manager.problem("Open Connections to review the included Hosts.");return;
     }
     if(std.mem.eql(u8,action,"resolve_commit")) {
-        const revision=current.executor.manageReplace(name) catch |err|{manager.problem(@errorName(err));return;};
+        const revision=current.executor.manageResolution(target,name) catch |err|{manager.problem(@errorName(err));return;};
         if(manager.open_after_save)|id|current.allocator.free(id);manager.open_after_save=current.allocator.dupe(u8,target) catch return;manager.open_after_revision=revision;
         current.renderControllers();return;
     }
@@ -1741,11 +1817,7 @@ fn sendLgpFrame(context: ?*anyopaque, bytes: []const u8) !void {
 }
 
 fn saveChatMode(context: ?*anyopaque, modified: bool) void {
-    const current: *State = @ptrCast(@alignCast(context orelse return));
-    const projection = current.settings_model.projection() orelse return;
-    var appearance = projection.appearance;
-    appearance.chat_send_mode = if (modified) "modified_enter" else "enter";
-    settingsAction(context, .{ .appearance = appearance });
+    settingsAction(context, .{ .chat_send_mode = if (modified) "modified_enter" else "enter" });
 }
 
 fn ensureLgpTerminal(context:?*anyopaque, window:*Window, source:[]const u8, execution:[]const u8, session:[]const u8) ![]const u8 {
@@ -1854,6 +1926,19 @@ fn openSettingsRoute(current:*State,route:anytype) void {
     controller.openSettings(route);
 }
 
+pub fn openAiServices() void {
+    if (state) |*current| openSettingsRoute(current, .{ .page = "ai_services" });
+}
+pub fn aiProfileSaved(editor: *gtk.Widget, adapter: []const u8) void {
+    if (state) |*current| {
+        for (current.controllers.items) |controller| {
+            const page = controller.settings_page;
+            if (editor.isAncestor(page.root.as(gtk.Widget)) == 0) continue;
+            page.send(.{ .type = "profile_saved", .adapter = adapter });
+            return;
+        }
+    }
+}
 fn showVoiceSettings(context: ?*anyopaque) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     openSettingsRoute(current,.{.page="voice"});
@@ -2275,7 +2360,9 @@ fn nativeFocusChanged(object: *gobject.Object, _: *gobject.ParamSpec, _: ?*anyop
     if (state) |*current| {
         if (gobject.ext.cast(Window, object)) |window| {
             if (window.as(gtk.Window).isActive() != 0) {
+                current.publishTabLayout();
                 dispatchDiagnostics(current, .{ .type = "returned" });
+                notifySshStartup(current);
                 if (windowController(current, window)) |controller| controller.sessionsVisible();
             }
         }
@@ -2313,14 +2400,17 @@ fn setupQuitCompleted(_: ?*anyopaque,accepted:bool) void {
     const current=if(state) |*value| value else return;
     current.quitting=true;finishQuitIfDrained(current);
 }
+pub fn committedEditWindow(id: []const u8, generation: u64) ?*presentation_executor.Executor {
+    const current = if (state) |*v| v else return null;
+    const executor = current.executorForWorkspace(id) orelse return null;
+    return if (executor.workspace.mutation_revision == generation) executor else null;
+}
+
 fn finishQuitIfDrained(current: *State) void {
-    if (!current.quitting or current.quit_revision != null or current.executor.pending_lifecycle != null) return;
-    current.quit_revision = current.executor.flushNativeState() catch |err| {
-        current.quitting = false;
-        current.controller_model.setLocalError(@errorName(err));
-        if (activeGhosttyWindow(current.app)) |window| showNativeError(current, window, "Could not save before Quit", @errorName(err));
-        return;
-    };
+    if (!current.quitting or current.executor.pending_lifecycle != null or current.executor.pending_edit != null) return;
+    if (current.executor.acknowledged_revision != current.executor.persistence_revision) return;
+    current.quit_ready = true;
+    current.app.quitNow();
 }
 
 /// Native titlebar and menu close share view-only teardown for managed windows.
@@ -2385,6 +2475,8 @@ fn observeNativeWindow(gtk_window: *gtk.Window) void {
     _ = adw.TabView.signals.page_reordered.connect(tabs, ?*anyopaque, nativeTabReordered, null, .{});
     _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "selected-page" });
     _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "n-pages" });
+    // Reconcile on the next application wake, after Adw reattaches the page.
+    _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativeFocusWidgetChanged, null, .{ .detail = "is-transferring-page" });
 }
 
 fn bindActiveManagedWindow(current: *State, app: *Application) void {
@@ -2505,11 +2597,12 @@ pub fn focusPaneNumber(app: *Application, number: u8) void {
     _ = dispatchWindowShortcut(window, .{ .focus_pane_number = number });
 }
 
-pub fn setNumberBadgesVisible(window: *Window, visible: bool) void {
+pub fn setPaneBadgeMode(window: *Window, mode: shortcuts.PaneBadgeMode) void {
     const current = if (state) |*value| value else return;
-    if (visible and activeGhosttyWindow(current.app) != window) return;
-    current.number_badges_visible = visible;
-    current.activeExecutor().setNumberBadgesVisible(window, visible);
+    if (mode != .hidden and activeGhosttyWindow(current.app) != window) return;
+    const executor = current.executorForWindow(window) orelse return;
+    if (executor.pane_badge_mode == mode) return;
+    executor.setPaneBadgeMode(window, mode, current.client.workspace_source);
 }
 
 pub fn shortcutHintContext(window:*Window) shortcuts.HintContext {
@@ -2775,9 +2868,12 @@ fn handleHostFrame(
             var registration = protocol.decodeRegisteredFrame(current.allocator, payload) catch return;
             defer registration.deinit();
             const host_id = registration.value.host_id;
+            current.workspace_tabs_enabled = registration.value.supportsWorkspaceTabs();
+            current.workspace_tabs_sent = null;
             const versions: protocol.HostControlVersions = registration.value.host_control_versions orelse .{};
             current.controller_model.setConnected(host_id) catch return;
             current.backend_state = .ready;
+            current.ssh_startup_notified = false;
             current.resources_panel.setBackendAvailable(true);
             current.settings_panel.setBackendAvailable(true);
             current.codex_window.connected(host_id, versions.codex == 2);
@@ -2854,6 +2950,7 @@ fn handleHostFrame(
                 true
             else if (current.controller_model.applyApplicationResponse(payload)) applied: {
                 if (current.controller_model.projection()) |projection| {
+                    notifySshStartup(current);
                     if(current.backend_page)|page|if(page.waiting_registration){
                         if(current.executor.workspace.catalog)|catalog|{
                             const bytes=@import("native_workspace_store.zig").encodeCatalog(current.allocator,catalog.value) catch null;
@@ -3175,7 +3272,8 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         );
         return;
     };
-    defer request.deinit();
+    var queued = false;
+    defer if (!queued) request.deinit();
 
     const requested_workspace = workspace_relay.scopeWorkspaceId(&request) catch null;
     const executor = if (requested_workspace) |id| current.executorForWorkspace(id) orelse current.activeExecutor() else current.activeExecutor();
@@ -3264,6 +3362,11 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         return;
     }
 
+    if (!request.command.isRead() and current.pending_relay != null) {
+        sendWorkspaceRelayError(current, &request, initial_revision, "workspace_busy", "An earlier Workspace edit is pending", true);
+        return;
+    }
+    const admitted = current.executor.persistence_revision;
     applyWorkspaceRelayCommand(current, executor, &request, initial) catch |apply_error| {
         const revision = if (executor.nativeWorkspaceSnapshot()) |snapshot|
             snapshot.workspace_revision
@@ -3281,10 +3384,36 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         return;
     };
 
-    const accepted_catalog = executor.nativeWorkspaceCatalog() orelse {
+    if (current.executor.persistence_revision != admitted) {
+        current.pending_relay = .{ .request = request, .revision = current.executor.persistence_revision, .initial = initial_revision };
+        queued = true;
+        return;
+    }
+    sendCommittedRelay(current, &request, initial_revision, executor.nativeWorkspaceCatalog());
+}
+
+fn completePendingRelay(current: *State, failed: bool) void {
+    var pending = current.pending_relay orelse return;
+    if (current.executor.acknowledged_revision != pending.revision) return;
+    current.pending_relay = null;
+    defer pending.request.deinit();
+    if (failed) {
+        sendWorkspaceRelayError(current, &pending.request, pending.initial, "workspace_update_failed", "Workspace update failed. Refresh before retrying.", true);
+        return;
+    }
+    var result = current.executor.nativeWorkspaceCatalog();
+    if (workspace_relay.scopeWorkspaceId(&pending.request) catch null) |id| {
+        if (result) |*catalog| catalog.selected_workspace_id = id;
+    }
+    sendCommittedRelay(current, &pending.request, pending.initial, result);
+}
+
+fn sendCommittedRelay(current: *State, request: *const workspace_relay.Request, initial_revision: u64,
+    catalog: ?@import("native_workspace_store.zig").Catalog) void {
+    const accepted_catalog = catalog orelse {
         sendWorkspaceRelayError(
             current,
-            &request,
+            request,
             initial_revision,
             "desktop_workspace_unavailable",
             "Polar Station lost its native Workspace",
@@ -3294,7 +3423,7 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
     };
     const response = workspace_relay.encodeSuccess(
         current.allocator,
-        &request,
+        request,
         accepted_catalog,
         &current.session_cache,
     ) catch return;
@@ -4006,7 +4135,7 @@ fn sendControllerRequestChecked(current: *State, controller_id: u64, action: con
                         return;
                     };
                     if (resume_remaining.items.len == 0) {
-                        controller.sessionCreateAccepted();
+                        current.pending_resume = .{ .controller = controller.controller_id, .token = controller.editor_submission, .revision = current.executor.persistence_revision };
                         current.renderControllers();
                         return;
                     }
@@ -4299,7 +4428,7 @@ fn commitPlacement(current: *State, controller_id: u64, token: u64, executor: *p
     const controller = controllerById(current, controller_id) orelse return;
     if (controller.editor_submission != token or controller.session_create_window == null) return;
     try executor.completeResumePlacement(workspace, tab, sessions, true);
-    controller.sessionCreateAccepted();
+    current.pending_resume = .{ .controller = controller_id, .token = token, .revision = current.executor.persistence_revision };
 }
 
 fn requestResumeProjection(current: *State, controller: *controller_pane.Controller, action: controller_pane.Action) !void {
@@ -4931,11 +5060,21 @@ fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
     defer current.allocator.free(request_id);
     const current_revision = (current.settings_model.projection() orelse return).revision;
     current.settings_panel.edit_lease.observe(current_revision);
-    const section:?@import("settings_edit.zig").Section=switch(action){.appearance=>.appearance,.tmux_status_bar=>.tmux_status_bar,.attention=>.attention,.monitoring=>.monitoring,.session_summary=>.session_summary,else=>null};
+    const section:?@import("settings_edit.zig").Section=switch(action){.appearance, .theme_selection, .chat_send_mode=>.appearance,.tmux_status_bar=>.tmux_status_bar,.attention=>.attention,.monitoring=>.monitoring,.session_summary=>.session_summary,else=>null};
     const revision=if(section)|value| current.settings_panel.edit_lease.begin(value,request_id) orelse return else current_revision;
     const payload = switch (action) {
         .reload => settings.encodeGetProjection(current.allocator, request_id),
-        .appearance => |value| settings.encodeUpdateAppearance(current.allocator, request_id, revision, value),
+        .appearance => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "controls", .{
+            .layout_map_width = value.layout_map_width,
+            .layout_map_visible = value.layout_map_visible,
+            .inbox_visible = value.inbox_visible,
+            .interface_text_scale_percent = value.interface_text_scale_percent,
+            .terminal_delivery_mode = value.terminal_delivery_mode,
+            .lgp_cache = value.lgp_cache,
+            .chat_send_mode = value.chat_send_mode,
+        }),
+        .theme_selection => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "theme", value),
+        .chat_send_mode => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "chat_send_mode", value),
         .tmux_status_bar => |value| encodeWorkspaceTmuxStatusBar(current, request_id, revision, value),
         .attention => |value| settings.encodeUpdateAttention(current.allocator, request_id, revision, value),
         .monitoring => |value| settings.encodeUpdateMonitoring(current.allocator, request_id, revision, value),
@@ -5020,16 +5159,41 @@ fn encodeWorkspaceTmuxStatusBar(current: *State, request_id: []const u8, revisio
 }
 
 pub const FooterPane = @import("control_center/model.zig").PaneChoice;
-pub const FooterTab = struct { id: []const u8, rows: []const FooterPane };
+pub const FooterTarget = struct { id: []const u8, label: [:0]const u8 };
+pub const FooterTab = struct { id: []const u8, rows: []const FooterPane, targets: []const FooterTarget };
+
+pub fn footerAction(window: *Window, tab_id: []const u8, pane_id: []const u8, number: usize, action: @import("control_center/intent.zig").Action) !void {
+    const current = if (state) |*value| value else return error.NotStarted;
+    const executor = current.executorForWindow(window) orelse return error.NoWorkspace;
+    if (!std.mem.eql(u8, executor.nativeSelectedTabId() orelse return, tab_id)) return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    const tab = snapshot.tab(tab_id) orelse return;
+    if (number == 0 or number > tab.panes.len or !std.mem.eql(u8, tab.panes[number - 1].id, pane_id)) return;
+    var command = action;
+    if (command == .move_pane) {
+        const destination = snapshot.tab(command.move_pane.to_tab_id) orelse return;
+        command.move_pane.to_index = destination.panes.len;
+    }
+    _ = try executor.applyNativeWorkspaceAction(command);
+}
 
 pub fn footerPanes(window: *Window, arena: std.mem.Allocator) !FooterTab {
     const current = if (state) |*value| value else return error.NotStarted;
     const executor = current.executorForWindow(window) orelse return error.NoWorkspace;
     const snapshot = executor.nativeWorkspaceSnapshot() orelse return error.NoWorkspace;
     const tab = snapshot.tab(executor.nativeSelectedTabId() orelse snapshot.selected_tab_id) orelse return error.NoWorkspace;
+    var targets: std.ArrayList(FooterTarget) = .empty;
+    for (snapshot.tabs, 0..) |target, index| {
+        if (std.mem.eql(u8, tab.id, target.id)) continue;
+        try targets.append(arena, .{
+            .id = try arena.dupe(u8, target.id),
+            .label = try std.fmt.allocPrintSentinel(arena, "{d}  {s}", .{ index + 1, target.title }, 0),
+        });
+    }
     return .{
+        .targets = targets.items,
         .id = try arena.dupe(u8, tab.id),
-        .rows = try @import("native_workspace_view.zig").paneChoices(arena, tab.*, current.controller_model.projection()),
+        .rows = try @import("native_workspace_view.zig").paneChoices(arena, tab.*, current.client.workspace_source),
     };
 }
 

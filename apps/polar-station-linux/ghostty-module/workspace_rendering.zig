@@ -58,6 +58,7 @@ pub const TransportStatus = enum {
 pub const Content = @import("station_content.zig").Content;
 
 pub const Pane = struct {
+    hidden: bool = false,
     source: ?@import("portable_content.zig").Source = null,
     id: []const u8,
     execution_target_id: []const u8,
@@ -80,6 +81,17 @@ pub const Tab = struct {
     visual_pane_ids: []const []const u8 = &.{},
     layout: Layout,
     panes: []const Pane,
+
+    pub fn visibleOrder(self: Tab, buffer: *[9][]const u8) []const []const u8 {
+        var count: usize = 0;
+        for (self.visual_pane_ids) |id| {
+            const entry = self.pane(id) orelse continue;
+            if (entry.hidden) continue;
+            buffer[count] = id;
+            count += 1;
+        }
+        return buffer[0..count];
+    }
 
     pub fn pane(self: Tab, pane_id: []const u8) ?*const Pane {
         for (self.panes) |*candidate| {
@@ -189,6 +201,7 @@ pub fn singleWindowProjection(
         if (tab.panes.len > kept.len) return error.InvalidLayout;
         var count: usize = 0;
         for (tab.panes) |pane| {
+            if (pane.hidden) continue;
             if (canShareTerminal(snapshot, pane)) {
                 const mounted = mountedPane(snapshot, selected.*, pane, resident_ids);
                 if (!std.mem.eql(u8, pane.id, mounted)) continue;
@@ -207,13 +220,13 @@ pub fn singleWindowProjection(
 }
 
 fn mountedPane(snapshot: Snapshot, selected: Tab, pane: Pane, resident_ids: []const []const u8) []const u8 {
-    for (selected.panes) |other| if (sameTerminal(pane, other)) return other.id;
+    for (selected.panes) |other| if (!other.hidden and sameTerminal(pane, other)) return other.id;
     for (resident_ids) |id| {
         const entry = snapshot.pane(id) orelse continue;
-        if (sameTerminal(pane, entry.pane.*)) return id;
+        if (!entry.pane.hidden and sameTerminal(pane, entry.pane.*)) return id;
     }
     for (snapshot.tabs) |tab| for (tab.panes) |other| {
-        if (sameTerminal(pane, other)) return other.id;
+        if (!other.hidden and sameTerminal(pane, other)) return other.id;
     };
     unreachable;
 }

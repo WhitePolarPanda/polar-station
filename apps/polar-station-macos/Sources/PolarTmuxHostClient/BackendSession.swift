@@ -89,6 +89,10 @@ public actor PolarStationBackendSession {
         await client.setSessionFeedHandler(handler)
     }
 
+    public func workspaceTabsChanged(id: String, revision: UInt64) async {
+        await client.workspaceTabsChanged(id: id, revision: revision)
+    }
+
     public func setWorkspaceRelayHandler(
         _ handler: @escaping PolarTmuxHostClient.WorkspaceRelayHandler
     ) async {

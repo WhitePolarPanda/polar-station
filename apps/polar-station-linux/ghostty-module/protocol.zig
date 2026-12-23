@@ -43,7 +43,7 @@ pub const Error = error{
 const Registration = struct {
     type: []const u8 = "register",
     frontend_id: []const u8 = "linux-ghostty",
-    extensions: [1]ExtensionOffer = .{.{}},
+    extensions: [2]ExtensionOffer = .{ .{}, .{ .name = "polar.station.workspace-tabs", .max_payload_bytes = 1024 } },
     platform: []const u8 = "linux",
     ssh_address_lists: bool = true,
     ssh_onboarding: bool = true,
@@ -74,6 +74,13 @@ pub const RegisteredFrame = struct {
     host_id: []const u8,
     host_control_versions: ?HostControlVersions = null,
     extensions: []const ExtensionOffer = &.{},
+
+    pub fn supportsWorkspaceTabs(self: RegisteredFrame) bool {
+        for (self.extensions) |extension| {
+            if (std.mem.eql(u8, extension.name, "polar.station.workspace-tabs") and extension.version == 1) return true;
+        }
+        return false;
+    }
 
     pub fn supportsPolarAccess(self: RegisteredFrame) bool {
         for (self.extensions) |extension| {

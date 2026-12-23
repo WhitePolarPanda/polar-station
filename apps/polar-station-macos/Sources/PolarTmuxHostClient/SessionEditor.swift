@@ -69,6 +69,7 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
     case readRecoveryReceipt(String, String)
     case inspectTools(target:String)
     case sessionsVisible
+    case beginSshStartup
     case listSshAliases
     case listSshSetups
     case noteSshSetup(String,String)
@@ -79,6 +80,7 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
     case hardwareKeyTypes(String)
     case prepareHardwareKey(SSHHardwareKeyRequest)
     case readCreatedHardwareKey(SSHHardwareKeyRequest)
+    case lockPivCard(SSHDeviceKey)
     case releaseSshKey(SSHDeviceKey)
     case installReplacementSshKey(host: String, key: SSHDeviceKey, revision: String)
     case revokePreviousSshKey(host: String, fingerprint: String, revision: String)
@@ -159,6 +161,9 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
             try c.encode("list_ssh_keys", forKey:.type)
             try c.encode(source,forKey:.provider)
             try c.encode(destination,forKey:.destination)
+        case .lockPivCard(let key):
+            try c.encode("lock_piv_card", forKey: .type)
+            try c.encode(key, forKey: .identity)
         case .releaseSshKey(let key):
             try c.encode("release_ssh_key", forKey:.type)
             try c.encode(key, forKey:.identity)
@@ -177,6 +182,7 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
             try c.encode(id,forKey:.setup_id)
             try c.encode(phase,forKey:.phase)
         case .listSshSetups: try c.encode("list_ssh_setups",forKey:.type)
+        case .beginSshStartup: try c.encode("begin_ssh_startup", forKey: .type)
         case .sessionsVisible: try c.encode("sessions_visible", forKey: .type)
         case .listSshAliases: try c.encode("list_ssh_aliases", forKey: .type)
         case let .listRecoverable(target, cursor):
@@ -313,6 +319,7 @@ public struct SessionTargetToolsV1:Codable,Equatable,Sendable {
     public let codex_control_enabled:Bool
     public let claude:String?
     public var setup_checks: SessionSetupChecksV1? = nil
+    public var tmux_setup:String? = nil
     public var native_setup:Bool? = nil
     public var default_local_codex_endpoint:String? = nil
 }
@@ -325,7 +332,9 @@ public struct SshConfigurationSummary: Codable, Equatable, Sendable {
 public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
     case tools([SessionTargetToolsV1])
     case sshAliases([String])
+    case sshCardLocked
     case sshKeyReleased
+    case sshStartupNoted
     case sshAuthorizationChanged
     case sshConfiguration(SshConfigurationSummary)
     case recovery(PolarTmuxJSONValue)
@@ -360,6 +369,8 @@ public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
         case "recoverable_page", "recovery_receipt": self = try .recovery(PolarTmuxJSONValue(from: decoder))
         case "sessions_visibility_noted": self = .sessionsVisibilityNoted
         case "ssh_setup_noted": self = .sshSetupNoted
+        case "ssh_startup_noted": self = .sshStartupNoted
+        case "ssh_card_locked": self = .sshCardLocked
         case "ssh_key_released": self = .sshKeyReleased
         case "ssh_authorization_changed": self = .sshAuthorizationChanged
         case "ssh_configuration": self = try .sshConfiguration(c.decode(SshConfigurationSummary.self, forKey: .summary))

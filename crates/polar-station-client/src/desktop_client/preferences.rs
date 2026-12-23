@@ -82,17 +82,25 @@ pub(super) async fn save(
             None
         }
         Change::Appearance(request, attempt) => {
-            let polar_station_protocol::SettingsCommandV1::UpdateAppearance { value } =
-                &request.command
-            else {
-                return;
-            };
-            next.appearance = Some(value.clone());
+            // Merge only at the serialized writer, after earlier changes have committed.
+            if next.appearance.is_none() {
+                next.appearance = state.lock().unwrap_or_else(|v| v.into_inner())
+                    .settings_snapshot.as_ref().map(|s| s.appearance.clone());
+            }
             Some((request.clone(), *attempt))
         }
     };
-    let written = next.clone();
     let result: Result<()> = async {
+        if let Some((request, _)) = &request {
+            use polar_station_protocol::SettingsCommandV1;
+            match &request.command {
+                SettingsCommandV1::UpdateAppearance { value } => next.appearance = Some(value.clone()),
+                SettingsCommandV1::PatchAppearance { patch } => {
+                    patch.clone().apply(next.appearance.as_mut().context("Appearance has not loaded")?)?;
+                }
+                _ => anyhow::bail!("Unsupported preference update"),
+            }
+        }
         next.validate()?;
         let path = path.context("Client preference storage is not configured")?;
         let document = serde_json::to_string(&next)?;
@@ -103,6 +111,7 @@ pub(super) async fn save(
         Ok(())
     }
     .await;
+    let written = next;
     if result.is_ok() {
         backend
             .lock()

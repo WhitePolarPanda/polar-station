@@ -93,7 +93,7 @@ pub const View = struct {
     recovery: Recovery = .{},
     can_fork: bool = false,
     diagnostics_section: ?[]const u8 = null,
-    context_preserves_form:bool=false,prepare_label:?[]const u8=null,can_prepare:bool=false,endpoints:[]const control.CodexEndpoint=&.{},
+    context_preserves_form:bool=false,tmux_notice:?[]const u8=null,prepare_label:?[]const u8=null,can_prepare:bool=false,endpoints:[]const control.CodexEndpoint=&.{},
     can_start_local_server:bool=false,server_starting:bool=false,server_start_label:[]const u8="Start local Codex app server",
     can_check_endpoint: bool = false, endpoint_checking: bool = false,
     end_preview: ?struct { confirmation: control.Confirmation } = null, end_loading: bool = false, end_completed: bool = false,

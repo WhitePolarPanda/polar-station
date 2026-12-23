@@ -27,15 +27,7 @@ public struct VoiceSettingsView: View {
     @State private var message = ""
     @State private var devices: [AVCaptureDevice] = []
     @State private var modeSaving = false
-    @State private var profiles: [String: Any] = [:]
-    @State private var profileName = ""
-    @State private var profileURL = ""
-    @State private var profileModel = ""
-    @State private var profileKey = ""
-    @State private var profileAPI = "audio_transcriptions"
-    @State private var profileWav = false
-    @State private var profileBusy = false
-    @State private var profileResult = ""
+    @State private var directAsr = false
     @State private var transcriptionMode = "realtime"
     @State private var transcriptionChoices: [[String: String]] = []
     @State private var outputMode="refine"
@@ -93,6 +85,7 @@ public struct VoiceSettingsView: View {
             case "shortcut": shortcutControls
             case "output": outputControls
             case "transcription": transcriptionControls
+            case "text_processing": serviceChoices("editing")
             case "terminology": terminologyControls
             case "learning": learningControls
             case "instructions": promptEditor
@@ -170,7 +163,8 @@ public struct VoiceSettingsView: View {
             voice["input_name"] = id.isEmpty && device != nil ? "System default" : device?.localizedName ?? "Unavailable"
         }
         voice["account_signed_in"] = status["signed_in"]
-        voice["direct_asr"] = (configuration["profiles"] as? [String: Any])?["asr"] is String
+        let api = configuration["profiles"] as? [String: Any]
+        voice["direct_asr"] = api?["asr"] is String || (api?["bindings"] as? [String: Any])?["asr"] is [String:Any]
         voice["setup_trial_verified"] = status["setup_trial_verified"]
         voice["service_available"] = accountObservation.failure == nil && !status.isEmpty
         var facts: [String:Any] = ["host": status.isEmpty ? "unknown" : "connected", "voice": voice]
@@ -276,79 +270,17 @@ public struct VoiceSettingsView: View {
             Text("Applies to the next recording. Hold the microphone button to choose an output.").font(.caption)
         }
     }
-    private func clearProfile() {
-        profileName = ""; profileURL = ""; profileModel = ""; profileKey = ""
-        profileResult = ""; profileWav = false
-    }
-    private func sendProfile(_ values: [String: Any], test: Bool = false) async {
-        guard !profileBusy else { return }
-        profileBusy = true
-        defer { profileBusy = false }
-        var payload = values
-        payload["op"] = test ? "voice_profile_test" : "voice_profile_update"
-        payload["revision"] = configuration["revision"]
-        guard let result = await request(payload) else {
-            profileResult = message
-            await reload()
-            return
-        }
-        if test {
-            profileResult = result["message"] as? String ?? ""
-        } else {
-            profiles = result
-            clearProfile()
-            await reload()
-        }
-    }
-    private var profileFields: [String: Any] {
-        ["adapter":profileAPI,"name":profileName,"model":profileModel,
-         "base_url":profileURL,"api_key":profileKey,"format":profileWav ? "wav" : "webm"]
-    }
-    private func profileChoices(_ title: String, _ kind: String) -> some View {
-        let rows = (profiles["choices"] as? [[String: Any]] ?? []).filter { $0["kind"] as? String == kind }
-        return VStack(alignment: .leading) {
-            Text(title).font(.headline)
-            ForEach(rows.indices, id: \.self) { index in
-                let row = rows[index]
-                let name = row["name"] as? String ?? ""
-                Button {
-                    Task { await sendProfile(["kind":kind,"name":name]) }
-                } label: {
-                    HStack {
-                        Text(row["label"] as? String ?? name)
-                        Spacer()
-                        if profiles[kind] as? String == name { Image(systemName:"checkmark") }
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-        }.disabled(profileBusy)
-    }
-    private var profileEditor: some View {
-        DisclosureGroup("Add an API profile") {
-            Picker("API", selection: $profileAPI) {
-                ForEach(profiles["adapters"] as? [[String:String]] ?? [], id: \.self) { item in
-                    Text(item["label"] ?? "").tag(item["id"] ?? "")
-                }
-            }
-            TextField("Profile name", text: $profileName)
-            TextField("Base URL including /v1", text: $profileURL)
-            TextField("Model", text: $profileModel)
-            SecureField("API key (optional)", text: $profileKey)
-            if profileAPI == "audio_transcriptions" { Toggle("Upload WAV instead of WebM", isOn: $profileWav) }
-            HStack {
-                Button("Test") { Task { await sendProfile(profileFields, test: true) } }
-                Button("Save and use") { Task { await sendProfile(profileFields) } }
-                Button("Cancel") { clearProfile() }
-            }
-            Text(profileResult).font(.caption).textSelection(.enabled)
-        }.disabled(profileBusy)
+    private func serviceChoices(_ purpose: String) -> some View {
+        AIServiceSettingsView(purpose:purpose, manage:{
+            navigation.navigate(.init(page:"ai_services"))
+        }, changed:{ active in
+            directAsr = active
+            Task { await reload() }
+        }).id(purpose)
     }
     private var transcriptionControls: some View {
         VStack(alignment: .leading, spacing: 12) {
-            profileChoices("Speech recognition", "asr")
-            profileChoices("Text refinement and learning", "editing")
-            Text(profiles["hint"] as? String ?? "").font(.caption)
-            profileEditor
+            serviceChoices("asr")
             Divider()
             ForEach(transcriptionChoices.indices, id: \.self) { index in
                 let choice = transcriptionChoices[index]
@@ -358,7 +290,7 @@ public struct VoiceSettingsView: View {
                         Spacer()
                         if choice["mode"] == transcriptionMode { Image(systemName: "checkmark") }
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(modeSaving || !(profiles["asr"] as? String ?? "").isEmpty)
+                }.buttonStyle(.plain).disabled(modeSaving || directAsr)
                 Divider()
             }
             Toggle("Use nearby context", isOn: $context)
@@ -465,13 +397,14 @@ public struct VoiceSettingsView: View {
         defer { refreshMenuValues() }
         devices = AVCaptureDevice.devices(for: .audio)
         if section == "shortcut", let result = await request(["op":"shortcut_modes"]) { shortcutChoices = result["choices"] as? [[String:String]] ?? [] }
-        if section == "transcription", let value = await request(["op":"voice_profiles"]) { profiles = value }
         if section == "transcription", let result = await request(["op":"transcription_modes"]) { transcriptionChoices = result["choices"] as? [[String:String]] ?? [] }
         if section == "account" || section == "home" { await accountObservation.read() }
         if ["home","learning"].contains(section), let result=await request(["op":"refine_learning"]){learning=result}
         if let result = await request(["op":"voice_settings"]), !modeSaving,
            (result["revision"] as? UInt64 ?? 0) >= (configuration["revision"] as? UInt64 ?? 0) {
             configuration=result
+            let api = result["profiles"] as? [String:Any]
+            directAsr = api?["asr"] is String || (api?["bindings"] as? [String:Any])?["asr"] is [String:Any]
             applyEditableSettings(result)
             transcriptionMode=result["transcription_mode"] as? String ?? "realtime"
             outputMode=result["output_mode"] as? String ?? "refine"

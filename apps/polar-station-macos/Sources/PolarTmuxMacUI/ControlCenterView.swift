@@ -123,13 +123,14 @@ public struct ControlCenterPresentation {
 }
 
 public struct ControlCenterView: View {
+    private let hideControlCenter: @MainActor () -> Void
     private let previewWorkspace: (@MainActor (String) -> Void)?
     private let workspacePreviewOnly: Bool
     public let projection: ControlCenterProjectionV1
     public let nativeLayoutView: NativeWorkspaceLayoutView?
     public let presentation: ControlCenterBodyPresentation
     public let backendAvailability: PolarStationBackendAvailability
-    public let liveSessions: [PolarTmuxSessionProjection]
+    public let liveSessions: [PolarTmuxSessionKey: PolarTmuxSessionProjection]
     public let inboxMessages: [InboxMessageProjectionV1]?
     private let inboxLoading: Bool
     private let inboxError: String?
@@ -159,6 +160,8 @@ public struct ControlCenterView: View {
     private let settingsContent: (SettingsNavigation.Route) -> AnyView
     @State private var codexSession: PolarTmuxSessionKey?
     @State private var codexBrowserOpen = false
+    @State private var mapRows = WorkspaceMapRows()
+    @State private var mapScrollPosition = ScrollPosition()
     public let submitSSHTarget:
         @MainActor (
             ControlCenterIntentV1,
@@ -169,13 +172,14 @@ public struct ControlCenterView: View {
     @State private var widthDragStart: CGFloat?
 
     public init(
+        hideControlCenter: @escaping @MainActor () -> Void = {},
         previewWorkspace: (@MainActor (String) -> Void)? = nil,
         workspacePreviewOnly: Bool = false,
         projection: ControlCenterProjectionV1,
         nativeLayoutView: NativeWorkspaceLayoutView? = nil,
         presentation: ControlCenterBodyPresentation,
         backendAvailability: PolarStationBackendAvailability = .starting,
-        liveSessions: [PolarTmuxSessionProjection] = [],
+        liveSessions: [PolarTmuxSessionKey: PolarTmuxSessionProjection] = [:],
         inboxMessages: [InboxMessageProjectionV1]? = nil,
         inboxLoading: Bool = false,
         inboxError: String? = nil,
@@ -215,6 +219,7 @@ public struct ControlCenterView: View {
         self.prepareSessionEditor = prepareSessionEditor
         self.sessionCreationRecovery = sessionCreationRecovery
         self.readSessionEditor = readSessionEditor
+        self.hideControlCenter = hideControlCenter
         self.previewWorkspace = previewWorkspace
         self.workspacePreviewOnly = workspacePreviewOnly
         self.projection = projection
@@ -273,12 +278,14 @@ public struct ControlCenterView: View {
                     WorkspaceMapView(
                         controlRevision: projection.controlRevision,
                         nativeView: nativeLayoutView,
-                        sessions: projection.sessions.rows,
-                        agents: projection.agentSessions,
-                        liveSessions: liveSessions,
+                        source: projection.workspaceSource,
+                        rows: mapRows,
+                        liveRuntime: liveSessions,
+                        scrollPosition: $mapScrollPosition,
                         restartCodex: workspacePreviewOnly ? nil : applicationShortcuts.openCodexRestart,
                         emitIntent: emitIntent
                     )
+                    .onDisappear { mapRows.close() }
                     .frame(width: bodyPresentation.mapWidth)
                     .frame(maxHeight: .infinity)
 
@@ -290,11 +297,6 @@ public struct ControlCenterView: View {
     public var body: some View {
         let bodyPresentation = presentation
         let columbusVisible = bodyPresentation.inboxVisible && bodyPresentation.focusedInboxMessageID == nil
-        let liveTabs = NativeWorkspaceLayoutProjection.tabs(
-            nativeView: nativeLayoutView,
-            sessions: projection.sessions.rows,
-            liveSessions: liveSessions
-        )
 
         VStack(spacing: 0) {
             ControlHeaderView(
@@ -309,44 +311,48 @@ public struct ControlCenterView: View {
                 emitIntent: emitIntent,
                 openConnections: { settingsNavigation.open(.init(page: "setup", remote: true)) },
                 submitSSHTarget: submitSSHTarget,
+                hideControlCenter: hideControlCenter,
                 previewWorkspace: previewWorkspace
             )
 
             Divider()
 
             ZStack(alignment: .topLeading) {
-              HStack(spacing: 0) {
-                if bodyPresentation.sessionsVisible {
-                    SessionLibraryView(
-                        projection: projection.sessions,
-                        connections: projection.connections,
-                        endpointStates: projection.codexEndpointStates,
-                        groups: projection.sessionGroups,
-                        agentSessions: projection.agentSessions,
-                        nativeLayoutView: nativeLayoutView,
-                        controlRevision: projection.controlRevision,
-                        dismiss: { emitPresentationAction(.toggleSessions) },
-                        emitIntent: emitIntent,
-                        navigateToSessionPane: navigateToSessionPane,
-                        submitOperation: { intent, completion in
-                            guard !workspacePreviewOnly else {
-                                completion("Switch to this Workspace before assigning or editing Sessions.")
-                                return
-                            }
-                            submitSSHTarget(intent, completion)
-                        },
-                        readSessionEditor: readSessionEditor,
-                        applicationShortcuts: applicationShortcuts,
-                        prepareEditor: prepareSessionEditor,
-                        creationRecovery: sessionCreationRecovery,
-                        readOnly: workspacePreviewOnly
-                    )
-                    .frame(width: bodyPresentation.mapWidth)
-                } else {
-                    layoutRegion
+              if bodyPresentation.selectedTab == .layout {
+                LayoutSidebar(sessionsVisible: bodyPresentation.sessionsVisible) {
+                    if bodyPresentation.sessionsVisible {
+                        SessionLibraryView(
+                            projection: projection.sessions,
+                            connections: projection.connections,
+                            endpointStates: projection.codexEndpointStates,
+                            groups: projection.sessionGroups,
+                            agentSessions: projection.agentSessions,
+                            nativeLayoutView: nativeLayoutView,
+                            controlRevision: projection.controlRevision,
+                            dismiss: { emitPresentationAction(.toggleSessions) },
+                            emitIntent: emitIntent,
+                            navigateToSessionPane: navigateToSessionPane,
+                            submitOperation: { intent, completion in
+                                guard !workspacePreviewOnly else {
+                                    completion("Switch to this Workspace before assigning or editing Sessions.")
+                                    return
+                                }
+                                submitSSHTarget(intent, completion)
+                            },
+                            readSessionEditor: readSessionEditor,
+                            applicationShortcuts: applicationShortcuts,
+                            prepareEditor: prepareSessionEditor,
+                            creationRecovery: sessionCreationRecovery,
+                            readOnly: workspacePreviewOnly
+                        )
+                        .frame(width: bodyPresentation.mapWidth)
+                    } else {
+                        layoutRegion
+                    }
                 }
+                .frame(width: bodyPresentation.preferredWidth)
+                .frame(maxHeight: .infinity)
               }
-              .modifier(ControlCenterPageVisibility(active: bodyPresentation.selectedTab == .layout, width: bodyPresentation.preferredWidth))
               SettingsPane(navigation: settingsNavigation, content: settingsContent)
                 .onAppear { settingsNavigation.observe(.init(projection)) }
                 .onChange(of: SettingsNavigation.AgentCatalog(projection)) { settingsNavigation.observe($0) }
@@ -449,6 +455,43 @@ public struct ControlCenterView: View {
             }
             Spacer(minLength: 0)
         }
+    }
+}
+
+/// Keep native control identity across Layout switches. SwiftUI builds only the
+/// selected page and the other host is outside the window and responder chain.
+private struct LayoutSidebar<Content: View>: NSViewRepresentable {
+    let sessionsVisible: Bool
+    @ViewBuilder let content: Content
+
+    final class Container: NSView {
+        private var map: NSHostingView<AnyView>?
+        private var sessions: NSHostingView<AnyView>?
+
+        func show(_ page: AnyView, sessionsVisible: Bool) {
+            let host: NSHostingView<AnyView>
+            if let existing = sessionsVisible ? sessions : map {
+                host = existing
+                host.rootView = page
+            } else {
+                host = NSHostingView(rootView: page)
+                host.sizingOptions = []
+                host.autoresizingMask = [.width, .height]
+                if sessionsVisible { sessions = host } else { map = host }
+            }
+            guard host.superview !== self else { return }
+            (sessionsVisible ? map : sessions)?.removeFromSuperview()
+            host.frame = bounds
+            addSubview(host)
+        }
+    }
+
+    func makeNSView(context: Context) -> Container { Container() }
+
+    func updateNSView(_ view: Container, context: Context) {
+        let page = content.stationTheme()
+            .environment(\.stationToolSetupPorts, context.environment.stationToolSetupPorts)
+        view.show(AnyView(page), sessionsVisible: sessionsVisible)
     }
 }
 

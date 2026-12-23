@@ -159,7 +159,7 @@ pub(super) fn target_command(target:&TmuxTarget,script:&str)->Result<Command> {
     };
     Ok(command)
 }
-async fn output(command: &mut Command) -> Result<Vec<u8>> {
+pub(super) async fn output(command: &mut Command) -> Result<Vec<u8>> {
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())

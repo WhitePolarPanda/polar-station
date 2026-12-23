@@ -164,6 +164,7 @@ struct PackedDetailReply {
     expired: bool,
     history_scope: Option<String>,
     conversation_revision: Option<String>,
+    target_label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,6 +186,7 @@ pub fn encode_detail_reply(value: Value) -> io::Result<Vec<u8>> {
     let resume: uuid::Uuid =
         serde_json::from_value(value["history_resume"].clone()).map_err(io::Error::other)?;
     let data = PackedDetailReply {
+        target_label: row.target_label,
         title: row.title,
         kind: row.kind,
         status: row.status,
@@ -212,6 +214,7 @@ pub fn decode_detail_reply(data: &[u8], locator: &MobileSessionLocatorV1) -> io:
     let (&flags, rest) = data.split_first().ok_or_else(invalid)?;
     let reply: PackedDetailReply = decoded(&decode_body(flags, rest, MOBILE_MAX_MESSAGE_BYTES)?)?;
     let row = MobileStationSessionV1 {
+        target_label: reply.target_label,
         locator: locator.clone(),
         kind: reply.kind,
         title: reply.title,

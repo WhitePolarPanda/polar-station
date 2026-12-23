@@ -31,6 +31,7 @@ public struct ControlHeaderView: View {
     public let openConnections: @MainActor () -> Void
     @State private var awaitingDetachConfirmation = false
     @State private var awaitingDeleteConfirmation = false
+    private let hideControlCenter: @MainActor () -> Void
     private let previewWorkspace: (@MainActor (String) -> Void)?
     @State private var archiveTarget: String?
 
@@ -50,8 +51,10 @@ public struct ControlHeaderView: View {
             ControlCenterIntentV1,
             @escaping @MainActor (String?) -> Void
         ) -> Void,
+        hideControlCenter: @escaping @MainActor () -> Void = {},
         previewWorkspace: (@MainActor (String) -> Void)? = nil
     ) {
+        self.hideControlCenter = hideControlCenter
         self.previewWorkspace = previewWorkspace
         self.projection = projection
         self.deleteWorkspaceAction = deleteWorkspaceAction
@@ -75,7 +78,18 @@ public struct ControlHeaderView: View {
                 workspacePicker
             }
 
+            Spacer(minLength: 0)
             connectionBadge(projection.connection, attentionBadge: attentionBadge)
+                .frame(width: 30, height: 30)
+            Button {
+                tabTitleDraft = nextTabTitle
+                addingTab = true
+            } label: {
+                Image(systemName: "plus").frame(width: 30, height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Add Tab")
+            .help("Add Tab")
             Menu {
                 if let renameAction = projection.renameAction {
                     editorButton(
@@ -87,14 +101,6 @@ public struct ControlHeaderView: View {
                     }
                 }
 
-
-                editorButton(
-                    projection.addTab,
-                    systemImage: "plus"
-                ) {
-                    tabTitleDraft = nextTabTitle
-                    addingTab = true
-                }
 
                 ProjectedActionButton(
                     action: projection.refresh,
@@ -113,8 +119,18 @@ public struct ControlHeaderView: View {
                         emitIntent: invoke
                     )
                 }
-            } label: { Image(systemName: "ellipsis") }
+            } label: { Image(systemName: "ellipsis").frame(width: 30, height: 30) }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 30, height: 30)
+            .accessibilityLabel("Workspace actions")
             .help("Workspace actions")
+            Button { hideControlCenter() } label: {
+                Image(systemName: "xmark").frame(width: 30, height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Hide Control Center")
+            .help("Hide Control Center")
 
         }
         .padding(.horizontal, 6)
@@ -388,7 +404,7 @@ public struct ControlHeaderView: View {
     }
 
     private var nextTabTitle: String {
-        "Tab"
+        "Tab \((nativeWorkspaceView?.tabs.count ?? 0) + 1)"
     }
 
     private func trimmed(_ value: String) -> String {

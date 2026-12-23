@@ -175,6 +175,7 @@ import PolarTmuxMacUI
 }
 
 struct WorkspaceLayoutDetail: View {
+    @State private var mapRows = WorkspaceMapRows()
     @ObservedObject var manager: WorkspaceManagerWindow
     @ObservedObject var model: ControlCenterStore
     let liveLayout: NativeWorkspaceLayoutView?
@@ -236,11 +237,12 @@ struct WorkspaceLayoutDetail: View {
                 WorkspaceMapView(
                     controlRevision: model.projection?.controlRevision ?? 0,
                     nativeView: layout,
-                    sessions: model.projection?.sessions.rows ?? [],
-                    agents: model.projection?.agentSessions ?? [],
-                    liveSessions: Array(model.sessionRuntime.values),
+                    source: model.projection?.workspaceSource,
+                    rows: mapRows,
+                    liveRuntime: model.sessionRuntime,
                     expanded: true, readOnly: manager.isPreview
                 ) { if !manager.isPreview { emit($0) } }
+                .onDisappear { mapRows.close() }
                 .id(manager.selected)
             }
             if !manager.message.isEmpty { Text(manager.message).foregroundStyle(.secondary) }
@@ -288,7 +290,9 @@ extension WorkspaceManagerWindow {
                     guard response.type=="resolved",let associations=response.associations else {throw PolarStationNativeWorkspaceError.invalidStructure}
                     let resolved=try Self.transfer(["action":"resolve_native","native":native,"associations":try object(associations),"polar_instances":try object(connections?.polarInstances ?? [])])
                     if resolved["changed"] as? Bool == true {
-                        let bytes=try JSONSerialization.data(withJSONObject:resolved["native"] ?? [:])
+                        let bytes=try JSONSerialization.data(withJSONObject:[
+                            "intent":"resolve_workspace","workspace_revision":w.revision,
+                            "associations":try object(associations),"polar_instances":try object(connections?.polarInstances ?? [])])
                         try await dispatch("resolve_commit",id,String(decoding:bytes,as:UTF8.self))
                     }
                 }
@@ -415,6 +419,7 @@ extension WorkspaceManagerWindow {
     private var message = ""
     private var catalog:[String:Any]?
     private var prepared:[String:Any] = [:]
+    private var protection:[String:Any] = ["intent":"verify"]
     private var preview:[String:Any]?
     private var waiting = false
     private var window:NSWindow?
@@ -457,11 +462,13 @@ extension WorkspaceManagerWindow {
         Task {
             do {
                 guard var catalog = try JSONSerialization.jsonObject(with:capture()) as? [String:Any] else { throw PolarTmuxLocalIPCError.invalidJSON }
+                protection = ["intent":"verify"]
                 let initial = try WorkspaceManagerWindow.transfer(["action":"prepare_catalog","catalog":catalog])
                 let bindings = initial["bindings"] as? [Any] ?? [], targets = initial["target_ids"] as? [String] ?? []
                 if !bindings.isEmpty || !targets.isEmpty {
                     let exported = try await host(["type":"export_content","bindings":bindings,"target_ids":targets])
                     guard let bundle = exported.bundle,let sources = exported.sources else { throw PolarTmuxLocalIPCError.invalidJSON }
+                    protection = ["intent":"protect_catalog","bundle":try object(bundle),"sources":try object(sources)]
                     catalog = try WorkspaceManagerWindow.transfer(["action":"protect_catalog","catalog":catalog,"bundle":object(bundle),"sources":object(sources)])
                 }
                 self.catalog = catalog
@@ -478,7 +485,7 @@ extension WorkspaceManagerWindow {
         busy = true; message = "Saving Workspaces before switching…"; project()
         Task {
             do {
-                try await save(JSONSerialization.data(withJSONObject:catalog))
+                try await save(JSONSerialization.data(withJSONObject:["base_revision":catalog["catalog_revision"] ?? 0,"edit":protection]))
                 try await suspend()
                 waiting = true
                 let result = try await backend(["action":"switch","preview_id":preview["preview_id"] ?? ""])
@@ -497,8 +504,8 @@ extension WorkspaceManagerWindow {
                 guard let catalog = try JSONSerialization.jsonObject(with:capture()) as? [String:Any] else { throw PolarTmuxLocalIPCError.invalidJSON }
                 let sources = try WorkspaceManagerWindow.transfer(["action":"prepare_catalog","catalog":catalog])
                 let resolved = try await host(["type":"resolve","sources":sources["sources"] ?? []])
-                let updated = try WorkspaceManagerWindow.transfer(["action":"resolve_catalog","catalog":catalog,"associations":object(resolved.associations ?? []),"polar_instances":object(connections.polarInstances)])
-                try await save(JSONSerialization.data(withJSONObject:updated))
+                let edit: [String:Any] = ["intent":"resolve_catalog","associations":try object(resolved.associations ?? []),"polar_instances":try object(connections.polarInstances)]
+                try await save(JSONSerialization.data(withJSONObject:["base_revision":catalog["catalog_revision"] ?? 0,"edit":edit]))
                 busy = false; message = "Backend connected. Configure missing Hosts to reconnect unavailable original Sessions."
                 restore?(); project()
             } catch { failed(error.localizedDescription) }

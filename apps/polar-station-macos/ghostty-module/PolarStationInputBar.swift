@@ -1,5 +1,6 @@
 #if POLAR_STATION
 import AppKit
+import SwiftUI
 import Foundation
 import GhosttyKit
 import PolarTmuxHostClient
@@ -127,7 +128,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     private let ideaMore = NSPopUpButton(frame: .zero, pullsDown: true)
     private let ideaTheme = NSPopUpButton(frame: .zero, pullsDown: true)
     var paneChoices: (() -> [StationPaneChoice])?
-    var choosePane: ((StationPaneChoice, Bool) -> Void)?
+    var choosePane: ((StationPaneChoice, Bool, @escaping @MainActor () -> Void) -> Void)?
     private let paneButton = NSButton(title: "▾", target: nil, action: nil)
     private let pageSlot = NSStackView()
     var historyBar: ((String) -> FileHistoryBar?)?
@@ -375,24 +376,113 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         }
         resizeEditor()
     }
+    private var panePopover: NSPopover?
+
     @objc private func openPanes() {
         guard !activeTextEditor.hasMarkedText(), let rows = paneChoices?(), !rows.isEmpty else { return }
         restoreEditor = editorHasFocus
-        let menu = NSMenu()
-        for row in rows {
-            let entry = menu.addItem(withTitle: row.label, action: #selector(pickPane(_:)), keyEquivalent: "")
-            entry.target = self
-            entry.image = row.image
-            entry.representedObject = row
-            entry.state = row.id == paneID ? .on : .off
+        let popup = NSPopover()
+        popup.behavior = .transient
+        popup.animates = false
+        let view = PaneActions(rows: rows, selected: paneID) { [weak self, weak popup] item in
+            guard let self, let item else { popup?.close(); return }
+            self.commitDraft()
+            switch item.action {
+            case .visibility, .reorder, .move:
+                self.choosePane?(item, false) { [weak self, weak popup] in
+                    guard let self, let popup, self.panePopover === popup, popup.isShown,
+                          let host = popup.contentViewController as? NSHostingController<PaneActions> else { return }
+                    guard let latest = self.paneChoices?(), latest.isEmpty || latest.first?.tab == item.tab
+                    else { popup.close(); return }
+                    var updated = host.rootView
+                    updated.rows = latest
+                    // The editor binding can arrive after the layout change.
+                    let active = self.paneID ?? updated.selected
+                    let row = latest.first { $0.id == active }
+                    let preferred = row?.hidden == false ? active : row?.replacement ?? item.replacement
+                    updated.selected = latest.first { !$0.hidden && $0.id == preferred }?.id
+                        ?? latest.first { !$0.hidden }?.id
+                    host.rootView = updated
+                }
+            case .select:
+                popup?.close()
+                self.choosePane?(item, self.restoreEditor) {}
+            }
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: paneButton.bounds.maxY + 2), in: paneButton)
+        popup.contentViewController = NSHostingController(rootView: view)
+        panePopover = popup
+        popup.show(relativeTo: paneButton.bounds, of: paneButton, preferredEdge: .maxY)
     }
-    @objc private func pickPane(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? StationPaneChoice else { return }
-        commitDraft()
-        choosePane?(item, restoreEditor)
+
+    private struct PaneActions: View {
+        var rows: [StationPaneChoice]
+        var selected: String?
+        let finish: (StationPaneChoice?) -> Void
+        @State private var cursorID: String?
+        @FocusState private var focused: Bool
+        private var current: Int { rows.firstIndex { $0.id == (cursorID ?? selected) } ?? 0 }
+
+        var body: some View {
+            VStack(spacing: 3) {
+                if rows.isEmpty { Text("No Panes in this Tab").foregroundStyle(.secondary).padding(8) }
+                ForEach(rows, id: \.id) { row in
+                    HStack(spacing: 6) {
+                        Button { finish(row) } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "checkmark").opacity(row.id == selected ? 1 : 0)
+                                if let image = row.image { Image(nsImage: image) }
+                                Text(String(row.number)).monospacedDigit()
+                                Text(row.title).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if let host = row.host { Text(host).foregroundStyle(.secondary).lineLimit(1).frame(maxWidth: 105, alignment: .trailing) }
+                            }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                        }.help(row.label).accessibilityLabel(row.label)
+                        action(row, row.hidden ? "eye.slash" : "eye", row.visibilityLabel, row.canToggle ? .visibility : nil)
+                        action(row, "chevron.up", "Move Up", row.up.map(StationPaneChoice.Action.reorder))
+                        action(row, "chevron.down", "Move Down", row.down.map(StationPaneChoice.Action.reorder))
+                        Menu {
+                            ForEach(row.destinations, id: \.id) { target in
+                                Button(target.title) { submit(row, .move(target.id)) }
+                            }
+                        } label: {
+                            Image(systemName: "rectangle.portrait.and.arrow.right").frame(width: 24, height: 24)
+                        }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                            .disabled(row.destinations.isEmpty).help("Move to Other Tab")
+                            .accessibilityLabel("Move to Other Tab")
+                    }
+                    .padding(.horizontal, 8).frame(height: 32)
+                    .background(rows[current].id == row.id ? Color.accentColor.opacity(0.22) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .buttonStyle(.plain).padding(8).frame(width: 480)
+            .focusable().focused($focused).onAppear { focused = true }
+            .onMoveCommand { direction in
+                guard !rows.isEmpty else { return }
+                if direction == .up { cursorID = rows[max(0, current - 1)].id }
+                if direction == .down { cursorID = rows[min(rows.count - 1, current + 1)].id }
+            }
+            .onExitCommand { finish(nil) }
+            .onKeyPress(.return) { if !rows.isEmpty { finish(rows[current]) }; return .handled }
+        }
+
+        private func action(_ row: StationPaneChoice, _ icon: String, _ label: String,
+                            _ value: StationPaneChoice.Action?) -> some View {
+            Button { if let value { submit(row, value) } } label: {
+                Image(systemName: icon).frame(width: 24, height: 24).contentShape(Rectangle())
+            }.disabled(value == nil).help(label).accessibilityLabel(label + " " + row.title)
+        }
+
+        private func submit(_ row: StationPaneChoice, _ action: StationPaneChoice.Action) {
+            if case .reorder = action { cursorID = row.id }
+            if case .visibility = action { cursorID = nil }
+            if case .move = action { cursorID = nil }
+            var item = row
+            item.action = action
+            finish(item)
+        }
     }
+
     private let tools = NSPopUpButton(frame: .zero, pullsDown: true)
     private var ideaItems: [String: NSMenuItem] = [:]
     private var isIdea = false

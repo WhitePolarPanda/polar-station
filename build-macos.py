@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-STATION_VERSION = '0.2.0'
+STATION_VERSION = '0.3.0'
 
 
 def run(*command, **kwargs):

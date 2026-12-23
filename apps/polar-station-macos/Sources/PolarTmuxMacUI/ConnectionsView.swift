@@ -403,7 +403,7 @@ public struct ConnectionsView: View {
            key.wait_for_unlock == true, let readSSH {
             submitting = true
             Task { @MainActor in
-                guard await formBuffer.unlockSSHKey(key, using: readSSH) else { submitting = false; return }
+                guard await formBuffer.setSSHKeyAccess(key, using: readSSH) else { submitting = false; return }
                 checkTarget(target)
             }
             return
@@ -510,10 +510,19 @@ public struct ConnectionsView: View {
                     Button("Unlock and connect") {
                         Task { @MainActor in
                             guard let readSSH else { return }
-                            _ = await formBuffer.unlockSSHKey(key, using: readSSH)
+                            _ = await formBuffer.setSSHKeyAccess(key, using: readSSH)
                         }
                     }
                     Text(add.waiting_hosts.joined(separator: ", ")).font(.caption)
+                }
+                if add?.can_release_card == true, let key = add?.selected_key {
+                    Button("Lock & release card") {
+                        Task { @MainActor in
+                            guard let readSSH else { return }
+                            _ = await formBuffer.setSSHKeyAccess(key, lockCard: true, using: readSSH)
+                        }
+                    }
+                    Text("Locks all slots on this card. Connected hosts stay online.").font(.caption)
                 }
                 if let add, add.device_keys_supported {
                     Divider()
@@ -533,7 +542,7 @@ public struct ConnectionsView: View {
                             HStack(spacing: 8) { hostKeyActions }
                             VStack(alignment: .leading, spacing: 8) { hostKeyActions }
                         }.buttonStyle(.bordered).disabled(!add.can_edit_key)
-                        if sidebarAction != "edit_ssh" && !newMachine && add.selected_key?.source != "station_private" && add.selected_key?.source != "password_fido2" {
+                        if sidebarAction != "edit_ssh" && !newMachine && add.selected_key?.source != "station_private" && add.selected_key?.source != "password_fido2" && add.selected_key?.source != "piv" {
                             Toggle("Wait for unlock at startup", isOn: Binding(get: { add.selected_key?.wait_for_unlock == true }, set: { enabled in
                                 guard var key = add.selected_key else { return }
                                 key.wait_for_unlock = enabled

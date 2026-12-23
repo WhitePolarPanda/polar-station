@@ -1,3 +1,4 @@
+pub mod native;
 use crate::error::{WorkspaceError, WorkspaceErrorCode};
 use crate::model::{WorkspaceCatalog, WORKSPACE_SCHEMA_VERSION};
 use crate::validation::validate_catalog;

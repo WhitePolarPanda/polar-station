@@ -12,6 +12,7 @@ const directory_browser = @import("session_directory_window.zig");
 pub const State = struct {
     recovery_menu: ?*gtk.MenuButton = null,
     recovery_body: ?*gtk.Box = null,
+    tmux_notice:?*gtk.Label=null,
     prepare_tools:?*gtk.Button=null,
     start_server:?*gtk.Button=null,
     normal_scope: ?*gtk.Box = null,
@@ -233,6 +234,11 @@ pub fn create(comptime C: type, self: *C) void {
     const recover_menu = menu("Recover…", recover_scroll.as(gtk.Widget));
     self.editor.recovery_menu = recover_menu;
     scope.append(recover_menu.as(gtk.Widget));
+    const notice = label("");
+    notice.as(gtk.Widget).addCssClass("warning");
+    notice.as(gtk.Widget).setVisible(0);
+    self.editor.tmux_notice = notice;
+    scope.append(notice.as(gtk.Widget));
     const prepare=gtk.Button.newWithLabel("Prepare tools");prepare.as(gtk.Widget).setVisible(0);
     self.editor.prepare_tools=prepare;scope.append(prepare.as(gtk.Widget));
     _=gtk.Button.signals.clicked.connect(prepare,*C,C.prepareToolsClicked,self,.{});

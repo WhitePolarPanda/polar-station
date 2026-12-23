@@ -100,6 +100,21 @@ enum TopologyObservation {
 }
 
 #[derive(Debug, Clone)]
+struct AttachSlots {
+    total: Arc<tokio::sync::Semaphore>,
+    passive: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for AttachSlots {
+    fn default() -> Self {
+        Self {
+            total: Arc::new(tokio::sync::Semaphore::new(4)),
+            passive: Arc::new(tokio::sync::Semaphore::new(3)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RegisteredTarget {
     ssh_connection_requested: Arc<AtomicBool>,
     identity: Option<polar_ssh::DeviceKey>,
@@ -113,6 +128,7 @@ pub struct RegisteredTarget {
     revision: Arc<AtomicU64>,
     configuration_revision: u64,
     operation_gate: Arc<RwLock<()>>,
+    attach_slots: AttachSlots,
     observed_topology: Arc<StdMutex<TopologyObservation>>,
     control: watch::Sender<Option<TargetControlConnection>>,
 }
@@ -413,6 +429,21 @@ impl RegisteredTarget {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    // Reserve one of four setup slots for the selected terminal. Never hold a
+    // slot for the lifetime of a PTY or while waiting for the SSH supervisor.
+    pub(crate) async fn attach_slot(
+        &self,
+        selected: bool,
+    ) -> (tokio::sync::OwnedSemaphorePermit, Option<tokio::sync::OwnedSemaphorePermit>) {
+        let passive = if selected {
+            None
+        } else {
+            Some(self.attach_slots.passive.clone().acquire_owned().await.expect("passive slots open"))
+        };
+        let slot = self.attach_slots.total.clone().acquire_owned().await.expect("attach slots open");
+        (slot, passive)
+    }
+
     pub fn operation_gate(&self) -> Arc<RwLock<()>> {
         Arc::clone(&self.operation_gate)
     }
@@ -597,6 +628,7 @@ impl TargetRegistry {
             revision: Arc::new(AtomicU64::new(1)),
             configuration_revision: 1,
             operation_gate: Arc::new(RwLock::new(())),
+            attach_slots: AttachSlots::default(),
             observed_topology: Arc::new(StdMutex::new(TopologyObservation::default())),
             control: watch::channel(None).0,
         };
@@ -668,6 +700,7 @@ impl TargetRegistry {
                     revision: Arc::new(AtomicU64::new(1)),
                     configuration_revision: 1,
                     operation_gate: Arc::new(RwLock::new(())),
+                    attach_slots: AttachSlots::default(),
                     observed_topology: Arc::new(StdMutex::new(TopologyObservation::default())),
                     control: watch::channel(None).0,
                 },
@@ -884,6 +917,7 @@ impl TargetRegistry {
                     revision: Arc::new(AtomicU64::new(revision)),
                     configuration_revision: self.allocate_configuration_revision()?,
                     operation_gate: Arc::new(RwLock::new(())),
+                    attach_slots: AttachSlots::default(),
                     observed_topology: Arc::new(StdMutex::new(TopologyObservation::default())),
                     control: watch::channel(None).0,
                 },

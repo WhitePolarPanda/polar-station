@@ -1,4 +1,4 @@
-//! Atomic XDG persistence for the Linux-owned Workspace V2 mapping.
+//! Workspace V2 mapping and XDG path. Only the Rust persistence worker accesses files.
 //!
 //! The persisted document contains only native Workspace, Tab, Pane, order,
 //! selection, mode, and Pane-to-Session bindings. Backend lifecycle and
@@ -12,6 +12,7 @@ const renderpkg = @import("workspace_rendering.zig");
 pub const schema_version: u32 = 2;
 
 const PersistedPane = struct {
+    hidden: bool = false,
     source: ?@import("portable_content.zig").Source = null,
     id: []const u8,
     execution_target_id: ?[]const u8 = null,
@@ -46,6 +47,7 @@ const PersistedWorkspace = struct {
 };
 
 const PersistedCatalogEnvelope = struct {
+    legacy_settings: []const LegacySettingsScope = &.{},
     schema_version: u32 = schema_version,
     catalog_revision: u64 = 1,
     archived_workspace_ids: []const []const u8 = &.{},
@@ -170,6 +172,9 @@ pub const OwnedCatalog = struct {
 
     arena: std.heap.ArenaAllocator,
     value: Catalog,
+    // Unchanged records move with a receipt, with no chain of old generations.
+    // The startup decoder owns a single arena until the first receipt.
+    records: []?std.heap.ArenaAllocator = &.{},
 
     pub fn clone(
         allocator: std.mem.Allocator,
@@ -190,6 +195,7 @@ pub const OwnedCatalog = struct {
     }
 
     pub fn deinit(self: *OwnedCatalog) void {
+        for (self.records) |*record| if (record.*) |*owner| owner.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -241,48 +247,6 @@ pub const Store = struct {
         self.* = undefined;
     }
 
-    pub fn load(self: *const Store) !?OwnedCatalog {
-        const content = std.Io.Dir.cwd().readFileAlloc(global.io(), self.path, self.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer self.allocator.free(content);
-        return try decodeCatalog(self.allocator, content);
-    }
-
-    /// Writes, fsyncs, atomically renames, then reads the mapping back before
-    /// reporting success. A failed verification never becomes the in-memory
-    /// authority.
-    pub fn save(
-        self: *const Store,
-        catalog: Catalog,
-    ) !void {
-        const document = try encodeCatalog(self.allocator, catalog);
-        defer self.allocator.free(document);
-        const parent = std.fs.path.dirname(self.path) orelse
-            return error.InvalidPath;
-        try std.Io.Dir.cwd().createDirPath(global.io(), parent);
-        const temporary_path = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}.tmp",
-            .{self.path},
-        );
-        defer self.allocator.free(temporary_path);
-        const file = try std.Io.Dir.createFileAbsolute(global.io(), temporary_path, .{
-            .truncate = true,
-            .permissions = .fromMode(0o600),
-        });
-        errdefer std.Io.Dir.deleteFileAbsolute(global.io(), temporary_path) catch {};
-        defer file.close(global.io());
-        try file.writeStreamingAll(global.io(), document);
-        try file.sync(global.io());
-        try std.Io.Dir.renameAbsolute(temporary_path, self.path, global.io());
-        var read_back = (try self.load()) orelse return error.ReadBackMismatch;
-        defer read_back.deinit();
-        if (!catalogEqual(catalog, read_back.value)) {
-            return error.ReadBackMismatch;
-        }
-    }
 };
 
 pub fn encodeCatalog(
@@ -327,6 +291,7 @@ fn persistedWorkspace(
         for (tab.panes, 0..) |pane, pane_index| {
             panes[pane_index] = .{
                 .id = pane.id,
+                .hidden = pane.hidden,
                 .execution_target_id = if (pane.isTerminal()) pane.execution_target_id else null,
                 .tmux_session_id = if (pane.isTerminal()) pane.tmux_session_id else null,
                 .content = pane.content,
@@ -411,7 +376,7 @@ fn decodeCatalogInternal(allocator: std.mem.Allocator, json: []const u8, repair_
                 .{ .allocate = .alloc_always, .ignore_unknown_fields = false },
             );
             defer parsed.deinit();
-            break :blk try nativeCatalog(
+            var decoded = try nativeCatalog(
                 alloc,
                 parsed.value.catalog_revision,
                 parsed.value.selected_workspace_id,
@@ -419,6 +384,10 @@ fn decodeCatalogInternal(allocator: std.mem.Allocator, json: []const u8, repair_
                 parsed.value.archived_workspace_ids,
                 parsed.value.workspaces,
             );
+            const scopes = try alloc.dupe(LegacySettingsScope, parsed.value.legacy_settings);
+            for (scopes) |*scope| scope.workspace_id = try alloc.dupe(u8,scope.workspace_id);
+            decoded.legacy_settings = scopes;
+            break :blk decoded;
         },
         else => return error.UnsupportedSchemaVersion,
     };
@@ -529,6 +498,72 @@ fn nativeCatalog(
     };
 }
 
+/// A committed patch is a projection, never a file read. Preserve records
+/// for other windows, including their transport-only fields, without JSON I/O.
+pub fn applyReceipt(allocator: std.mem.Allocator, previous: *OwnedCatalog, bytes: []const u8) !OwnedCatalog {
+    const prior = previous.value;
+    var change = try std.json.parseFromSlice(PersistedCatalogEnvelope, allocator, bytes, .{});
+    defer change.deinit();
+    const delta = change.value;
+    if (delta.catalog_revision != try std.math.add(u64, prior.catalog_revision, 1)) return error.StaleWorkspaceRevision;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var value = prior;
+    value.catalog_revision = delta.catalog_revision;
+    value.selected_workspace_id = try a.dupe(u8, delta.selected_workspace_id);
+    value.open_workspace_ids = try cloneStrings(a, delta.open_workspace_ids);
+    value.archived_workspace_ids = try cloneStrings(a, delta.archived_workspace_ids);
+    value.legacy_settings = try a.dupe(LegacySettingsScope, prior.legacy_settings);
+    for (value.legacy_settings) |*scope| scope.workspace_id = try a.dupe(u8, scope.workspace_id);
+    var added: usize = 0;
+    for (delta.workspaces) |updated| {
+        for (prior.workspaces) |old| {
+            if (std.mem.eql(u8, updated.id, old.workspace_id)) break;
+        } else added += 1;
+    }
+    const workspaces = try a.alloc(renderpkg.Snapshot, prior.workspaces.len + added);
+    const records = try a.alloc(?std.heap.ArenaAllocator, workspaces.len);
+    @memset(records, null);
+    errdefer for (records) |*record| { if (record.*) |*owner| owner.deinit(); };
+    var applied: usize = 0;
+    for (prior.workspaces, 0..) |old, i| {
+        for (delta.workspaces) |updated| {
+            if (!std.mem.eql(u8, updated.id, old.workspace_id)) continue;
+            records[i] = std.heap.ArenaAllocator.init(allocator);
+            workspaces[i] = try nativeWorkspace(records[i].?.allocator(), updated);
+            applied += 1;
+            break;
+        } else if (previous.records.len != 0) {
+            workspaces[i] = old;
+        } else {
+            records[i] = std.heap.ArenaAllocator.init(allocator);
+            workspaces[i] = try deepCloneFromDecoded(records[i].?.allocator(), old);
+        }
+    }
+    for (delta.workspaces) |updated| {
+        for (prior.workspaces) |old| {
+            if (std.mem.eql(u8, updated.id, old.workspace_id)) break;
+        } else {
+            const i = workspaces.len - added;
+            records[i] = std.heap.ArenaAllocator.init(allocator);
+            workspaces[i] = try nativeWorkspace(records[i].?.allocator(), updated);
+            added -= 1;
+            applied += 1;
+        }
+    }
+    if (applied != delta.workspaces.len) return error.UnknownWorkspace;
+    value.workspaces = workspaces;
+    try validateCatalog(value);
+    // Transfer only after every fallible decode and validation has succeeded.
+    for (records, 0..) |*record, i| {
+        if (record.* != null) continue;
+        record.* = previous.records[i];
+        previous.records[i] = null;
+    }
+    return .{ .arena = arena, .value = value, .records = records };
+}
+
 fn nativeWorkspace(
     alloc: std.mem.Allocator,
     workspace: PersistedWorkspace,
@@ -588,7 +623,7 @@ pub fn nativePane(
         if (pane.source != null) return error.InvalidPane;
         if (pane.execution_target_id != null or pane.tmux_session_id != null) return error.InvalidPane;
         const copy = try content.clone(allocator);
-        return .{ .id = try allocator.dupe(u8, pane.id), .content = copy,
+        return .{ .id = try allocator.dupe(u8, pane.id), .hidden = pane.hidden, .content = copy,
             .execution_target_id = "", .tmux_session_id = "", .transport_status = .offline,
             .attach_fingerprint = try copy.fingerprint(allocator), .attach_plan = .{ .program = "", .args = &.{} } };
     }
@@ -599,6 +634,7 @@ pub fn nativePane(
     const tmux_session_id = try allocator.dupe(u8, pane.tmux_session_id orelse return error.InvalidPane);
     return .{
         .id = try allocator.dupe(u8, pane.id),
+        .hidden = pane.hidden,
         .source = if (pane.source) |source| try source.clone(allocator) else null,
         .execution_target_id = execution_target_id,
         .tmux_session_id = tmux_session_id,
@@ -623,6 +659,7 @@ fn deepCloneFromDecoded(
         for (tab.panes, 0..) |pane, pane_index| {
             panes[pane_index] = try nativePane(allocator, .{
                 .id = pane.id,
+                .hidden = pane.hidden,
                 .execution_target_id = if (pane.isTerminal()) pane.execution_target_id else null,
                 .tmux_session_id = if (pane.isTerminal()) pane.tmux_session_id else null,
                 .content = pane.content,

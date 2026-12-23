@@ -53,10 +53,23 @@ impl std::error::Error for TerminalSessionEnded {}
 #[derive(Default)]
 pub struct TerminalRetry {
     failures: usize,
+    ssh_wait: Option<&'static str>,
     pub deadline: Option<tokio::time::Instant>,
 }
 impl TerminalRetry {
+    pub(super) fn wait_for_ssh(&mut self, reason: Option<polar_ssh::RecoveryWait>) {
+        use polar_ssh::RecoveryWait::*;
+        self.reset();
+        self.ssh_wait = Some(match reason {
+            Some(Access) => "Unlock this Mac to reconnect.",
+            Some(Network) => "Waiting for a network connection…",
+            Some(Suspended) => "Waiting for this computer to wake…",
+            Some(Attention) => "Check SSH access in Remote hosts.",
+            None => "Reconnecting to the remote host…",
+        });
+    }
     pub fn failed(&mut self) {
+        if self.ssh_wait.is_some() { return; }
         self.deadline = [1, 2, 5, 10, 30]
             .get(self.failures)
             .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(*seconds));
@@ -257,7 +270,7 @@ pub async fn attach_terminal(
             && reference.server_generation == observed_generation,
             "Original mobile Session changed during attach");
     }
-    let reports_program = lifecycle.reports_program_status(
+    let (reports_program, codex_tui) = lifecycle.terminal_capabilities(
         binding.execution_target.as_str(), &binding.tmux_session_id, &identity,
     ).await;
     let plan = attach
@@ -297,6 +310,7 @@ pub async fn attach_terminal(
         spawn_backend(&consumer, terminal_type, plan, Some(identity), false, &lifetimes, transport).await?
     };
     backend.reports_program = reports_program;
+    backend.codex_tui = codex_tui;
     backend.trace_consumer_id = consumer.status().consumer_id.clone();
     backend.size_client_provider = Some((target, ssh, attach.transport_generation.clone()));
     tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_backend_released",
@@ -423,6 +437,7 @@ impl TerminalConsumerState {
             recovery_feedback: hello.recovery_feedback,
             recovery_prompt: None,
             status: TerminalConsumerStatusV1 {
+                codex_tui: false,
                 recovery: None,
                 consumer_id: hello.consumer_id,
                 consumer_generation: hello.consumer_generation,
@@ -462,6 +477,7 @@ impl TerminalConsumerState {
             L::Ready if recovered => P::Recovered,
             L::Ready => P::Hidden,
             L::Ended => P::Ended,
+            _ if retry.ssh_wait.is_some() => P::Waiting,
             L::Connecting if busy => P::Probing,
             _ if busy => P::Attaching,
             _ if retry.deadline.is_some() => P::Waiting,
@@ -484,6 +500,10 @@ impl TerminalConsumerState {
             .map(|e| e.message.clone())
             .unwrap_or_default();
         view.last_probe_unix_ms = last_probe_unix_ms;
+        if let (P::Waiting, Some(message)) = (phase, retry.ssh_wait) {
+            view.message = message.to_owned();
+            view.detail.clear();
+        }
         if phase == P::Paused && self.status.lifecycle == L::Unavailable {
             if let Some(prompt) = &self.recovery_prompt {
                 view = prompt.clone();
@@ -679,6 +699,7 @@ pub struct BackendPty {
     stop_request: Option<lifetime::Stop>,
     exited: watch::Receiver<Option<BackendPtyEvent>>,
     completion: Option<tokio::sync::oneshot::Receiver<Result<lifetime::Cleanup>>>,
+    codex_tui: bool,
     reports_program: bool,
     first_output_pending: bool,
     terminal_size: TerminalSizeV1,
@@ -1158,6 +1179,7 @@ impl BackendPty {
             stop_request: Some(stop),
             exited,
             completion: Some(completion),
+            codex_tui: false,
             reports_program: false,
             first_output_pending: true,
             terminal_size: size,

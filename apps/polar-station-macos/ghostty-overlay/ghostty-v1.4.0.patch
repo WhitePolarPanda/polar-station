@@ -688,7 +688,7 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
          withConfirmation: Bool = true
      ) {
 +        #if POLAR_STATION
-+        if PolarStationRuntime.shared.closeNativeSurfaces(node.leaves(), controller: self) { return }
++        if PolarStationRuntime.shared.closeNativeSurfaces(node.leaves(), controller: self, requested: withConfirmation) { return }
 +        #endif
          // This node must be part of our tree
          guard surfaceTree.contains(node) else { return }
@@ -733,7 +733,7 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
          switch action {
          case .resize(let resize):
              splitDidResize(node: resize.node, to: resize.ratio)
-@@ -1282,9 +1315,22 @@
+@@ -1282,9 +1315,25 @@
          syncSurfaceTreeOcclusionState()
      }
  
@@ -754,6 +754,9 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
 +        #endif
          for view in surfaceTree {
 +            let visible = windowVisible && !view.isHiddenOrHasHiddenAncestor
++            #if POLAR_STATION
++            PolarStationRenderTrace.record(visible ? "visible" : "hidden", window: window, view: view)
++            #endif
 -            if let surface = view.surface, view.isWindowVisible != visible {
 -                ghostty_surface_set_occlusion(surface, visible)
 +            if let surface = view.surface, view.isWindowVisible != visible,
@@ -764,8 +767,8 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
  
      @IBAction func close(_ sender: Any) {
 +        #if POLAR_STATION
-+        if let setup = focusedSurface as? PolarStationSetupTerminalView {
-+            closeSurface(setup)
++        if let focusedSurface,
++           PolarStationRuntime.shared.closeNativeSurfaces([focusedSurface], controller: self) {
 +            return
 +        }
 +        #endif
@@ -863,11 +866,11 @@ diff --git a/macos/Sources/Features/Terminal/TerminalController.swift b/macos/So
          withConfirmation: Bool = true
      ) {
 +        #if POLAR_STATION
-+        if node.leaves().contains(where: { $0 is PolarStationSetupTerminalView }) {
-+            guard surfaceTree.contains(node) else { return }
-+            _ = PolarStationRuntime.shared.closeNativeSurfaces(node.leaves(), controller: self)
++        guard surfaceTree.contains(node) else { return }
++        if PolarStationRuntime.shared.closeNativeSurfaces(node.leaves(), controller: self, requested: withConfirmation) {
 +            return
 +        }
++        if node.leaves().contains(where: { $0 is PolarStationSetupTerminalView }) { return }
 +        #endif
          // If this isn't the root then we're dealing with a split closure.
          if surfaceTree.root != node {
@@ -883,17 +886,16 @@ diff --git a/macos/Sources/Features/Terminal/TerminalController.swift b/macos/So
          // The window we use for confirmations. Try to find the first window that
          // needs quit confirmation. This lets us attach the confirmation to something
          // that is running.
-@@ -1215,6 +1234,9 @@
-     lazy private(set) var tabGroupCloseCoordinator = TabGroupCloseCoordinator()
+@@ -1316,12 +1338,18 @@
+         ghostty.newWindow(surface: surface)
+     }
  
-     override func windowShouldClose(_ sender: NSWindow) -> Bool {
+     @IBAction func newTab(_ sender: Any?) {
 +        #if POLAR_STATION
-+        if PolarStationRuntime.shared.nativeAction("close_tab", controller: self) { return false }
++        if PolarStationRuntime.shared.nativeAction("new_tab", controller: self) { return }
 +        #endif
-         tabGroupCloseCoordinator.windowShouldClose(sender) { [weak self] scope in
-             guard let self else { return }
-             switch scope {
-@@ -1322,6 +1344,9 @@
+         guard let surface = focusedSurface?.surface else { return }
+         ghostty.newTab(surface: surface)
      }
  
      @IBAction func closeTab(_ sender: Any?) {
@@ -1839,43 +1841,87 @@ diff --git a/src/renderer/Thread.zig b/src/renderer/Thread.zig
                          self.flags.cursor_blink_visible = true;
                          self.cursor_h.run(
                              &self.loop,
-@@ -568,6 +568,9 @@
-     // we'll catch up when the .visible mailbox message flips us back on.
-     // Kitty graphics animations pause with us and resume on visibility.
-     if (!t.flags.visible) return .disarm;
-+    // Termio and renderer control messages still run while hidden.
-+    if ((comptime @import("build_options").polar_tmux) and
-+        !t.flags.visible) return .disarm;
+@@ -381,7 +381,7 @@
  
-     // Update our frame data
-     t.renderer.updateFrame(
-@@ -730,6 +733,14 @@
+             .reset_cursor_blink => {
+                 self.flags.cursor_blink_visible = true;
+-                if (self.cursor_c.state() == .active) {
++                if (self.renderer.station_cursor_blinks and self.cursor_c.state() == .active) {
+                     self.cursor_h.reset(
+                         &self.loop,
+                         &self.cursor_c,
+@@ -489,6 +489,7 @@
+     t.drainMailbox() catch |err|
+         log.err("error draining mailbox err={}", .{err});
+ 
++    t.renderer.api.layer.stationTrace("wake");
+     // Render immediately
+     _ = renderCallback(t, undefined, undefined, {});
+ 
+@@ -529,6 +530,7 @@
+ 
+     // Draw immediately
+     const t = self_.?;
++    t.renderer.api.layer.stationTrace("display-link");
+     t.drawFrame(true);
+ 
+     return .rearm;
+@@ -575,6 +577,15 @@
+         t.flags.cursor_blink_visible,
+     ) catch |err|
+         log.warn("error rendering err={}", .{err});
++
++    // A mode change, viewport scroll or end of preedit can restore
++    // blinking without a focus change. Reuse the existing xev timer.
++    if (t.renderer.station_cursor_blinks and t.flags.focused and
++        t.cursorBlinkAllowed() and t.cursor_c.state() != .active)
++    {
++        t.flags.cursor_blink_visible = true;
++        t.cursor_h.run(&t.loop, &t.cursor_c, cursorBlinkInterval(), Thread, t, cursorTimerCallback);
++    }
+ 
+     // Draw
+     t.drawFrame(false);
+@@ -673,6 +684,10 @@
+         return .disarm;
+     };
+ 
++    // An already armed timer can expire after DECTCEM, DECSCUSR or
++    // IME changes. Do not wake, draw or rearm for identical phases.
++    if (!t.renderer.station_cursor_blinks) return .disarm;
++    t.renderer.api.layer.stationTrace("blink");
+     t.flags.cursor_blink_visible = !t.flags.cursor_blink_visible;
+     t.wakeup.notify() catch {};
+ 
+@@ -728,6 +743,14 @@
+     _ = r catch unreachable;
+     self_.?.loop.stop();
      return .disarm;
- }
- 
++}
++
 +// This capability is set before renderer-thread construction and never changes.
 +fn cursorBlinkAllowed(self: *const Thread) bool {
 +    if (comptime @hasDecl(apprt.Surface, "stationDisplayOnly")) {
 +        return !self.surface.stationDisplayOnly();
 +    }
 +    return true;
-+}
-+
+ }
+ 
  /// Returns the interval for the blinking cursor in milliseconds.
- fn cursorBlinkInterval() u64 {
-     if (std.valgrind.runningOnValgrind() > 0) {
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
-@@ -141,6 +141,7 @@
+@@ -141,6 +141,9 @@
  
          /// True if the window is visible.
          visible: bool,
++        // Only the render thread reads or writes this last-snapshot decision.
++        station_cursor_blinks: bool = false,
 +        station_frame_fresh: bool = !@import("build_options").polar_tmux,
  
          /// Flag to indicate that our focus state changed for custom
          /// shaders to update their state.
-@@ -747,7 +747,7 @@
+@@ -747,7 +750,7 @@
                  .grid_metrics = font_critical.metrics,
                  .size = options.size,
                  .focused = true,
@@ -1884,7 +1930,7 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
                  .scrollbar = .zero,
                  .scrollbar_dirty = false,
                  .last_bottom_node = null,
-@@ -1194,10 +1195,7 @@
+@@ -1194,10 +1197,7 @@
          /// Must be called on the render thread.
          pub fn setFocus(self: *Self, focus: bool) !void {
              assert(self.focused != focus);
@@ -1895,7 +1941,7 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
              self.custom_shader_focused_changed = true;
  
              self.syncDisplayLink(null, null);
-@@ -1215,10 +1213,17 @@
+@@ -1215,10 +1215,17 @@
          }
  
          /// Callback when the window is visible or occluded.
@@ -1916,7 +1962,7 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
              self.syncDisplayLink(null, null);
  
              // When we're hidden, release our GPU resources.
-@@ -1384,7 +1382,9 @@
+@@ -1384,7 +1391,9 @@
              //
              // Frame count is ~12 minutes at 120Hz.
              const max_terminal_state_frame_count = 100_000;
@@ -1927,7 +1973,7 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
                  self.terminal_state.deinit(self.alloc);
                  self.terminal_state = .empty;
                  self.terminal_state_frame_count = 0;
-@@ -1572,8 +1572,8 @@
+@@ -1572,8 +1581,8 @@
                  arena_alloc,
                  &critical.links,
                  &self.terminal_state,
@@ -1938,7 +1984,41 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
              ) catch |err| {
                  log.warn("error searching for regex links err={}", .{err});
              };
-@@ -1741,6 +1741,9 @@
+@@ -1647,14 +1656,27 @@
+                 self.draw_mutex.lockUncancelable(global.io());
+                 defer self.draw_mutex.unlock(global.io());
+ 
+-                // Build our GPU cells
++                // Use Ghostty's cursor policy for both phases. A hidden,
++                // offscreen, unfocused, steady, lock or IME cursor is static.
++                const on = renderer.cursorStyle(&self.terminal_state, .{
++                    .preedit = critical.preedit != null,
++                    .focused = self.focused,
++                    .blink_visible = true,
++                });
++                const off = renderer.cursorStyle(&self.terminal_state, .{
++                    .preedit = critical.preedit != null,
++                    .focused = self.focused,
++                    .blink_visible = false,
++                });
++                const show = cursor_blink_visible or !self.station_cursor_blinks;
++                self.station_cursor_blinks = on != off;
++                if (self.api.layer.station_trace) std.debug.print(
++                    "PS_RENDER grid layer={x} terminal={x} focused={} blink={}\n",
++                    .{ self.api.layer.traceKey(), (@intFromPtr(state.terminal) >> 4) & 0xffffff, self.focused, self.station_cursor_blinks },
++                );
+                 self.rebuildCells(
+                     critical.preedit,
+-                    renderer.cursorStyle(&self.terminal_state, .{
+-                        .preedit = critical.preedit != null,
+-                        .focused = self.focused,
+-                        .blink_visible = cursor_blink_visible,
+-                    }),
++                    if (show) on else off,
+                     &critical.links,
+                 ) catch |err| {
+                     // This means we weren't able to allocate our buffer
+@@ -1741,6 +1763,9 @@
              self: *Self,
              sync: bool,
          ) !bool {
@@ -1948,7 +2028,15 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
              // After the graphics API is complete (so we defer) we want to
              // update our scrollbar state.
              defer if (self.scrollbar_dirty) {
-@@ -2915,6 +2918,7 @@
+@@ -1805,6 +1830,7 @@
+                 // display link at this point.
+                 return true;
+             }
++            self.api.layer.stationTrace("draw");
+             self.cells_rebuilt = false;
+             self.images_rebuilt = false;
+ 
+@@ -2915,6 +2941,7 @@
  
              // Update that our cells rebuilt
              self.cells_rebuilt = true;
@@ -2111,7 +2199,15 @@ diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -48,6 +48,8 @@
+@@ -41,6 +41,7 @@
+ /// that manages input, grid updating, etc. and is renderer-agnostic. It
+ /// just stores internal state about a grid.
+ terminal: terminalpkg.Terminal,
++station_trace: bool = false,
+ 
+ /// The shared render state
+ renderer_state: *renderer.State,
+@@ -48,6 +49,8 @@
  /// A handle to wake up the renderer. This hints to the renderer that
  /// a repaint should happen.
  renderer_wakeup: xev.Async,
@@ -2120,7 +2216,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  
  /// The mailbox for notifying the renderer of things.
  renderer_mailbox: *renderer.Thread.Mailbox,
-@@ -327,10 +329,10 @@
+@@ -327,14 +330,15 @@
          .xt_checksum_report = opts.config.xt_checksum_report,
      };
  
@@ -2135,7 +2231,12 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  
      self.* = .{
          .alloc = alloc,
-@@ -352,6 +354,7 @@
+         .terminal = term,
++        .station_trace = if (std.c.getenv("POLAR_STATION_RENDER_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false,
+         .config = opts.config,
+         .renderer_state = opts.renderer_state,
+         .renderer_wakeup = opts.renderer_wakeup,
+@@ -352,6 +356,7 @@
  }
  
  pub fn deinit(self: *Termio) void {
@@ -2143,7 +2244,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
      self.backend.deinit();
      self.terminal.deinit(self.alloc);
      self.config.deinit();
-@@ -470,6 +473,8 @@
+@@ -470,6 +475,8 @@
      self.renderer_state.mutex.lockUncancelable(global.io());
      defer self.renderer_state.mutex.unlock(global.io());
  
@@ -2152,7 +2253,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
      // Deinit our old config. We do this in the lock because the
      // stream handler may be referencing the old config (i.e. enquiry resp)
      self.config.deinit();
-@@ -561,6 +566,7 @@
+@@ -561,6 +568,7 @@
      // Mail the renderer so that it can update the GPU and re-render
      _ = self.renderer_mailbox.push(global.io(), .{ .resize = size }, .{ .forever = {} });
      self.renderer_wakeup.notify() catch {};
@@ -2160,7 +2261,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  }
  
  /// Make a size report.
-@@ -599,6 +605,7 @@
+@@ -599,6 +607,7 @@
      defer self.renderer_state.mutex.unlock(global.io());
      self.terminal.modes.set(.synchronized_output, false);
      self.renderer_wakeup.notify() catch {};
@@ -2168,7 +2269,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  }
  
  /// Clear the screen.
-@@ -612,6 +619,7 @@
+@@ -612,6 +621,7 @@
          // knowledge of where the cursor is and causes rendering issues. So,
          // for alt screen, we do nothing.
          if (self.terminal.screens.active_key == .alternate) return;
@@ -2176,7 +2277,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  
          // Clear our selection
          self.terminal.screens.active.clearSelection();
-@@ -665,6 +673,7 @@
+@@ -665,6 +675,7 @@
      self.renderer_state.mutex.lockUncancelable(global.io());
      defer self.renderer_state.mutex.unlock(global.io());
      self.terminal.scrollViewport(scroll);
@@ -2184,7 +2285,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
  }
  
  /// Jump the viewport to the prompt.
-@@ -673,6 +682,7 @@
+@@ -673,6 +684,7 @@
          self.renderer_state.mutex.lockUncancelable(global.io());
          defer self.renderer_state.mutex.unlock(global.io());
          self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
@@ -2192,7 +2293,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
      }
  
      try self.renderer_wakeup.notify();
-@@ -682,10 +692,11 @@
+@@ -682,10 +694,11 @@
  pub fn focusGained(self: *Termio, td: *ThreadData, focused: bool) !void {
      self.renderer_state.mutex.lockUncancelable(global.io());
      const focus_event = self.renderer_state.terminal.modes.get(.focus_event);
@@ -2205,7 +2306,7 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
          var buf: [terminalpkg.focus.max_encode_size]u8 = undefined;
          var writer: std.Io.Writer = .fixed(&buf);
          terminalpkg.focus.encode(&writer, if (focused) .gained else .lost) catch |err| {
-@@ -702,6 +713,33 @@
+@@ -702,7 +715,37 @@
  /// Process output from the pty. This is the manual API that users can
  /// call with pty data but it is also called by the read thread when using
  /// an exec subprocess.
@@ -2237,9 +2338,13 @@ diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
 +}
 +
  pub fn processOutput(self: *Termio, buf: []const u8) void {
++    if (self.station_trace) std.debug.print("PS_RENDER output terminal={x} bytes={d}\n", .{
++        (@intFromPtr(&self.terminal) >> 4) & 0xffffff, buf.len,
++    });
      // We are modifying terminal state from here on out and we need
      // the lock to grab our read data.
-@@ -714,6 +752,9 @@
+     self.renderer_state.mutex.lockUncancelable(global.io());
+@@ -714,6 +757,9 @@
  fn processOutputLocked(self: *Termio, buf: []const u8) void {
      // Schedule a render. We can call this first because we have the lock.
      self.terminal_stream.handler.queueRender() catch unreachable;
@@ -2437,13 +2542,22 @@ diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
 diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfaceLayer.zig
 --- a/src/renderer/metal/IOSurfaceLayer.zig
 +++ b/src/renderer/metal/IOSurfaceLayer.zig
-@@ -17,6 +17,17 @@
+@@ -17,6 +17,26 @@
  
  /// The underlying CALayer
  layer: objc.Object,
 +// Main-thread only. Clear the borrowed address before the wrapper is freed.
 +// Pending blocks retain the CALayer, never a Surface or renderer pointer.
 +stationPresentation: u64 = 0,
++station_trace: bool,
++
++pub fn traceKey(self: *const IOSurfaceLayer) usize {
++    return (@intFromPtr(self.layer.value) >> 4) & 0xffffff;
++}
++
++pub fn stationTrace(self: *const IOSurfaceLayer, comptime event: []const u8) void {
++    if (self.station_trace) std.debug.print("PS_RENDER " ++ event ++ " layer={x}\n", .{self.traceKey()});
++}
 +
 +pub fn stationVisibility(self: *IOSurfaceLayer, visible: bool) void {
 +    if (visible) self.stationPresentation +%= 1;
@@ -2455,7 +2569,16 @@ diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfac
  
  pub fn init() !IOSurfaceLayer {
      // The layer returned by `[CALayer layer]` is autoreleased, which means
-@@ -43,6 +54,7 @@
+@@ -36,13 +56,15 @@
+     layer.setInstanceVariable("display_cb", .{ .value = null });
+     layer.setInstanceVariable("display_ctx", .{ .value = null });
+ 
+-    return .{ .layer = layer };
++    const trace = std.c.getenv("POLAR_STATION_RENDER_TRACE");
++    return .{ .layer = layer, .station_trace = trace != null and std.mem.eql(u8, std.mem.span(trace.?), "1") };
+ }
+ 
+ pub fn release(self: *IOSurfaceLayer) void {
      // The layer may be retained by the view after we release our reference.
      // Clear the callback first so that a later display pass can't access the
      // renderer that owned this wrapper after it has been freed.
@@ -2463,7 +2586,7 @@ diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfac
      self.setDisplayCallback(null, null);
      self.layer.release();
  }
-@@ -50,7 +62,7 @@
+@@ -50,7 +72,7 @@
  /// Sets the layer's `contents` to the provided IOSurface.
  ///
  /// Makes sure to do so on the main thread to avoid visual artifacts.
@@ -2472,23 +2595,25 @@ diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfac
      // We retain the surface to make sure it's not GC'd
      // before we can set it as the contents of the layer.
      //
-@@ -63,6 +75,7 @@
+@@ -63,6 +85,8 @@
      var block = SetSurfaceBlock.init(.{
          .layer = self.layer.value,
          .surface = surface,
 +        .presentation = presentation,
++        .trace = self.station_trace,
      }, &setSurfaceCallback);
  
      // We check if we're on the main thread and run the block directly if so.
-@@ -91,6 +104,7 @@
+@@ -91,6 +115,8 @@
  const SetSurfaceBlock = objc.Block(struct {
      layer: objc.c.id,
      surface: *IOSurface,
 +    presentation: u64,
++    trace: bool,
  }, .{}, void);
  
  fn setSurfaceCallback(
-@@ -101,6 +115,12 @@
+@@ -101,6 +127,12 @@
  
      // See explanation of why we retain and release in `setSurface`.
      defer surface.release();
@@ -2501,7 +2626,15 @@ diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfac
  
      // We check to see if the surface is the appropriate size for
      // the layer, if it's not then we discard it. This is because
-@@ -149,6 +169,7 @@
+@@ -120,6 +152,7 @@
+     }
+ 
+     layer.setProperty("contents", surface);
++    if (block.trace) std.debug.print("PS_RENDER present layer={x}\n", .{(@intFromPtr(layer.value) >> 4) & 0xffffff});
+ }
+ 
+ pub const DisplayCallback = ?*align(8) const fn (?*anyopaque) void;
+@@ -149,6 +182,7 @@
          objc.allocateClassPair(CALayer, "IOSurfaceLayer") orelse return error.ObjCFailed;
      errdefer objc.disposeClassPair(subclass);
  
@@ -2521,3 +2654,29 @@ diff --git a/src/Surface.zig b/src/Surface.zig
  
  /// Used to determine whether to continuously scroll.
  selection_scroll_active: bool = false,
+diff --git a/macos/Sources/Features/Terminal/TerminalView.swift b/macos/Sources/Features/Terminal/TerminalView.swift
+--- a/macos/Sources/Features/Terminal/TerminalView.swift
++++ b/macos/Sources/Features/Terminal/TerminalView.swift
+@@ -65,6 +65,9 @@
+     }
+ 
+     var body: some View {
++        #if POLAR_STATION
++        let _ = PolarStationRenderTrace.record("swiftui", window: (viewModel as? NSWindowController)?.window)
++        #endif
+         switch ghostty.readiness {
+         case .loading:
+             Text("Loading")
+diff --git a/macos/Sources/Features/Terminal/TerminalViewContainer.swift b/macos/Sources/Features/Terminal/TerminalViewContainer.swift
+--- a/macos/Sources/Features/Terminal/TerminalViewContainer.swift
++++ b/macos/Sources/Features/Terminal/TerminalViewContainer.swift
+@@ -251,6 +251,9 @@
+ 
+     override func layout() {
+         super.layout()
++#if POLAR_STATION
++        PolarStationRenderTrace.record("layout", window: window)
++#endif
+         updateGlassEffectTopInsetIfNeeded()
+     }
+ 

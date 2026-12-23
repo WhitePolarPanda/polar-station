@@ -30,6 +30,7 @@ import CPolarStationDesktopClient
         public var id: String { "\(route.page):\(route.target ?? ""):\(route.object ?? ""):\(route.section ?? ""):\(route.remote.map(String.init) ?? "")" }
     }
     public struct ViewState: Decodable {
+        public let service_adapters: [String]?
         public let is_directory: Bool
         public let is_local_diagnostics: Bool
         public let empty_message: String?
@@ -95,6 +96,9 @@ import CPolarStationDesktopClient
         else { completeBack() }
     }
     public func completeBack() { dispatch(["type":"back"]) }
+    public func profileSaved(_ adapter: String) {
+        dispatch(["type":"profile_saved", "adapter":adapter])
+    }
     public func show() { dispatch(["type":"show"]); onPresent?() }
     public func showLayout() { dispatch(["type":"show_layout"]) }
     private func dispatch(_ input: [String:Any]) {

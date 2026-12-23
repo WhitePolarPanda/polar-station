@@ -23,7 +23,7 @@ pub(super) fn record_startup_failure(
         .expect("SSH startup failure map poisoned")
         .insert(target_id.to_owned(), failure);
     tracing::warn!(target_id, stage, errno, "SSH startup failed");
-    record_recovery_trace(inner, "ssh_startup_failed", None, None, None);
+    record_target(inner,target_id, "ssh_startup_failed", None, None, None);
 }
 
 pub(super) fn record_recovery_trace(
@@ -33,6 +33,10 @@ pub(super) fn record_recovery_trace(
     generation: Option<u64>,
     route: Option<SshRouteKind>,
 ) {
+    record_target(inner,"",stage,status,generation,route);
+}
+
+pub(super) fn record_target(inner:&ManagerInner,target:&str,stage:&'static str,status:Option<SshConnectionStatus>,generation:Option<u64>,route:Option<SshRouteKind>){
     let status = status.map(|status| match status {
         SshConnectionStatus::Connecting => "connecting",
         SshConnectionStatus::Connected => "connected",
@@ -53,7 +57,7 @@ pub(super) fn record_recovery_trace(
         route,
         child_exit_code: None,
         child_signal: None,
-        target_id: None,
+        target_id: (!target.is_empty()).then(||target.to_owned()),
         master_exit: None,
     };
     append_recovery_trace(inner, entry);

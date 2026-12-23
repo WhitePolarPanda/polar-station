@@ -11,8 +11,55 @@
     }
 
     private final class PolarStationPaneNumberBadge: NSView {
-        var number = 0 {
-            didSet { needsDisplay = true }
+        private var mode: PolarStationPaneBadgeMode = .hidden
+        private var number = 0
+        private var title = ""
+        private var selected = false
+        private let icon = NSImageView()
+        private let mint = NSColor(calibratedRed: 114/255, green: 220/255, blue: 186/255, alpha: 1)
+
+        func update(_ row: StationPaneChoice?, selected: Bool, mode: PolarStationPaneBadgeMode) {
+            self.mode = mode
+            guard mode != .hidden, let row else { isHidden = true; return }
+            if icon.superview == nil {
+                icon.imageScaling = .scaleProportionallyUpOrDown
+                addSubview(icon)
+            }
+            number = row.number
+            if mode == .identity {
+                title = row.title
+                self.selected = selected
+                icon.image = row.image
+                icon.contentTintColor = selected ? mint : .white
+            }
+            isHidden = false
+            needsLayout = true
+            needsDisplay = true
+        }
+
+        private var compact: Bool { bounds.width < 210 || bounds.height < 140 }
+        private var font: NSFont { .systemFont(ofSize: compact ? 13 : (bounds.width > 540 ? 23 : 18), weight: .semibold) }
+        private var glyphSize: CGFloat {
+            min(896, max(18, min(bounds.width, bounds.height) * 0.70), max(18, bounds.height - 62))
+        }
+        private var pill: NSRect {
+            let height: CGFloat = compact ? 26 : 42
+            let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
+            let width = max(0, min(bounds.width - 10, ceil(textWidth) + padding * 2 + iconSpace + markSpace))
+            let y = max(3, (bounds.height - height - glyphSize * 0.76 - 10) / 2)
+            return NSRect(x: bounds.midX - width / 2, y: y, width: width, height: height)
+        }
+        private var padding: CGFloat { compact ? 5 : 13 }
+        private var iconSpace: CGFloat { bounds.width < 90 ? 0 : (compact ? 20 : 32) }
+        private var markSpace: CGFloat { selected ? (compact ? 16 : 28) : 0 }
+
+        override func layout() {
+            super.layout()
+            let size: CGFloat = compact ? 15 : 23
+            icon.isHidden = mode != .identity || iconSpace == 0
+            guard !icon.isHidden else { return }
+            let box = pill
+            icon.frame = NSRect(x: box.minX + padding, y: box.midY - size / 2, width: size, height: size)
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -22,32 +69,52 @@
             needsDisplay = true
         }
 
+        private func drawDetails(_ box: NSRect) {
+            if selected {
+                mint.setStroke()
+                let border = NSBezierPath(rect: bounds.insetBy(dx: 1.5, dy: 1.5))
+                border.lineWidth = 3
+                border.stroke()
+            }
+            let background = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
+            (selected ? NSColor(srgbRed: 16/255, green: 60/255, blue: 57/255, alpha: 1)
+                      : NSColor(srgbRed: 24/255, green: 40/255, blue: 59/255, alpha: 1)).setFill()
+            background.fill()
+            (selected ? mint : NSColor.lightGray).setStroke()
+            background.lineWidth = selected ? 1.5 : 1
+            background.stroke()
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingMiddle
+            let text = NSAttributedString(string: title, attributes: [
+                .font: font, .foregroundColor: NSColor.white, .paragraphStyle: style
+            ])
+            let textHeight = text.size().height
+            text.draw(in: NSRect(x: box.minX + padding + iconSpace, y: box.midY - textHeight / 2,
+                                 width: max(0, box.width - padding * 2 - iconSpace - markSpace), height: textHeight))
+            if selected {
+                let mark = NSAttributedString(string: "✓", attributes: [.font: font, .foregroundColor: mint])
+                mark.draw(at: NSPoint(x: box.maxX - padding - mark.size().width, y: box.midY - mark.size().height / 2))
+            }
+        }
+
         override func draw(_ dirtyRect: NSRect) {
             guard number > 0, bounds.width > 0, bounds.height > 0 else { return }
-            let glyphSize = min(896, max(24, min(bounds.width, bounds.height) * 0.70))
-            let glyph = NSAttributedString(
-                string: String(number),
-                attributes: [
-                    .font: NSFont.boldSystemFont(ofSize: glyphSize),
-                    .foregroundColor: NSColor(
-                        calibratedRed: 114 / 255,
-                        green: 220 / 255,
-                        blue: 186 / 255,
-                        alpha: 0.66
-                    ),
-                    .strokeColor: NSColor(
-                        calibratedRed: 8 / 255,
-                        green: 18 / 255,
-                        blue: 32 / 255,
-                        alpha: 0.66
-                    ),
-                    .strokeWidth: -2,
-                ]
-            )
+            let box = mode == .identity ? pill : nil
+            if let box { drawDetails(box) }
+            let digitFont = NSFont.boldSystemFont(ofSize: glyphSize)
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor(srgbRed: 8/255, green: 18/255, blue: 32/255, alpha: 0.66)
+            shadow.shadowOffset = .zero
+            shadow.shadowBlurRadius = 5
+            let glyph = NSAttributedString(string: String(number), attributes: [
+                .font: digitFont,
+                .foregroundColor: mint.withAlphaComponent(mode == .numberOnly ? 1 : 0.66),
+                .shadow: shadow
+            ])
             let size = glyph.size()
             glyph.draw(at: NSPoint(
                 x: (bounds.width - size.width) / 2,
-                y: (bounds.height - size.height) / 2
+                y: box.map { $0.maxY + 10 + digitFont.descender } ?? (bounds.height - size.height) / 2
             ))
         }
     }
@@ -73,7 +140,7 @@
         @TaskLocal static var active = false
     }
 
-    /// Applies the native-owned Workspace table directly to managed Ghostty.
+    /// Applies committed Workspace records to managed Ghostty on the main actor.
     @MainActor
     final class PolarStationNativeExecutor {
         private(set) var windowGeneration: UInt64 = 0
@@ -85,20 +152,23 @@
             tabID: String? = nil,
             paneID: String? = nil,
             source: StaticString = #function,
+            payloadBytes: Int = 0,
             _ completion: @escaping @MainActor (Error?) -> Void
         ) {
-            let log = NativeWorkspaceOperationLog(operation: source.description, workspaceID: workspaceID,
+            var log = NativeWorkspaceOperationLog(operation: source.description, workspaceID: workspaceID,
                                                   tabID: tabID, paneID: paneID)
+            log.payloadBytes = payloadBytes
             enqueueMutation?(work, requireWindow, log, completion)
         }
         private func serialized(
+            payloadBytes: Int = 0,
             _ work: @escaping @MainActor () async throws -> Void,
             requireWindow: Bool = true,
             source: StaticString = #function
         ) async throws {
             guard enqueueMutation != nil else { throw PolarStationNativeExecutorError.workspaceUnavailable }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                enqueueWork(work, requireWindow, source: source) { error in
+                enqueueWork(work, requireWindow, source: source, payloadBytes: payloadBytes) { error in
                     if let error { continuation.resume(throwing: error) } else { continuation.resume() }
                 }
             }
@@ -130,7 +200,8 @@
         var catalogChanged: (@MainActor () -> Void)?
         var tabMoveRecoveryFailed: ((NSWindow) -> Void)?
         var toggleTabFocus: (@MainActor (String) -> Void)?
-        private var numberBadgesVisible = false
+        var badgeProjection: (() -> ControlCenterProjectionV1?)?
+        private var paneBadgeMode: PolarStationPaneBadgeMode = .hidden
         private struct InstalledTabStructure: Equatable {
             let paneIDs: [String]
             let bindings: [WorkspaceStructurePaneV1]
@@ -174,7 +245,7 @@
 
         /// Called at native pointer-up; no frame polling or per-drag disk writes.
         func saveSplitRatios() {
-            guard !isMutatingNativeTabs, let id=workspaceID, let workspace else { return }
+            guard columbusPreview == nil, !isMutatingNativeTabs, let id=workspaceID, let workspace else { return }
             var values:[String:[Double]]=[:]
             func ratios(_ node:SplitTree<Ghostty.SurfaceView>.Node?) -> [Double] {
                 guard case let .split(split)=node else { return [] }
@@ -189,35 +260,24 @@
             }
             guard !values.isEmpty else {return}
             enqueueWork({ [self] in
-                guard var saved=catalog,let wi=saved.workspaces.firstIndex(where:{$0.id==id}),workspaceID==id else{return}
-                for ti in saved.workspaces[wi].tabs.indices {
-                    if let actual=values[saved.workspaces[wi].tabs[ti].id] {saved.workspaces[wi].tabs[ti].splitRatios=actual}
-                }
-                guard saved.revision<UInt64.max else {throw PolarStationNativeExecutorError.workspaceChanged}
-                saved.revision+=1
-                try await persistLifecycle(saved)
-                self.workspace=saved.workspaces[wi]
-            },false){[weak self] error in if error != nil {self?.persistenceFailed?("Pane proportions could not be saved.")}}
+                guard workspaceID == id, columbusPreview == nil else { return }
+                try await editWorkspace(["intent":"split_positions", "tabs":values], display:false)
+            },false,payloadBytes: (try? JSONEncoder().encode(values).count) ?? Int.max){[weak self] error in if error != nil {self?.persistenceFailed?("Pane proportions could not be saved.")}}
         }
 
         func savePanelVisibility(layout: Bool, inbox: Bool) {
             let id = workspaceID
             enqueueWork({ [self] in
-                guard let id, var saved = catalog,
-                      let index = saved.workspaces.firstIndex(where: { $0.id == id }) else { return }
-                guard saved.workspaces[index].layoutMapVisible != layout || saved.workspaces[index].inboxVisible != inbox else { return }
-                saved.workspaces[index].layoutMapVisible = layout
-                saved.workspaces[index].inboxVisible = inbox
-                guard saved.revision < UInt64.max else { throw PolarStationNativeExecutorError.workspaceChanged }
-                saved.revision += 1
-                try await persistLifecycle(saved)
-                if workspaceID == id { workspace = saved.workspaces[index] }
+                guard let id, workspaceID == id, let workspace,
+                      workspace.layoutMapVisible != layout || workspace.inboxVisible != inbox else { return }
+                try await editWorkspace(["intent":"visibility","layout_map":layout,"inbox":inbox],display:false)
             }, false) { [weak self] error in
                 if error != nil { self?.persistenceFailed?("Panel visibility could not be saved.") }
             }
         }
 
-        private(set) var initialReadFinished = false
+        private var catalogLoaded = false
+        var initialReadFinished: Bool { (catalogOwner ?? self).catalogLoaded }
         var restoredWorkspaceIDs: [String] { catalog?.openWorkspaceIDs ?? [] }
         var isMutatingNativeTabs: Bool { tabGroupCoordinator.isMutatingNativeTabs }
 
@@ -340,7 +400,7 @@
 
         func openConversation(_ content: StationPaneContentV1, replacing paneID: String? = nil) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in try await openConversation(content, replacing: paneID) }
+                return try await serialized(payloadBytes: try JSONEncoder().encode(content).count) { [self] in try await openConversation(content, replacing: paneID) }
             }
             guard let current = workspace else { throw PolarStationNativeExecutorError.workspaceUnavailable }
             if content.kind == .settingsPane,
@@ -361,7 +421,7 @@
         }
         func openDiagnostics(_ content: StationPaneContentV1) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in try await openDiagnostics(content) }
+                return try await serialized(payloadBytes: try JSONEncoder().encode(content).count) { [self] in try await openDiagnostics(content) }
             }
             try await performMutation(.openDiagnostics(tabID: UUID().uuidString.lowercased(),
                 paneID: UUID().uuidString.lowercased(), content: content))
@@ -421,19 +481,14 @@
         private var persistence: PolarStationNativeWorkspacePersistence? { (catalogOwner ?? self).ownedPersistence }
         private let ownedPersistenceQueue = DispatchQueue(label: "com.polarealm.PolarStation.native-state", qos: .utility)
         private var persistenceQueue: DispatchQueue { (catalogOwner ?? self).ownedPersistenceQueue }
-        private var ownedMutationSerial: UInt64 = 0
-        private var nativeMutationSerial: UInt64 {
-            get { (catalogOwner ?? self).ownedMutationSerial }
-            set { (catalogOwner ?? self).ownedMutationSerial = newValue }
-        }
         var performTabGroupAction: (@MainActor (ControlCenterIntentOperationV1) -> Void)?
         var persistenceFailed: (@MainActor (String) -> Void)?
-        private var sessionRuntime: [
-            PolarTmuxSessionKey: PolarTmuxSessionProjection
-        ] = [:]
-        private var inboxRecoverySnapshots: [
-            String: PolarStationNativeWorkspace
-        ] = [:]
+        weak var sessionSource: ControlCenterStore?
+        private var sessionRuntime: [PolarTmuxSessionKey: PolarTmuxSessionProjection] {
+            sessionSource?.sessionRuntime ?? [:]
+        }
+        // Keep only the exact origins in the current Inbox page.
+        private var inboxOriginsOnPage: [TerminalOriginHandleV1] = []
 
         init(
             persistence: PolarStationNativeWorkspacePersistence? =
@@ -441,7 +496,6 @@
             createInitialWorkspace: Bool = true
         ) {
             self.ownedPersistence = persistence
-            initialReadFinished = persistence == nil
             surfaceCoordinator.closeRecovery = { [weak self] id, channel in
                 guard let self else { return }
                 self.enqueueWork({ [weak self] in
@@ -474,31 +528,23 @@
             catalog = .init(revision: 1, selectedWorkspaceID: workspaceID, workspaces: [empty])
             workspace = empty
             pendingWorkspace = empty
-            // Load on the same serial persistence queue. A user mutation wins
-            // over a late read; disk state never overwrites newer native intent.
+            // The placeholder is display-only until the initial read succeeds.
             if let persistence {
                 persistenceQueue.async { [weak self] in
                     let loaded = Result { try persistence.load() }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        initialReadFinished = true
                         defer { catalogChanged?() }
-                        guard nativeMutationSerial == 0 else { return }
                         switch loaded {
                         case .success(let saved?):
                             catalog = saved
-                            if saved.settingsMigrationPerformed {
-                                persistenceQueue.async { [weak self] in
-                                    do {try persistence.save(saved)}
-                                    catch {Task { @MainActor [weak self] in self?.persistenceFailed?("Settings layout migration could not be saved.") }}
-                                }
-                            }
+                            catalogLoaded = true
                             workspace = saved.selectedWorkspace
                             pendingWorkspace = initialControllerIsAttached ? nil : saved.selectedWorkspace
                             if initialControllerIsAttached { _ = applyPhysical(saved.selectedWorkspace, focusIfActive: false) }
                         case .failure:
                             persistenceFailed?("Could not load native layout; existing tmux Sessions are unchanged.")
-                        case .success(nil): break
+                        case .success(nil): catalogLoaded = true
                         }
                     }
                 }
@@ -511,7 +557,7 @@
             self.init(persistence: nil, createInitialWorkspace: false)
             let root = owner.catalogOwner ?? owner
             catalogOwner = root
-            guard var candidate = root.catalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
+            guard root.initialReadFinished, var candidate = root.catalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
             if let workspaceID {
                 try candidate.select(workspaceID)
                 workspace = candidate.selectedWorkspace
@@ -521,7 +567,7 @@
                 selectedWorkspaceID = nil
             }
             pendingWorkspace = workspace
-            sessionRuntime = owner.sessionRuntime
+            sessionSource = owner.sessionSource
         }
 
         func consumeLegacySettingsScope()->Bool? {
@@ -530,26 +576,21 @@
         }
 
         func rememberOpenWindows(_ ids: [String]) {
+            guard initialReadFinished else { return }
             enqueueWork({ [self] in
-                guard var saved = catalog, saved.openWorkspaceIDs != ids else { return }
-                saved.openWorkspaceIDs = ids.filter { id in saved.workspaces.contains { $0.id == id } }
-                guard saved.revision < UInt64.max else { throw PolarStationNativeExecutorError.workspaceChanged }
-                saved.revision += 1
-                let bound = selectedWorkspaceID
-                try await persistLifecycle(saved)
-                selectedWorkspaceID = bound
-            }, false) { [weak self] error in
+                guard let saved = managementCatalog, saved.openWorkspaceIDs != ids else { return }
+                try await editWorkspace(["intent":"open_windows","ids":ids], display:false)
+            }, false, payloadBytes: ids.reduce(0) { $0 + $1.utf8.count }) { [weak self] error in
                 if error != nil { self?.persistenceFailed?("Open windows could not be saved.") }
             }
         }
 
         func flushPersistence() async throws {
-            guard let saved = catalog, let persistence else { return }
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                persistenceQueue.async {
-                    do { try persistence.save(saved); continuation.resume() }
-                    catch { continuation.resume(throwing: error) }
-                }
+            // The app first drains the mutation FIFO. Never serialize a
+            // window's display selection back over the last committed document.
+            guard initialReadFinished, persistence != nil else { return }
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                persistenceQueue.async { done.resume() }
             }
         }
 
@@ -640,44 +681,31 @@
             surfaceCoordinator.reset()
         }
 
-        func apply(_ update: PolarTmuxSessionFeedUpdate) {
-            if !StationMutationScope.active {
-                enqueueWork({ [self] in apply(update) }, false) { _ in }
-                return
-            }
-            switch update {
-            case let .snapshot(snapshot):
-                sessionRuntime = Dictionary(
-                    uniqueKeysWithValues: snapshot.sessions.map {
-                        ($0.key, $0)
-                    }
-                )
-            case let .event(event):
-                for change in event.changes {
-                    switch change {
-                    case let .upsert(session):
-                        sessionRuntime[session.key] = session
-                    case let .remove(key):
-                        sessionRuntime.removeValue(forKey: key)
-                    }
+        func retireClosedCodexPanes() {
+            guard let workspace else { return }
+            let boundID = workspace.id
+            let runtime = sessionRuntime
+            let ended = workspace.tabs.flatMap(\.panes).filter { $0.shouldCloseCodexPane(runtime) }
+            guard !ended.isEmpty else { return }
+            enqueueWork({ [weak self] in
+                guard let self else { return }
+                for original in ended {
+                    guard let current = self.workspace, current.id == boundID,
+                          let pane = current.tabs.lazy.flatMap(\.panes).first(where: { $0.id == original.id }),
+                          pane.runtimeSessionIdentity == original.runtimeSessionIdentity,
+                          pane.shouldCloseCodexPane(self.sessionRuntime) else { continue }
+                    try await self.performMutation(.removePane(pane.id))
                 }
+            }, false) { [weak self] error in
+                if let error { self?.persistenceFailed?(error.localizedDescription) }
             }
-            guard var catalog else { return }
-            let boundID = workspace?.id
-            let sessions = Array(sessionRuntime.values)
-            for index in catalog.workspaces.indices {
-                catalog.workspaces[index].mergeSessionRuntime(sessions)
-            }
-            self.catalog = catalog
-            selectedWorkspaceID = boundID
-            workspace = boundID.flatMap { id in catalog.workspaces.first { $0.id == id } }
         }
 
         func performImmediate(
             _ operation: ControlCenterIntentOperationV1
         ) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in try await performImmediate(operation) }
+                return try await serialized(payloadBytes: try JSONEncoder().encode(operation).count) { [self] in try await performImmediate(operation) }
             }
             switch operation {
             case let .deleteTab(tabID, _, _):
@@ -753,18 +781,6 @@
             reservedSessionPanes.values.filter { $0.tabID == tabID }.reduce(0) { $0 + $1.count }
         }
         func releaseSessionPanes(id: String) { reservedSessionPanes.removeValue(forKey: id) }
-        private func validateReservedPanes(_ candidate: PolarStationNativeWorkspace, excluding: String? = nil) throws {
-            for tab in candidate.tabs {
-                for pane in tab.panes where pane.content == nil && pane.source == nil && pane.tmuxSessionID?.hasPrefix("$") == true {
-                    guard workspace?.tabs.contains(where: { previous in
-                        previous.panes.contains { $0.id == pane.id && $0.executionTargetID == pane.executionTargetID && $0.tmuxSessionID == pane.tmuxSessionID }
-                    }) == true else { throw PolarStationNativeWorkspaceError.invalidBinding }
-                }
-                let reserved = reservedSessionPanes.filter { $0.key != excluding && $0.value.tabID == tab.id }.values.reduce(0) { $0 + $1.count }
-                if tab.panes.count + reserved > 9 { throw PolarStationNativeWorkspaceError.invalidBinding }
-            }
-        }
-
         func selectedResourceFile()->(value:String,surface:Ghostty.SurfaceView)? {
             guard let pane=quickCreateContext()?.source,let surface=surfaceCoordinator.surface(for:pane.id),let window=surface.window,let value=terminalSelection(paneID:pane.id,window:window) else{return nil}
             return (value,surface)
@@ -820,7 +836,7 @@
             if !StationMutationScope.active {
                 return try await serialized { [self] in try await ensureTerminalVisible(sourcePaneID: sourcePaneID, target: target) }
             }
-            guard var candidate = workspace, var saved = catalog,
+            guard let candidate = workspace,
                   let tab = candidate.tabs.first(where: { sourcePaneID.isEmpty ? $0.id == candidate.selectedTabID : $0.panes.contains(where: { $0.id == sourcePaneID }) }),
                   tabGroupCoordinator.selectedManagedTabID() == tab.id,
                   let controller = tabGroupCoordinator.controller(for:tab.id),
@@ -830,17 +846,11 @@
                 throw NSError(domain:"PolarStation.SessionView",code:1,userInfo:[NSLocalizedDescriptionKey:"The originating tab or target is unavailable. Task not sent."])
             }
             let responder = window.firstResponder
-            var changed = false
-            let placement = try candidate.panePlacement([.init(executionTargetID: execution, tmuxSessionID: session)], in: tab)
-            if !placement.additions.isEmpty {
-                try candidate.apply(.addSessions(tabID:tab.id,sessions:placement.additions)); changed = true
-            }
-            if tab.mode == .focus { try candidate.apply(.toggleMode(tab.id)); changed = true }
-            if changed {
-                try validateReservedPanes(candidate,excluding:nil)
-                candidate.structureFingerprint = candidate.structureSnapshot().structureFingerprint
-                try saved.replaceSelected(with:candidate)
-                try await stageCatalog(saved)
+            let before = candidate.revision
+            try await editWorkspace(["intent":"append_sessions","tab_id":tab.id,
+                "sessions":[["execution_target_id":execution,"tmux_session_id":session]],
+                "reserved":reservedSessionPaneCount(tabID:tab.id),"monitor":true])
+            if workspace?.revision != before {
                 if let source = surfaceCoordinator.surface(for:sourcePaneID) {
                     controller.focusedSurfaceDidChange(to:source)
                 }
@@ -852,6 +862,8 @@
             try await surfaceCoordinator.waitForTerminalView(paneID:pane.id,binding:.init(executionTargetID:execution,tmuxSessionID:session))
         }
 
+        // This display projection is never installed in the shared catalog.
+        private var columbusPreview: PolarStationNativeWorkspace?
         private var columbusFocus: PolarStationNativeWorkspace.ColumbusFocus?
         private(set) var focusedColumbusSource: ColumbusHit.Source?
 
@@ -870,90 +882,101 @@
                                  workspaceID: String, tabID: String) async throws {
             guard var candidate = workspace, candidate.id == workspaceID, candidate.selectedTabID == tabID,
                   tabGroupCoordinator.selectedManagedTabID() == tabID else { throw PolarStationNativeWorkspaceError.workspaceChanged }
-            let focus = try candidate.focusColumbusResult(identity, replacing: columbusFocus, reserved: reservedSessionPaneCount(tabID: tabID))
-            defer {
-                // A staged edit may already be saved when native presentation reports a repair.
-                if workspace?.tabs == candidate.tabs, workspace?.id == candidate.id {
-                    columbusFocus = focus
-                    focusedColumbusSource = source
-                }
+            let focus = try candidate.focusColumbusResult(identity, replacing: nil, reserved: reservedSessionPaneCount(tabID: tabID))
+            guard let previous = columbusPreview ?? workspace else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+            guard commitPhysicalWorkspace(previous: previous, candidate: candidate) else {
+                _ = commitPhysicalWorkspace(previous: candidate, candidate: previous)
+                throw PolarStationNativeExecutorError.physicalRepairPending
             }
-            try await commitPaneEdit(candidate)
+            scheduleRetirement(from: previous, to: candidate)
+            columbusPreview = candidate
+            columbusFocus = focus
+            focusedColumbusSource = source
         }
 
-        func finishColumbusFocus(keeping source: ColumbusHit.Source? = nil) async throws -> Bool {
-            guard let focus = columbusFocus else { return false }
-            if let source, source == focusedColumbusSource, let workspace, workspace.id == focus.workspaceID,
-               workspace.selectedTabID == focus.tabID, workspace.terminalFocusPaneID == focus.focusedPaneID {
-                columbusFocus = nil
-                focusedColumbusSource = nil
-                return true
-            }
-            if var candidate = workspace, candidate.id == focus.workspaceID {
-                try candidate.endColumbusFocus(focus)
-                if candidate != workspace { try await commitPaneEdit(candidate) }
-            }
+        private func clearColumbusPresentation() {
+            columbusPreview = nil
             columbusFocus = nil
             focusedColumbusSource = nil
+        }
+
+        private func keepColumbus(_ session: SessionRowProjectionV1.Identity, tabID:String,
+                                  paneID:String? = nil) async throws {
+            var intent: [String:Any] = ["intent":"keep_session","tab_id":tabID,
+                "session":["execution_target_id":session.executionTargetID,"tmux_session_id":session.tmuxSessionID],
+                "reserved":reservedSessionPaneCount(tabID:tabID)]
+            if let paneID { intent["pane_id"] = paneID }
+            try await editWorkspace(intent)
+            clearColumbusPresentation()
+        }
+
+        func finishColumbusFocus(keeping source: ColumbusHit.Source? = nil,
+                                 ifCurrent: @escaping @MainActor () -> Bool = { true }) async throws -> Bool {
+            if !StationMutationScope.active {
+                var kept = false
+                try await serialized { [self] in
+                    kept = try await finishColumbusFocus(keeping: source, ifCurrent: ifCurrent)
+                }
+                return kept
+            }
+            guard ifCurrent() else { throw CancellationError() }
+            guard let focus = columbusFocus, let shown = columbusPreview else { return false }
+            if let source, source == focusedColumbusSource, let workspace, workspace.id == focus.workspaceID,
+               workspace.selectedTabID == focus.tabID, tabGroupCoordinator.selectedManagedTabID() == focus.tabID,
+               shown.terminalFocusPaneID == focus.focusedPaneID, let id = focus.focusedPaneID,
+               let session = shown.tabs.first(where: { $0.id == focus.tabID })?.panes.first(where: { $0.id == id })?.runtimeSessionIdentity {
+                try await keepColumbus(session,tabID:focus.tabID,paneID:focus.addedPaneID)
+                return true
+            }
+            clearColumbusPresentation()
+            if let current = workspace, current.id == shown.id {
+                guard commitPhysicalWorkspace(previous: shown, candidate: current) else {
+                    throw PolarStationNativeExecutorError.physicalRepairPending
+                }
+                scheduleRetirement(from: shown, to: current)
+            }
             return false
         }
 
         func placeColumbus(_ sessions: [SessionRowProjectionV1.Identity], workspaceID: String, tabID: String, batch: Bool) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in try await placeColumbus(sessions, workspaceID: workspaceID, tabID: tabID, batch: batch) }
+                return try await serialized(payloadBytes: try JSONEncoder().encode(sessions).count) { [self] in try await placeColumbus(sessions, workspaceID: workspaceID, tabID: tabID, batch: batch) }
             }
-            guard var candidate = workspace, candidate.id == workspaceID, var saved = catalog,
-                  let original = candidate.tabs.first(where: { $0.id == tabID }), !sessions.isEmpty else {
+            guard let current = workspace, current.id == workspaceID,
+                  current.tabs.contains(where: { $0.id == tabID }), !sessions.isEmpty else {
                 throw PolarStationNativeWorkspaceError.invalidBinding
             }
-            let reserved = reservedSessionPaneCount(tabID: tabID)
-            try candidate.placeColumbus(sessions, original: original, batch: batch, reserved: reserved)
-            try validateReservedPanes(candidate, excluding: nil)
-            candidate.structureFingerprint = candidate.structureSnapshot().structureFingerprint
-            try saved.replaceSelected(with: candidate)
-            try await stageCatalog(saved)
+            if batch {
+                let rows = sessions.map { ["execution_target_id":$0.executionTargetID,"tmux_session_id":$0.tmuxSessionID] }
+                return try await editWorkspace(["intent":"columbus_batch","sessions":rows])
+            }
+            guard sessions.count == 1, current.selectedTabID == tabID, tabGroupCoordinator.selectedManagedTabID() == tabID
+            else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+            try await keepColumbus(sessions[0],tabID:tabID)
         }
 
         func appendCreatedSessions(workspaceID: String, tabID: String, sessions: [SessionRowProjectionV1.Identity],
                                    reservationID: String? = nil, focusSingle: Bool = false) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in
+                return try await serialized(payloadBytes: try JSONEncoder().encode(sessions).count) { [self] in
                     try await appendCreatedSessions(workspaceID: workspaceID, tabID: tabID,
                         sessions: sessions, reservationID: reservationID, focusSingle: focusSingle)
                 }
             }
             defer { if let reservationID { releaseSessionPanes(id: reservationID) } }
-            guard var candidate = workspace, candidate.id == workspaceID, var candidateCatalog = catalog,
-                  let tab = candidate.tabs.first(where: { $0.id == tabID })
+            guard let candidate = workspace, candidate.id == workspaceID,
+                  candidate.tabs.contains(where: { $0.id == tabID })
             else { throw PolarStationNativeWorkspaceError.sessionDestinationUnavailable }
             let reserved = reservedSessionPanes.filter { $0.key != reservationID && $0.value.tabID == tabID }
                 .values.reduce(0) { $0 + $1.count }
-            let placement = try candidate.panePlacement(sessions, in: tab, reserved: reserved)
-            guard !placement.full else { throw PolarStationNativeWorkspaceError.sessionDestinationFull }
-            let additions = placement.additions
-            if !additions.isEmpty { try candidate.apply(.addSessions(tabID: tabID, sessions: additions)) }
-            if focusSingle, sessions.count == 1, let session = sessions.first, candidate.selectedTabID == tabID {
-                guard let destination = candidate.tabs.first(where: { $0.id == tabID }),
-                      let pane = destination.panes.first(where: { $0.runtimeSessionIdentity == session })
-                else { throw PolarStationNativeWorkspaceError.invalidBinding }
-                if destination.mode == .focus, destination.mainPaneID != pane.id {
-                    try candidate.apply(.activatePane(pane.id))
-                } else if candidate.selectedPaneID != pane.id {
-                    try candidate.apply(.selectPane(pane.id))
-                }
-            }
-            guard candidate != workspace else { return }
-            try validateReservedPanes(candidate, excluding: reservationID)
-            candidate.structureFingerprint = candidate.structureSnapshot().structureFingerprint
-            try candidateCatalog.replaceSelected(with: candidate)
-            try await stageCatalog(candidateCatalog)
+            try await editWorkspace(["intent":"append_sessions","tab_id":tabID,"sessions":try wireObject(sessions),
+                "reserved":reserved,"focus_single":focusSingle])
         }
 
         func inboxOrigins(for key: PolarTmuxSessionKey) -> [TerminalOriginHandleV1] {
             guard let catalog else { return [] }
             return catalog.workspaces.flatMap { workspace in
                 let token = "\(workspace.id):\(workspace.revision)"
-                inboxRecoverySnapshots[token] = workspace
                 return workspace.tabs.flatMap { tab in
                     tab.panes.filter { $0.executionTargetID == key.executionTarget && $0.tmuxSessionID == key.tmuxSessionID }.map { pane in
                         TerminalOriginHandleV1(workspaceID: workspace.id, tabID: tab.id, paneID: pane.id,
@@ -998,38 +1021,19 @@
             surface.polarStationSendText(text + (mode == .send ? "\r" : ""))
         }
 
-        func captureInboxRecoverySnapshots(_ page: InboxPageV1) {
-            guard let workspace else { return }
-            for message in page.messages where
-                message.origin.workspaceID == workspace.id
-                && workspace.tabs.contains(where: { tab in
-                    tab.id == message.origin.tabID
-                    && tab.panes.contains(where: { $0.id == message.origin.paneID })
-                })
-            {
-                inboxRecoverySnapshots[message.origin.nativeRecoveryToken] = workspace
-            }
+        func captureInboxOrigins(_ page: InboxPageV1) {
+            inboxOriginsOnPage = page.messages.map(\.origin).filter { $0.workspaceID == workspaceID }
         }
 
-        private func restoreInboxOrigin(
-            _ origin: TerminalOriginHandleV1
-        ) async throws {
+        private func restoreInboxOrigin(_ origin: TerminalOriginHandleV1) async throws {
             if !StationMutationScope.active {
                 return try await serialized { [self] in try await restoreInboxOrigin(origin) }
             }
-            guard var candidateCatalog = catalog,
-                  candidateCatalog.workspaces.contains(where: { $0.id == origin.workspaceID }),
-                  let snapshot = inboxRecoverySnapshots[origin.nativeRecoveryToken],
-                  snapshot.id == origin.workspaceID,
-                  snapshot.tabs.contains(where: { tab in
-                      tab.id == origin.tabID
-                      && tab.panes.contains(where: { $0.id == origin.paneID })
-                  })
-            else {
-                throw PolarStationNativeExecutorError.presentationRestoreFailed
-            }
-            try candidateCatalog.replaceSelected(with: snapshot)
-            try await stageCatalog(candidateCatalog)
+            guard workspaceID == origin.workspaceID, inboxOriginsOnPage.contains(origin),
+                  reservedSessionPaneCount(tabID:origin.tabID) == 0
+            else { throw PolarStationNativeExecutorError.presentationRestoreFailed }
+            try await editWorkspace(["intent":"restore_origin","tab_id":origin.tabID,"pane_id":origin.paneID,
+                "session":["execution_target_id":origin.executionTargetID,"tmux_session_id":origin.tmuxSessionID]])
         }
 
         private func restoreSavedLayout() async throws {
@@ -1062,21 +1066,28 @@
             catalogChanged?()
         }
         func moveNativeTab(_ tabID: String, to targetID: String?, newWorkspaceName: String?) async throws -> String {
-            guard StationMutationScope.active, let source = workspaceID, var candidate = catalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
-            let target: String
-            if let targetID { target = targetID }
-            else {
-                target = UUID().uuidString.lowercased()
-                try candidate.createAndSelect(id: target, name: newWorkspaceName ?? "Workspace", tabID: UUID().uuidString.lowercased(),
-                    managedTerminalFontSizePoints: workspace?.managedTerminalFontSizePoints ?? 14, advanceRevision: false)
-                candidate.selectedWorkspaceID = source
+            guard StationMutationScope.active, let workspace else { throw PolarStationNativeExecutorError.workspaceUnavailable }
+            let target = targetID ?? UUID().uuidString.lowercased()
+            var edit: [String:Any] = ["tab_id":tabID]
+            if workspace.tabs.count == 1 { edit["replacement_tab_id"] = UUID().uuidString.lowercased() }
+            if let targetID {
+                edit["intent"] = "transfer_tab"
+                edit["target_workspace_id"] = targetID
+            } else {
+                edit["intent"] = "transfer_to_new"
+                edit["id"] = target
+                edit["name"] = newWorkspaceName ?? "Workspace"
+                edit["initial_tab_id"] = UUID().uuidString.lowercased()
             }
-            try candidate.moveTab(tabID, from: source, to: target, replacementTabID: UUID().uuidString.lowercased())
-            try await persistLifecycle(candidate)
-            refreshTransferredWorkspace()
+            try await editWorkspace(edit)
             return target
         }
 
+        func nativePaneID(_ surface: Ghostty.SurfaceView, tabID: String) -> String? {
+            workspace?.tabs.first { $0.id == tabID }?.panes.first {
+                surfaceCoordinator.surface(for: $0.id) === surface
+            }?.id
+        }
         func nativePaneID(_ surface: Ghostty.SurfaceView) -> String? {
             workspace?.tabs.flatMap(\.panes).first { surfaceCoordinator.surface(for: $0.id) === surface }?.id
         }
@@ -1098,40 +1109,29 @@
                 try await performImmediate(.invokeProjectedAction(actionID: "window.close"))
                 return
             }
-            guard var candidate = workspace, var saved = catalog,
+            guard let candidate = workspace,
                   let index = candidate.tabs.firstIndex(where: { $0.id == tabID }) else { throw PolarStationNativeExecutorError.workspaceChanged }
             switch decision.effect {
             case "rename_tab":
                 let title = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                try candidate.apply(.renameTab(id: tabID, title: title))
+                try await editWorkspace(["intent":"rename_tab", "tab_id":tabID, "title":title])
+                return
             case "close_tab", "close_other_tabs", "close_right_tabs":
-                let ids = candidate.tabs.enumerated().filter { i, tab in
-                    decision.effect == "close_tab" ? tab.id == tabID : (decision.effect == "close_other_tabs" ? tab.id != tabID : i > index)
-                }.map { $0.element.id }
-                for id in ids { try candidate.apply(.deleteTab(tabID: id, replacementTabID: nil)) }
+                let retained = Set(candidate.tabs.enumerated().filter { i, tab in
+                    decision.effect == "close_tab" ? tab.id != tabID : (decision.effect == "close_other_tabs" ? tab.id == tabID : i <= index)
+                }.flatMap { $0.element.panes.map(\.id) })
+                guard await confirmRetirement(retaining:retained) else { return }
+                try await editWorkspace(["intent":decision.effect == "close_tab" ? "delete_tab" : decision.effect,"tab_id":tabID])
             default: throw PolarStationNativeWorkspaceError.invalidStructure
             }
-            candidate.structureFingerprint = candidate.structureSnapshot().structureFingerprint
-            try saved.replaceSelected(with: candidate)
-            try await stageCatalog(saved)
         }
 
         private func adoptNativeTabOrder(_ order: [String]) async throws {
             if !StationMutationScope.active {
-                return try await serialized { [self] in try await adoptNativeTabOrder(order) }
+                return try await serialized(payloadBytes: try JSONEncoder().encode(order).count) { [self] in try await adoptNativeTabOrder(order) }
             }
-            guard var candidate = workspace, var candidateCatalog = catalog,
-                  order != candidate.tabs.map(\.id),
-                  order.count == candidate.tabs.count,
-                  Set(order) == Set(candidate.tabs.map(\.id)) else { return }
-            // Reuse the Layout mutation and persistence lane, retaining selected
-            // Tab/Pane IDs and the already-moved native surfaces.
-            for (index, id) in order.enumerated() {
-                try candidate.apply(.reorderTab(tabID: id, toIndex: index))
-            }
-            candidate.structureFingerprint = candidate.structureSnapshot().structureFingerprint
-            try candidateCatalog.replaceSelected(with: candidate)
-            try await stageCatalog(candidateCatalog)
+            guard let current = workspace, order != current.tabs.map(\.id) else { return }
+            try await editWorkspace(["intent":"order_tabs","ids":order])
         }
 
         /// Return true only when all saved references have been rebound (including a retry).
@@ -1147,105 +1147,216 @@
             return mayRetire
         }
 
+        private func wireObject<T: Encodable>(_ value:T) throws -> Any {
+            try JSONSerialization.jsonObject(with:JSONEncoder().encode(value))
+        }
+
         private func performMutation(
             _ mutation: PolarStationNativeWorkspaceMutation
         ) async throws {
             if !StationMutationScope.active {
                 return try await serialized { [self] in try await performMutation(mutation) }
             }
-            guard var candidate = workspace else {
+            guard let candidate = workspace else {
                 throw PolarStationNativeExecutorError.workspaceUnavailable
             }
-            // Monitor clicks can change the active surface without a layout mutation.
-            if case let .openContent(tabID, _, content) = mutation, content.kind == .fileBrowser,
-               let source = quickCreateContext(tabID: tabID)?.source {
-                candidate.selectedPaneID = source.id
+            switch mutation {
+            case let .renameWorkspace(name):
+                return try await editWorkspace(["intent":"rename_workspace","name":name])
+            case let .setManagedTerminalFontSize(points):
+                return try await editWorkspace(["intent":"font","points":points])
+            case let .addTab(id,title):
+                return try await editWorkspace(["intent":"add_tab","tab_id":id,"title":title])
+            case let .renameTab(id,title):
+                return try await editWorkspace(["intent":"rename_tab","tab_id":id,"title":title])
+            case let .selectTab(id):
+                return try await editWorkspace(["intent":"select_tab","tab_id":id])
+            case let .reorderTab(id,index):
+                return try await editWorkspace(["intent":"reorder_tab","tab_id":id,"to_index":index])
+            case let .reorderPane(tab,id,index):
+                return try await editWorkspace(["intent":"reorder_pane","tab_id":tab,"pane_id":id,"to_index":index])
+            case let .setPaneHidden(tab,id,hidden):
+                return try await editWorkspace(["intent":"set_hidden","tab_id":tab,"pane_id":id,"hidden":hidden])
+            case let .movePane(id,source,destination,index):
+                guard reservedSessionPaneCount(tabID:destination) == 0 else { throw PolarStationNativeWorkspaceError.sessionDestinationFull }
+                return try await editWorkspace(["intent":"move_pane","from_tab_id":source,"to_tab_id":destination,"pane_id":id,"to_index":index])
+            case let .toggleMode(id):
+                var edit: [String:Any] = ["intent":"toggle_mode","tab_id":id]
+                if let pane = candidate.selectedPaneID, id == candidate.selectedTabID { edit["pane_id"] = pane }
+                return try await editWorkspace(edit)
+            case let .selectPane(id), let .activatePane(id):
+                guard let tab = candidate.tabs.first(where: { tab in tab.panes.contains(where: { $0.id == id }) })
+                else { throw PolarStationNativeWorkspaceError.invalidBinding }
+                return try await editWorkspace(["intent":"select_pane","tab_id":tab.id,"pane_id":id,"activate":mutation == .activatePane(id)])
+            case let .cycleFocus(direction):
+                return try await editWorkspace(["intent":"cycle_focus","tab_id":candidate.selectedTabID,"previous":direction == .previous])
+            case let .deleteTab(id,replacement):
+                var edit: [String:Any] = ["intent":"delete_tab","tab_id":id]
+                edit["replacement_tab_id"] = replacement
+                let keep = Set(candidate.tabs.filter { $0.id != id }.flatMap(\.panes).map(\.id))
+                guard await confirmRetirement(retaining:keep) else { return }
+                try await editWorkspace(edit)
+            case let .tabGroup(operation,id,placement):
+                var action: [String:Any] = ["operation":operation.rawValue]
+                if let id {
+                    guard let index = candidate.tabs.firstIndex(where: { $0.id == id }) else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+                    action["index"] = index
+                }
+                if let placement {
+                    guard let neighbor = candidate.tabs.firstIndex(where: { $0.id == placement.neighbor }) else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+                    action["placement"] = ["neighbor":neighbor,"after":placement.after]
+                }
+                try await editWorkspace(["intent":"tab_group","action":action])
+            case let .replaceLostSession(selection):
+                guard selection.workspaceID == candidate.id else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+                try await editWorkspace(["intent":"replace_lost_session","session":try wireObject(selection.identity),
+                                         "replacement":try wireObject(selection.replacement)])
+            case let .addSessions(tab,sessions):
+                try await editWorkspace(["intent":"append_sessions","tab_id":tab,"sessions":try wireObject(sessions),
+                                         "reserved":reservedSessionPaneCount(tabID:tab)])
+            case let .toggleSessionAssignment(tab,target,session,pane,focus):
+                try await editWorkspace(["intent":"toggle_session","tab_id":tab,"pane_id":pane,
+                    "session":["execution_target_id":target,"tmux_session_id":session],"focus_created":focus,
+                    "reserved":reservedSessionPaneCount(tabID:tab)])
+            case let .openContent(tab,id,content):
+                guard content.isValid, content.kind != .localDiagnostics, content.kind != .remoteHosts,
+                      let destination = candidate.tabs.first(where: { $0.id == tab }),
+                      try !candidate.panePlacement([], in:destination,reserved:reservedSessionPaneCount(tabID:tab),unbound:1).full
+                else { throw PolarStationNativeWorkspaceError.invalidBinding }
+                let source = content.kind == .fileBrowser ? quickCreateContext(tabID:tab)?.source?.id : nil
+                try await editWorkspace(["intent":"open_content","tab_id":tab,"pane_id":id,"content":try wireObject(content)],
+                    fileSource:source)
+            case let .replaceContent(id,content):
+                let keep = Set(candidate.tabs.flatMap(\.panes).filter { $0.id != id || $0.content == content }.map(\.id))
+                guard await confirmRetirement(retaining:keep) else { return }
+                try await editWorkspace(["intent":"replace_content","tab_id":candidate.selectedTabID,
+                                         "pane_id":id,"content":try wireObject(content)])
+            case let .removePane(id):
+                guard let tab = candidate.tabs.first(where: { $0.panes.contains(where: { $0.id == id }) }),
+                      let closing = tab.panes.first(where: { $0.id == id })
+                else { throw PolarStationNativeWorkspaceError.invalidBinding }
+                var edit: [String:Any] = ["intent":"remove_pane","tab_id":tab.id,"pane_id":id]
+                if let origin = closing.fileOrigin, origin.tabID == tab.id { edit["return_to"] = origin.paneID }
+                if let origin = surfaceCoordinator.setupPane(id)?.origin, origin.tabID == tab.id, origin.mode == .monitor {
+                    edit["restore_monitor"] = true
+                    edit["return_to"] = origin.selected
+                }
+                let keep = Set(candidate.tabs.flatMap(\.panes).map(\.id).filter { $0 != id })
+                guard await confirmRetirement(retaining:keep) else { return }
+                try await editWorkspace(edit)
+            case .openDiagnostics:
+                throw PolarStationNativeWorkspaceError.invalidBinding
             }
-            if case let .removePane(id) = mutation, let origin=surfaceCoordinator.setupPane(id)?.origin,
-               let index=candidate.tabs.firstIndex(where: {$0.id==origin.tabID}), candidate.tabs[index].mainPaneID==id,
-               origin.mode == .monitor {
-                let selected = candidate.selectedPaneID == id
-                try candidate.apply(mutation)
-                candidate.tabs[index].mode = .monitor
-                candidate.tabs[index].mainPaneID = nil
-                let order=candidate.tabs[index].panes.map(\.id)
-                candidate.tabs[index].visualPaneIDs = order
-                if selected {candidate.selectedPaneID=origin.selected.flatMap {order.contains($0) ? $0:nil} ?? order.first}
-            } else {
-                try candidate.apply(mutation)
-            }
-            if candidate == workspace {
-                switch mutation {
-                case .replaceLostSession, .tabGroup: return
-                default: break
+        }
+
+        private func performCreateWorkspace(name: String) async throws {
+            let id = UUID().uuidString.lowercased()
+            var edit: [String:Any] = ["intent":"create_workspace","id":id,"name":name,
+                                     "tab_id":UUID().uuidString.lowercased(),
+                                     "points":workspace?.managedTerminalFontSizePoints ?? 14]
+            if let workspaceID { edit["replacing"] = workspaceID }
+            guard await confirmRetirement() else { return }
+            try await editWorkspace(edit, bind:id)
+        }
+
+        private func performSelectWorkspace(_ id: String) async throws {
+            if workspaceID == id { return }
+            var edit: [String:Any] = ["intent":"bind_workspace"]
+            if let workspaceID { edit["replacing"] = workspaceID }
+            guard await confirmRetirement() else { return }
+            try await editWorkspace(edit, target:id, bind:id)
+        }
+
+        /// The shared persistence queue acknowledges a committed delta before
+        /// any window can publish it. Unbound chooser windows may submit commands.
+        private func editWorkspace(_ intent: [String: Any], display: Bool = true,
+                                   target: String? = nil, bind: String? = nil, fileSource:String? = nil) async throws {
+            let root = catalogOwner ?? self
+            guard initialReadFinished, StationMutationScope.active, let persistence,
+                  let saved = root.ownedCatalog, let initial = saved.workspaces.first,
+                  let first = initial.tabs.first else { throw PolarStationNativeExecutorError.workspaceUnavailable }
+            let generation = windowGeneration
+            let previous = workspace
+            let data = try JSONSerialization.data(withJSONObject: [
+                "base_revision": saved.revision, "workspace_id": target ?? previous?.id ?? initial.id,
+                "initial_tab_id": first.id, "edit": intent
+            ])
+            let change: PolarStationNativeWorkspaceCatalog = try await withCheckedThrowingContinuation { continuation in
+                persistenceQueue.async {
+                    do { continuation.resume(returning: try persistence.edit(data)) }
+                    catch { continuation.resume(throwing: error) }
                 }
             }
-            try await commitPaneEdit(candidate)
-        }
-
-        private func commitPaneEdit(_ edited: PolarStationNativeWorkspace) async throws {
-            guard var candidateCatalog = catalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
-            try validateReservedPanes(edited)
-            var candidate = edited
-            candidate.structureFingerprint =
-                candidate.structureSnapshot().structureFingerprint
-            try candidateCatalog.replaceSelected(with: candidate)
-            try await stageCatalog(candidateCatalog)
-        }
-
-        private func performCreateWorkspace(
-            name: String
-        ) async throws {
-            guard var candidateCatalog = catalog
-            else {
-                throw PolarStationNativeExecutorError.workspaceUnavailable
+            guard var published = root.ownedCatalog, published.revision == saved.revision else {
+                throw PolarStationNativeExecutorError.workspaceChanged
             }
-            _ = try candidateCatalog.lifecycle("create", bound: workspaceID)
-            try candidateCatalog.createAndSelect(
-                id: UUID().uuidString.lowercased(),
-                name: name,
-                tabID: UUID().uuidString.lowercased(),
-                managedTerminalFontSizePoints:
-                workspace?.managedTerminalFontSizePoints ?? 14
-            )
-            var selected = candidateCatalog.selectedWorkspace
-            selected.structureFingerprint =
-                selected.structureSnapshot().structureFingerprint
-            try candidateCatalog.replaceSelected(
-                with: selected,
-                advanceRevision: false
-            )
-            try await stageCatalog(candidateCatalog)
-        }
-
-        private func performSelectWorkspace(
-            _ workspaceID: String
-        ) async throws {
-            guard var candidateCatalog = catalog else {
-                throw PolarStationNativeExecutorError.workspaceUnavailable
-            }
-            _ = try candidateCatalog.lifecycle("open", bound: self.workspaceID, target: workspaceID)
-            let previousID = self.workspaceID
-            if previousID == workspaceID { return }
-            try candidateCatalog.select(workspaceID, openingUnboundWindow: workspace == nil)
-            try await stageCatalog(candidateCatalog)
-            if previousID != workspaceID { windowGeneration &+= 1 }
-        }
-
-        private func persistLifecycle(_ candidate: PolarStationNativeWorkspaceCatalog) async throws {
-            guard StationMutationScope.active, let previous = catalog,
-                  previous.revision < UInt64.max, candidate.revision == previous.revision + 1 else { throw PolarStationNativeExecutorError.workspaceChanged }
-            try candidate.rejectNewSessionDuplicates(comparedTo: previous)
-            if let persistence {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    persistenceQueue.async {
-                        do { try persistence.save(candidate); continuation.resume() }
-                        catch { continuation.resume(throwing: error) }
+            if change.revision == saved.revision && bind == nil { return }
+            for var record in change.workspaces {
+                guard let index = published.workspaces.firstIndex(where: { $0.id == record.id }) else {
+                    published.workspaces.append(record)
+                    continue
+                }
+                // Runtime display facts and the File return address are not persisted.
+                let prior = Dictionary(uniqueKeysWithValues: published.workspaces[index].tabs.flatMap(\.panes).map { ($0.id, $0) })
+                for ti in record.tabs.indices {
+                    for pi in record.tabs[ti].panes.indices {
+                        let pane = record.tabs[ti].panes[pi]
+                        if let old = prior[pane.id], old.executionTargetID == pane.executionTargetID,
+                           old.tmuxSessionID == pane.tmuxSessionID, old.content == pane.content {
+                            record.tabs[ti].panes[pi].transportStatus = old.transportStatus
+                            record.tabs[ti].panes[pi].fileOrigin = old.fileOrigin
+                        }
                     }
                 }
+                if let fileSource, let id = intent["pane_id"] as? String,
+                   let ti = record.tabs.firstIndex(where: { $0.id == record.selectedTabID }),
+                   let pi = record.tabs[ti].panes.firstIndex(where: { $0.id == id }) {
+                    record.tabs[ti].panes[pi].fileOrigin = .init(tabID:record.selectedTabID,paneID:fileSource)
+                }
+                published.workspaces[index] = record
             }
-            nativeMutationSerial &+= 1
-            catalog = candidate
+            published.revision = change.revision
+            published.selectedWorkspaceID = change.selectedWorkspaceID
+            published.openWorkspaceIDs = change.openWorkspaceIDs
+            published.archivedWorkspaceIDs = change.archivedWorkspaceIDs
+            root.ownedCatalog = published
+            defer { catalogChanged?() }
+            guard windowGeneration == generation, workspaceID == previous?.id else { return }
+            if let bind {
+                guard let next = published.workspaces.first(where: { $0.id == bind }) else {
+                    throw PolarStationNativeExecutorError.workspaceChanged
+                }
+                let shown = columbusPreview ?? previous
+                clearColumbusPresentation()
+                selectedWorkspaceID = bind
+                workspace = next
+                windowGeneration &+= 1
+                chooserView?.removeFromSuperview()
+                chooserView = nil
+                let applied: Bool
+                if let shown {
+                    applied = commitPhysicalWorkspace(previous: shown,candidate: next)
+                    scheduleRetirement(from: shown,to: next)
+                } else {
+                    applied = applyPhysical(next,focusIfActive:true)
+                }
+                if !applied { throw PolarStationNativeExecutorError.physicalRepairPending }
+                return
+            }
+            guard let previous,
+                  let record = published.workspaces.first(where: { $0.id == previous.id }) else { return }
+            workspace = record
+            if intent["intent"] as? String == "rename_tab" {
+                updateTabMetadata(record)
+                return
+            }
+            if display {
+                let displayed = columbusPreview ?? previous
+                clearColumbusPresentation()
+                let applied = commitPhysicalWorkspace(previous: displayed, candidate: record)
+                scheduleRetirement(from: displayed, to: record)
+                if !applied { throw PolarStationNativeExecutorError.physicalRepairPending }
+            }
         }
 
         var backendSocket: (() -> URL?)? { didSet { surfaceCoordinator.backendSocket = backendSocket } }
@@ -1261,37 +1372,27 @@
             installedTabStructures.removeAll()
             refreshTransferredWorkspace()
         }
-        func manageBackendCatalog(_ data:Data) async throws {
-            if !StationMutationScope.active {
-                return try await serialized({ [self] in try await manageBackendCatalog(data) },requireWindow:false)
-            }
-            var candidate = try JSONDecoder().decode(PolarStationNativeWorkspaceCatalog.self,from:data)
-            guard candidate.revision == managementCatalog?.revision, candidate.revision < UInt64.max else {
-                throw PolarStationNativeExecutorError.workspaceChanged
-            }
-            candidate.revision += 1
-            try candidate.validate()
-            try await persistLifecycle(candidate)
+        func commitBackendReferences(_ data: Data) async throws {
+            try await serialized(payloadBytes: data.count, { [self] in
+                guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let expected = request["base_revision"] as? NSNumber,
+                      let edit = request["edit"] as? [String: Any],
+                      let intent = edit["intent"] as? String,
+                      ["protect_catalog","resolve_catalog","verify"].contains(intent),
+                      managementCatalog?.revision == expected.uint64Value
+                else { throw PolarStationNativeExecutorError.workspaceChanged }
+                try await editWorkspace(edit,display:false)
+            }, requireWindow:false)
         }
 
         func saveTerminalFont(workspaceID id: String, points: Int) async throws -> Int {
             var failures = 0
             try await serialized { [self] in
-                guard initialReadFinished, workspaceID == id, let catalog, let current = workspace else {
+                guard initialReadFinished, workspaceID == id, let current = workspace else {
                     throw PolarStationNativeExecutorError.workspaceChanged
                 }
-                let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(catalog))
-                let edited = try WorkspaceManagerWindow.transfer([
-                    "action": "set_workspace_font", "catalog": object, "workspace_id": id, "points": points,
-                ])
                 if Int(current.managedTerminalFontSizePoints) != points {
-                    var candidate = try JSONDecoder().decode(PolarStationNativeWorkspaceCatalog.self,
-                        from: JSONSerialization.data(withJSONObject: edited))
-                    guard candidate.revision < UInt64.max else { throw PolarStationNativeExecutorError.workspaceChanged }
-                    candidate.revision += 1
-                    try await persistLifecycle(candidate)
-                    workspace = candidate.selectedWorkspace
-                    catalogChanged?()
+                    try await editWorkspace(["intent":"font","points":points],display:false)
                 }
                 guard let workspace, workspace.id == id else { return }
                 for controller in tabGroupCoordinator.allControllers {
@@ -1301,72 +1402,42 @@
             return failures
         }
 
-        func saveWorkspaceSettings(_ id: String, candidate: @escaping @MainActor () throws -> Data?) async throws {
-            try await serialized({ [self] in
-                guard let data = try candidate() else { return }
-                try await manageBackendCatalog(data)
-                if workspaceID == id { refreshTransferredWorkspace() }
-                else { catalogChanged?() }
-            }, requireWindow: false)
-        }
-
         var managementCatalog: PolarStationNativeWorkspaceCatalog? { (catalogOwner ?? self).ownedCatalog }
 
         /// Settings edits saved definitions through the existing runtime FIFO.
         func manageWorkspace(_ action: String, id: String, name: String = "") async throws {
             if !StationMutationScope.active {
-                return try await serialized({ [self] in try await manageWorkspace(action, id: id, name: name) }, requireWindow: false)
+                return try await serialized(payloadBytes: action.utf8.count + id.utf8.count + name.utf8.count, { [self] in try await manageWorkspace(action, id: id, name: name) }, requireWindow: false)
             }
-            guard var candidate = managementCatalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
-            let boundID = workspaceID
-            let retiring = action == "archive" && boundID == id
+            guard let saved = managementCatalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
+            let retiring = action == "archive" && workspaceID == id
             switch action {
             case "resolve_commit":
-                var updated=try JSONDecoder().decode(PolarStationNativeWorkspace.self,from:Data(name.utf8))
-                guard let index=candidate.workspaces.firstIndex(where:{$0.id==updated.id}),candidate.revision<UInt64.max,candidate.workspaces[index].revision<UInt64.max else {throw PolarStationNativeWorkspaceError.invalidStructure}
-                updated.revision=candidate.workspaces[index].revision+1;candidate.workspaces[index]=updated;candidate.revision += 1;try candidate.validate()
+                guard let edit = try JSONSerialization.jsonObject(with:Data(name.utf8)) as? [String:Any],
+                      edit["intent"] as? String == "resolve_workspace" else { throw PolarStationNativeWorkspaceError.invalidStructure }
+                try await editWorkspace(edit, display:false, target:id)
+                refreshTransferredWorkspace()
             case "import_commit":
-                var imported=try JSONDecoder().decode(PolarStationNativeWorkspace.self,from:Data(name.utf8))
-                try imported.normalizeSessionPanes()
-                guard !candidate.workspaces.contains(where:{$0.id==imported.id}),candidate.revision<UInt64.max else {throw PolarStationNativeWorkspaceError.invalidStructure}
-                candidate.workspaces.append(imported);candidate.revision += 1;try candidate.validate()
-            case "archive":
-                try candidate.archive(id, management: true)
+                let copy = try JSONSerialization.jsonObject(with:Data(name.utf8))
+                try await editWorkspace(["intent":"import_copy","copy":copy], display:false)
+            case "archive", "restore":
                 if retiring, !(await confirmRetirement()) { return }
-            case "restore": try candidate.restore(id)
+                try await editWorkspace(["intent":action],display:false,target:id)
+                if retiring { await unbindWorkspace() }
             case "rename":
-                guard let index = candidate.workspaces.firstIndex(where: { $0.id == id }), candidate.revision < UInt64.max else {
-                    throw PolarStationNativeWorkspaceError.invalidStructure
-                }
-                try candidate.workspaces[index].apply(.renameWorkspace(name))
-                candidate.revision += 1
-                try candidate.validate()
+                guard saved.workspaces.contains(where: { $0.id == id }) else { throw PolarStationNativeWorkspaceError.workspaceChanged }
+                try await editWorkspace(["intent":"rename_workspace","name":name],display:false,target:id)
             default: throw PolarStationNativeWorkspaceError.invalidStructure
             }
-            try await persistLifecycle(candidate)
-            selectedWorkspaceID = boundID
-            if retiring { await unbindWorkspace() }
-            else if let boundID { workspace = candidate.workspaces.first { $0.id == boundID } }
-            if action=="resolve_commit" {refreshTransferredWorkspace()}
-            catalogChanged?()
         }
 
         private func performArchiveWorkspace(_ id: String) async throws {
-            guard var candidate = catalog, workspaceID == id else { throw PolarStationNativeExecutorError.workspaceChanged }
-            try candidate.archive(id)
-            guard await confirmRetirement() else {return}
-            try await persistLifecycle(candidate)
-            await unbindWorkspace()
-            catalogChanged?()
+            guard workspaceID == id else { throw PolarStationNativeExecutorError.workspaceChanged }
+            try await manageWorkspace("archive",id:id)
         }
 
         private func performRestoreWorkspace(_ id: String) async throws {
-            guard var candidate = catalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
-            try candidate.restore(id)
-            let boundID = workspaceID
-            try await persistLifecycle(candidate)
-            selectedWorkspaceID = boundID
-            catalogChanged?()
+            try await manageWorkspace("restore",id:id)
             showWorkspaceChooser()
         }
 
@@ -1389,49 +1460,6 @@
             showWorkspaceChooser()
         }
 
-        private func stageCatalog(
-            _ candidateCatalog: PolarStationNativeWorkspaceCatalog,
-            persist: Bool = true
-        ) async throws {
-            let previous = workspace
-            guard let revision = catalog?.revision, revision < UInt64.max,
-                  candidateCatalog.revision == revision + 1 else {
-                throw PolarStationNativeExecutorError.workspaceChanged
-            }
-            var candidateCatalog = candidateCatalog
-            let candidate = candidateCatalog.selectedWorkspace
-            let retained=Set(candidate.tabs.flatMap(\.panes).filter { next in
-                previous?.tabs.flatMap(\.panes).first(where:{$0.id == next.id})?.content == next.content
-            }.map(\.id))
-            guard await confirmRetirement(retaining:retained) else {return}
-            guard catalog?.revision == revision else {throw PolarStationNativeExecutorError.workspaceChanged}
-            let priorOpen = catalog?.openWorkspaceIDs ?? [previous?.id].compactMap { $0 }
-            var open: [String] = []
-            for id in priorOpen {
-                let next = id == previous?.id ? candidate.id : id
-                if candidateCatalog.workspaces.contains(where: { $0.id == next }) && !open.contains(next) { open.append(next) }
-            }
-            if !open.contains(candidate.id) { open.append(candidate.id) }
-            candidateCatalog.openWorkspaceIDs = open
-            if persist { try await persistLifecycle(candidateCatalog) }
-            else { catalog = candidateCatalog }
-            workspace = candidate
-            chooserView?.removeFromSuperview()
-            chooserView = nil
-            catalogChanged?()
-            let physicallyApplied: Bool
-            if let previous {
-                physicallyApplied = commitPhysicalWorkspace(previous: previous, candidate: candidate)
-                scheduleRetirement(from: previous, to: candidate)
-            } else {
-                physicallyApplied = applyPhysical(candidate, focusIfActive: true)
-            }
-            if !physicallyApplied { throw PolarStationNativeExecutorError.physicalRepairPending }
-        }
-
-        /// The only one-way boundary in a native Workspace mutation. Everything
-        /// above this call is fallible and reversible; AppKit tree closure and
-        /// Pane process retirement are never rolled back afterward.
         private func commitPhysicalWorkspace(
             previous: PolarStationNativeWorkspace,
             candidate: PolarStationNativeWorkspace
@@ -1622,9 +1650,9 @@
             case let .focusSidebarSlot(slot):
                 guard let tab = workspace.tabs.first(where: {
                     $0.id == workspace.selectedTabID
-                }), tab.mode == .focus, tab.visualPaneIDs.indices.contains(slot)
+                }), tab.mode == .focus, tab.visibleOrder.indices.contains(slot)
                 else { throw NativeWorkspaceRelayError.paneNotFound }
-                return .activatePane(tab.visualPaneIDs[slot])
+                return .activatePane(tab.visibleOrder[slot])
             }
         }
 
@@ -1720,7 +1748,7 @@
                                 runtime?.displayName ?? session
                             ),
                             "transport_status": .string(
-                                pane.transportStatus.rawValue
+                                (runtime.map { NativeWorkspaceLayoutProjection.transportStatus($0.lifecycle) } ?? pane.transportStatus).rawValue
                             ),
                         ])
                     }
@@ -1860,7 +1888,7 @@
                 )
             }
             guard let layout = try? PolarStationNativeLayoutFamily.layout(
-                orderedPaneIDs: tab.panes.map(\.id),
+                orderedPaneIDs: tab.visibleOrder,
                 mode: tab.mode,
                 mainPaneID: tab.mainPaneID
             ) else { return nil }
@@ -1896,13 +1924,14 @@
                 visualPaneIDs: layout.visualPaneIDs,
                 mainPaneID: tab.mainPaneID,
                 panes: tab.panes.compactMap { pane in
-                    guard let placement = placements[pane.id] else { return nil }
+                    let placement = placements[pane.id] ?? TabPanePlacement(column: 0, row: 0, columnSpan: 1, rowSpan: 1)
                     return NativePaneLayoutView(
                         paneID: pane.id,
                         executionTargetID: pane.executionTargetID,
                         tmuxSessionID: pane.tmuxSessionID,
                         content: pane.content,
                         originalAgentID: pane.source?.original_agent_id,
+                        hidden: pane.hidden == true,
                         placement: placement
                     )
                 },
@@ -1930,17 +1959,8 @@
                   let tab = workspace.tabs.first(where: {
                       $0.id == workspace.selectedTabID
                   }),
-                  tab.mode == .focus,
-                  tab.panes.count > 1,
-                  let mainPaneID = tab.mainPaneID,
-                  let index = tab.panes.firstIndex(where: { $0.id == mainPaneID })
-            else { return nil }
-            switch direction {
-            case .previous:
-                return tab.panes[index == 0 ? tab.panes.count - 1 : index - 1].id
-            case .next:
-                return tab.panes[(index + 1) % tab.panes.count].id
-            }
+                  tab.mode == .focus else { return nil }
+            return tab.cycleTarget(direction)
         }
 
         func focusSidebarTarget(_ slot: Int) -> String? {
@@ -1950,18 +1970,26 @@
                       $0.id == workspace.selectedTabID
                   }),
                   tab.mode == .focus,
-                  slot < tab.panes.count
+                  slot < tab.visibleOrder.count
             else { return nil }
-            return tab.panes[slot].id
+            return tab.visibleOrder[slot]
         }
+
+        private let switcherRows = StationWorkspaceRows()
 
         func bottomBarPanes(_ catalog: ControlCenterProjectionV1?) -> [StationPaneChoice] {
             guard let workspace, let tabID = tabGroupCoordinator.selectedManagedTabID(),
                   let tab = workspace.tabs.first(where: { $0.id == tabID }) else { return [] }
-            return StationPaneChoice.project(tab: tabID, panes: tab.panes.map {
+            let destinations = workspace.tabs.enumerated().compactMap { index, target -> StationPaneChoice.Destination? in
+                guard target.id != tabID else { return nil }
+                return .init(id: target.id, title: "\(index + 1)  \(target.title)")
+            }
+            var rows = StationPaneChoice.project(tab: tabID, panes: tab.panes.map {
                 .init(id: $0.id, target: $0.executionTargetID, session: $0.tmuxSessionID,
-                      thread: $0.source?.original_agent_id, content: $0.content)
-            }, sessions: catalog?.sessions.rows ?? [], agents: catalog?.agentSessions ?? [])
+                      thread: $0.source?.original_agent_id, content: $0.content, hidden: $0.hidden == true)
+            }, source: catalog?.workspaceSource, view: switcherRows)
+            for i in rows.indices { rows[i].destinations = destinations }
+            return rows
         }
 
         func selectInputPane(_ id: String, in window: NSWindow) {
@@ -1999,7 +2027,30 @@
                       self.tabGroupCoordinator.selectedManagedTabID() == choice.tab,
                       self.tabGroupCoordinator.controller(for: choice.tab)?.window === window,
                       let tab = self.workspace?.tabs.first(where: { $0.id == choice.tab }),
-                      tab.panes.contains(where: { $0.id == choice.id }) else { return }
+                      let index = tab.panes.firstIndex(where: { $0.id == choice.id }) else { return }
+                switch choice.action {
+                case .visibility:
+                    try await self.performMutation(.setPaneHidden(tabID: tab.id, paneID: choice.id, hidden: !choice.hidden))
+                    return
+                case .reorder(let to):
+                    guard index + 1 == choice.number, tab.panes.indices.contains(to) else { return }
+                    try await self.performMutation(.reorderPane(tabID: tab.id, paneID: choice.id, toIndex: to))
+                    return
+                case .move(let targetID):
+                    guard index + 1 == choice.number, let candidate = self.workspace,
+                          let destination = candidate.tabs.first(where: { $0.id == targetID }),
+                          self.reservedSessionPaneCount(tabID:targetID) == 0 else { return }
+                    // A compact File Pane may own the bar without owning terminal focus.
+                    let file = tab.panes.first { $0.id == candidate.inputPaneID && $0.content?.kind == .fileBrowser }
+                    let active = file?.id ?? self.quickCreateContext(tabID: tab.id)?.source?.id ?? candidate.inputPaneID
+                    var edit: [String:Any] = ["intent":"move_pane","from_tab_id":tab.id,"to_tab_id":targetID,
+                        "pane_id":choice.id,"stay_in_source":true,"to_index":destination.panes.count]
+                    edit["active"] = active
+                    edit["replacement"] = choice.replacement
+                    try await self.editWorkspace(edit)
+                    return
+                case .select: break
+                }
                 if choice.file {
                     try await self.performMutation(.selectPane(choice.id))
                     self.setupSelected?(window,choice.id)
@@ -2019,24 +2070,24 @@
             return tab.paneID(number: number)
         }
 
-        func setNumberBadgesVisible(_ visible: Bool) {
-            numberBadgesVisible = visible
+        func setPaneBadgeMode(_ mode: PolarStationPaneBadgeMode) {
+            guard mode != .hidden || paneBadgeMode != .hidden else { return }
+            paneBadgeMode = mode
             guard let workspace else { return }
+            let rows = mode != .hidden ? bottomBarPanes(badgeProjection?()) : []
             let selectedTabID = tabGroupCoordinator.selectedManagedTabID()
                 ?? workspace.selectedTabID
             for tab in workspace.tabs {
-                for (index, pane) in tab.panes.enumerated() {
-                    guard let surface = surfaceCoordinator.surface(for: pane.id) else {
-                        continue
-                    }
-                    let shouldShow = visible && tab.id == selectedTabID
+                for pane in tab.panes {
+                    guard let surface = surfaceCoordinator.surface(for: pane.id) else { continue }
+                    let row = tab.id == selectedTabID ? rows.first { !$0.hidden && $0.id == pane.id } : nil
                     let existing = surface.subviews.compactMap {
                         $0 as? PolarStationPaneNumberBadge
                     }.first
                     let badge: PolarStationPaneNumberBadge
                     if let existing {
                         badge = existing
-                    } else if shouldShow {
+                    } else if row != nil {
                         badge = PolarStationPaneNumberBadge(frame: .zero)
                         badge.translatesAutoresizingMaskIntoConstraints = false
                         surface.addSubview(badge)
@@ -2049,14 +2100,14 @@
                     } else {
                         continue
                     }
-                    badge.number = index + 1
-                    badge.isHidden = !shouldShow
+                    let current = tab.mode == .focus ? tab.mainPaneID : workspace.selectedPaneID
+                    badge.update(row, selected: pane.id == current, mode: mode)
                 }
             }
         }
 
         func refreshNumberBadges() {
-            if numberBadgesVisible { setNumberBadgesVisible(true) }
+            if paneBadgeMode != .hidden { setPaneBadgeMode(paneBadgeMode) }
         }
 
         private let graphicsWindowScope = UUID().uuidString
@@ -2068,7 +2119,7 @@
             let selected = tabGroupCoordinator.selectedManagedTabID() ?? current.selectedTabID
             let tab = current.tabs.first { $0.id == selected }
             // Both layouts retain the Tab panes; focus is not visibility.
-            let visible = Set(tab?.panes.map(\.id) ?? [])
+            let visible = Set(tab?.panes.filter { $0.hidden != true }.map(\.id) ?? [])
             surfaceCoordinator.setIdeaPresentation(scope: graphicsWindowScope, visiblePaneIDs: visible)
         }
 
@@ -2083,7 +2134,8 @@
         private func terminalPresentation(for workspace: PolarStationNativeWorkspace) -> PolarStationNativeWorkspace {
             workspace.singleWindowTerminalPresentation(
                 residentPaneIDs: installedWorkspaceID == workspace.id ? surfaceCoordinator.residentTerminalPaneIDs : [],
-                selectedTabID: tabGroupCoordinator.pendingNativeTabID
+                selectedTabID: tabGroupCoordinator.pendingNativeTabID,
+                terminalsAvailable: !backendSuspended && backendSocket?() != nil
             )
         }
 
@@ -2594,6 +2646,7 @@
 
     enum PolarStationNativeExecutorError: LocalizedError {
         case workspaceUnavailable
+        case workspaceQueueFull
         case workspaceChanged
         case contentBindingRejected
         case contentRetirementRejected
@@ -2602,6 +2655,8 @@
 
         var errorDescription: String? {
             switch self {
+            case .workspaceQueueFull:
+                "Too many pending Workspace changes. Wait for saves to finish and retry."
             case .workspaceUnavailable:
                 "Polar Station has not loaded the Workspace."
             case .workspaceChanged:

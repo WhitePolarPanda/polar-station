@@ -16,7 +16,7 @@ use super::{
     },
     session_lifecycle::SessionLifecycle,
     session_registry::SessionRegistry,
-    session_summary_provider::CodexAppServerSummaryProvider,
+    session_summary_provider::AdamSummaryProvider,
 };
 use crate::{ssh_connection_manager::SshConnectionManager, target_registry::TargetRegistry};
 
@@ -32,6 +32,8 @@ pub struct SettingsSessionAccess<'a> {
 
 type SettingsOutcome = Result<(u64, SettingsResultV1), (&'static str, String, bool)>;
 
+
+
 #[derive(Clone)]
 pub struct SettingsService {
     repository: Arc<SettingsRepository>,
@@ -46,7 +48,7 @@ impl SettingsService {
         events: ApplicationStatePublisher,
     ) -> anyhow::Result<Self> {
         let settings = repository.load_or_initialize()?;
-        let provider = CodexAppServerSummaryProvider::from_settings(&settings.session_summary)
+        let provider = AdamSummaryProvider::from_settings(&settings.session_summary, &repository)
             .map_err(anyhow::Error::msg)?;
         sessions
             .set_summary_provider(
@@ -90,6 +92,9 @@ impl SettingsService {
                         UpdateError::RevisionConflict { .. } => ("revision_conflict", error.to_string(), true),
                         _ => ("settings_update_failed", error.to_string(), false),
                     })),
+            SettingsCommandV1::PatchAppearance { patch } => {
+                self.update(request.expected_revision, SettingsSectionUpdateV1::PatchAppearance(patch)).await
+            }
             SettingsCommandV1::UpdateAppearance { value } => {
                 self.update(
                     request.expected_revision,
@@ -147,7 +152,7 @@ impl SettingsService {
                 }
             }
             SettingsCommandV1::TestSessionSummaryProvider { value } => {
-                match CodexAppServerSummaryProvider::test_settings(&value).await {
+                match AdamSummaryProvider::test_settings(&value, &self.repository).await {
                     Ok(summary) => Ok((0, SettingsResultV1::ProviderTested { summary })),
                     Err(message) => Err(("provider_test_failed", message, true)),
                 }
@@ -209,7 +214,7 @@ impl SettingsService {
         update: SettingsSectionUpdateV1,
     ) -> SettingsOutcome {
         let settings = self.save(expected_revision, update)?;
-        let provider = CodexAppServerSummaryProvider::from_settings(&settings.session_summary)
+        let provider = AdamSummaryProvider::from_settings(&settings.session_summary, &self.repository)
             .map_err(|message| ("provider_configuration_invalid", message, false))?;
         self.sessions
             .set_summary_provider(

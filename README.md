@@ -1,3 +1,13 @@
+**Attention is All You Need.**
+
+In the age of AI, human attention has become the single scarcest resource. Mine included, so I am concentrating it.
+
+You might notice some changes on my GitHub: I’ve archived a few older projects (now private) and just released two new open-source repositories. Alongside my learning theory research, I’ve decided to refocus my efforts on Polar Station—an open-source ADE designed to reduce the friction and cognitive tax of human-AI collaboration.
+
+By building the foundational groundwork to harness the full potential of AI-facilitated work, I believe this endeavor will ultimately fuel all my other pursuits.
+
+---
+
 # Polar Station
 
 Polar Station is a native workstation for terminals and coding agents on

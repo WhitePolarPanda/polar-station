@@ -34,6 +34,7 @@ impl AgentCatalog {
     pub fn home(&self) -> Vec<SettingsEntry> {
         let mut rows = vec![entry("This computer", "Local services", "desktopcomputer", SettingsRoute::AgentHost { target: "local".into() })];
         rows.push(entry("Remote hosts", "Manage SSH in Setup & diagnostics", "network", SettingsRoute::setup(true)));
+        rows.push(entry("AI services", "Connections and profiles", "server.rack", SettingsRoute::AiServices).group("Preferences"));
         rows.push(entry("Session intelligence", "Monitoring and summaries", "sparkles", SettingsRoute::Intelligence).group("Preferences"));
         rows
     }

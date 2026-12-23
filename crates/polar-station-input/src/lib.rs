@@ -273,6 +273,12 @@ impl InputEngine {
                 effects.extend(self.content.dispatch(Input::Close { pane_id })?);
                 Ok(effects)
             }
+            // An empty Tab has no input target. Release the live lease but
+            // keep the Pane draft and other content bindings in this window.
+            Input::Deselect { window_id } if self.generic.view(&window_id).is_some() => {
+                self.leave_terminal(&window_id);
+                Ok(vec![Effect::ComposerClosed { window_id }])
+            }
             Input::WindowClosed { window_id } => {
                 self.leave_terminal(&window_id);
                 self.content_windows

@@ -63,6 +63,19 @@ public actor PolarTmuxHostClient {
         }
     }
 
+    private var workspaceTabsEnabled = false
+
+    func workspaceTabsChanged(id: String, revision: UInt64) async {
+        guard workspaceTabsEnabled, revision > 0, activeRegistration != nil else { return }
+        let request: [String: Any] = [
+            "extension": "polar.station.workspace-tabs", "version": 1,
+            "request_id": UUID().uuidString, "timeout_ms": 2000,
+            "payload": ["workspace_id": id, "revision": revision] as [String: Any]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: ["type": "extension_request", "request": request] as [String: Any]) else { return }
+        try? await sendExtensionFrame(data)
+    }
+
     public func sendExtensionFrame(_ payload: Data) async throws {
         guard let transport, activeRegistration != nil else { throw PolarTmuxLocalIPCError.connectionClosed }
         guard payload.count <= 1_048_576,
@@ -74,7 +87,7 @@ public actor PolarTmuxHostClient {
     private func extensionInput(_ object: [String: Any]) async {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
         if object["type"] as? String == "connected" { extensionRegistrationInput = data }
-        if object["type"] as? String == "disconnected" { extensionRegistrationInput = nil; ideaHostInput = nil }
+        if object["type"] as? String == "disconnected" { workspaceTabsEnabled = false; extensionRegistrationInput = nil; ideaHostInput = nil }
         if object["type"] as? String == "idea_host" { ideaHostInput = data }
         await extensionInputHandler?(data)
     }
@@ -217,7 +230,23 @@ public actor PolarTmuxHostClient {
     public func requestControlCenter(_ request: ControlCenterRequestEnvelopeV1) async throws -> ControlCenterResponseEnvelopeV1 {
         let response = try await awaitResponse(id: request.requestID, frame: .applicationRequest(request))
         guard case .applicationResponse(let value) = response else { throw PolarTmuxLocalIPCError.unexpectedFrame("Rust response family") }
-        return value
+        guard let source = (transport as? PolarTmuxRustDesktopTransport)?.workspaceSource else { return value }
+        func bind(_ projection: ControlCenterProjectionV1) -> ControlCenterProjectionV1 {
+            var bound = projection
+            bound.workspaceSource = source
+            return bound
+        }
+        let result: ControlCenterResultV1
+        switch value.result {
+        case .projection(let p): result = .projection(bind(p))
+        case .intentAccepted(let p): result = .intentAccepted(bind(p))
+        case let .sessionCreated(p, session): result = .sessionCreated(bind(p), session)
+        case let .sessionBatchCreated(p, items): result = .sessionBatchCreated(bind(p), items)
+        case let .error(error, p): result = .error(error: error, projection: p.map(bind))
+        default: return value
+        }
+        return ControlCenterResponseEnvelopeV1(protocolVersion: value.protocolVersion, api: value.api,
+            requestID: value.requestID, controlRevision: value.controlRevision, result: result)
     }
 
     public func requestResources(_ request: ResourcesRequestEnvelopeV1) async throws -> ResourcesResponseEnvelopeV1 {
@@ -483,6 +512,7 @@ public actor PolarTmuxHostClient {
                     let raw = try JSONSerialization.jsonObject(with: payload) as? [String: Any]
                     let frameType = raw?["type"] as? String
                     if ["extension_response", "extension_event"].contains(frameType ?? ""), let raw {
+                        if (raw["response"] as? [String: Any])?["extension"] as? String == "polar.station.workspace-tabs" { continue }
                         await extensionInput(["type": "frame", "generation": eventGeneration ?? desktopGeneration, "frame": raw])
                         continue
                     }
@@ -509,6 +539,9 @@ public actor PolarTmuxHostClient {
                     )
                     if frameType == "registered" {
                         let grants = raw?["extensions"] as? [[String: Any]] ?? []
+                        workspaceTabsEnabled = grants.contains {
+                            $0["name"] as? String == "polar.station.workspace-tabs" && ($0["version"] as? NSNumber)?.intValue == 1
+                        }
                         await extensionInput(["type": "connected", "generation": eventGeneration ?? desktopGeneration,
                             "extensions": grants.compactMap { $0["name"] as? String }])
                         if let host = raw?["host_id"] as? String {

@@ -85,6 +85,14 @@ impl TargetObservation {
             return Ok(None);
         }
         let mut next = original.clone();
+        if status == SessionRecoveryStatus::Ended
+            && original.status == SessionRecoveryStatus::Ready
+            && self.generation.as_deref() == Some(original.server_generation.as_str())
+            && original.created_unix_seconds.is_some()
+            && SessionKind::from_restore_spec(&original.launch.process) == SessionKind::CodexPlane
+        {
+            next.process_completed = true;
+        }
         next.status = status;
         next.created_unix_seconds = None;
         Ok(Some(next))

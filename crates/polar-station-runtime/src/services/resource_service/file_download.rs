@@ -29,6 +29,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone)]
 pub(super) struct Downloads {
+    #[cfg(feature = "codex-control")]
+    pub(super) previews: std::sync::Arc<tokio::sync::Mutex<super::mobile_previews::Previews>>,
     pub(super) upload_root: PathBuf,
     pub(super) uploads: SqliteFileUploads,
     pub(super) history: SqliteFileDownloads,
@@ -40,6 +42,8 @@ impl Downloads {
     pub(super) fn new(database: HostDatabase) -> Option<Self> {
         let root = database.path().parent()?.join("uploads");
         root.is_absolute().then(|| Self {
+            #[cfg(feature = "codex-control")]
+            previews: Default::default(),
             upload_root: root,
             uploads: SqliteFileUploads::new(database.clone()),
             transfers: Default::default(),
@@ -77,7 +81,7 @@ pub(super) fn download_directory(database: &HostDatabase) -> io::Result<(String,
     resolve_directory(serde_json::from_slice(bytes.as_deref().unwrap_or(b"null"))?)
 }
 
-fn default_destination(database: &HostDatabase, filename: &Path) -> io::Result<PathBuf> {
+pub(super) fn default_destination(database: &HostDatabase, filename: &Path) -> io::Result<PathBuf> {
     let (folder, custom) = download_directory(database)?;
     if !custom {
         std::fs::DirBuilder::new()
@@ -89,7 +93,7 @@ fn default_destination(database: &HostDatabase, filename: &Path) -> io::Result<P
 }
 
 // Let the filesystem decide collisions, including simultaneous transfers and symlinks.
-fn publish(
+pub(super) fn publish(
     mut staged: tempfile::NamedTempFile,
     path: PathBuf,
     automatic: bool,

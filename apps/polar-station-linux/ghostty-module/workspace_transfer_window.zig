@@ -171,7 +171,10 @@ pub const Transfer = struct {
                 const resolved = self.checked(local(self.allocator, .{ .action = "resolve_native", .native = saved.value, .associations = field(response, "associations"), .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) } }) catch return true) orelse return true;
                 defer resolved.deinit();
                 const changed = field(resolved.value, "changed");
-                const bytes = std.json.Stringify.valueAlloc(self.allocator, field(resolved.value, "native"), .{}) catch return true;
+                const bytes = std.json.Stringify.valueAlloc(self.allocator, .{
+                    .workspace_revision = field(saved.value, "revision"), .associations = field(response, "associations"),
+                    .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) },
+                }, .{}) catch return true;
                 defer self.allocator.free(bytes);
                 self.dispatch(self.context, if (changed == .bool and changed.bool) "resolve_commit" else "open_resolved", string(saved.value, "id"), bytes);
                 return true;

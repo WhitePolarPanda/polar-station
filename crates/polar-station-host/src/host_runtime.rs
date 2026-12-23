@@ -65,6 +65,8 @@ mod session_management;
 mod listener_lifecycle;
 #[cfg(unix)]
 mod mobile_access;
+#[cfg(unix)]
+mod mobile_keyboards;
 
 const REQUEST_CACHE_CAPACITY: usize = 256;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -176,6 +178,7 @@ impl RequestCache {
 
 #[derive(Clone)]
 struct FrontendHub {
+    tab_layout: tokio::sync::watch::Sender<Option<(String, u64)>>,
     attached: Arc<tokio::sync::Notify>,
     registrations: Arc<Mutex<HashMap<String, FrontendRegistration>>>,
     pending: Arc<Mutex<HashMap<String, PendingFrontendAck>>>,
@@ -206,9 +209,13 @@ struct PendingWorkspaceRelay {
     sender: oneshot::Sender<WorkspaceResponseEnvelopeV1>,
 }
 
+#[cfg(unix)]
+mod workspace_tabs;
+
 impl FrontendHub {
     fn new() -> Self {
         Self {
+            tab_layout: tokio::sync::watch::channel(None).0,
             attached: Default::default(),
             registrations: Default::default(),
             pending: Default::default(),
@@ -237,6 +244,7 @@ impl FrontendHub {
             supported_actions: supported_actions.into_iter().collect(),
             capabilities: capabilities.into_iter().collect(), sender,
         });
+        self.tab_layout.send_replace(None);
         Ok(registration_id)
     }
 
@@ -256,6 +264,7 @@ impl FrontendHub {
             .is_some_and(|entry| entry.registration_id == registration_id)
         {
             registrations.remove(frontend_id);
+            self.tab_layout.send_replace(None);
             return true;
         }
         false
@@ -510,6 +519,16 @@ pub enum HostRuntimeComposition {
     EmbeddedPolar,
 }
 
+impl HostRuntimeComposition {
+    fn descriptor(self) -> polar_station_settings::StationBackendCompositionV1 {
+        use polar_station_settings::StationBackendCompositionV1 as Composition;
+        match self {
+            Self::StandalonePolarStation => Composition::Compact,
+            Self::EmbeddedPolar => Composition::Full,
+        }
+    }
+}
+
 pub use polar_station_runtime::StationExecutionResources;
 
 #[derive(Debug, Clone)]
@@ -657,15 +676,28 @@ pub async fn run_config_with_services_until<S>(
     tracing::info!(target: "polar_station_operation", component="Host", event="host_identity_loaded");
     tracing::info!(target: "polar_station_operation", component="Host", event="host_targets_loaded");
     let database = host_database(runtime_data_root, identity.host_id())?;
+    // Only the composition root supplies the principal. Embedded runtimes
+    // without an owner do not gain access to another backend's saved services.
+    let standalone_owner = format!("os-user:{}", crate::local_ipc::effective_uid());
+    let owner = match composition {
+        HostRuntimeComposition::StandalonePolarStation => Some(standalone_owner.clone()),
+        HostRuntimeComposition::EmbeddedPolar => services.dictate_resources.as_ref().map(|r| r.owner.clone()),
+    };
+    let mut service_settings = database.settings();
+    if let Some(owner) = owner {
+        service_settings = service_settings.with_service_scope(polar_station_settings::ai_services::ServiceScope {
+            host_id: identity.host_id().to_owned(), composition: composition.descriptor(), owner,
+        });
+    }
     let dictate = if let Some(runtime) = services.dictate {
         Some(Arc::new(crate::dictate_host::DictateHost::embedded(runtime)))
     } else if let Some(resources) = services.dictate_resources {
-        Some(Arc::new(crate::dictate_host::DictateHost::from_resources(database.dictate_path(), database.settings(), resources).await?))
+        Some(Arc::new(crate::dictate_host::DictateHost::from_resources(database.dictate_path(), service_settings.clone(), resources).await?))
     } else if composition == HostRuntimeComposition::StandalonePolarStation {
         let home = crate::host::codex_config::default_codex_config_path().map_err(anyhow::Error::msg)?.parent()
             .context("Codex home unavailable")?.to_owned();
-        match crate::dictate_host::DictateHost::standalone(database.dictate_path(),database.settings(),home,
-            format!("os-user:{}",crate::local_ipc::effective_uid())).await {
+        match crate::dictate_host::DictateHost::standalone(database.dictate_path(),service_settings.clone(),home,
+            standalone_owner).await {
             Ok(service) => Some(Arc::new(service)),
             Err(_) => { tracing::error!("Voice initialization failed; other Host services remain available"); None }
         }
@@ -678,6 +710,8 @@ pub async fn run_config_with_services_until<S>(
     #[cfg(unix)]
     let polar_gateway = crate::polar_gateway::install(&mut extensions, &targets, &ssh_connections)?;
     let frontends = FrontendHub::new();
+    #[cfg(unix)]
+    extensions.register(Arc::new(workspace_tabs::LayoutChanges(frontends.clone())))?;
     let application_state = ApplicationStatePublisher::new();
     let sessions = SessionRegistry::with_epoch_summary_provider_and_events(
         format!("host-epoch-{}", random_uuid_v4()),
@@ -738,7 +772,7 @@ pub async fn run_config_with_services_until<S>(
     tracing::info!(target: "polar_station_operation", component="Host", event="host_settings_open_begin");
     let settings = Arc::new(
         SettingsService::open(
-            database.settings(),
+            service_settings,
             sessions.clone(),
             application_state.clone(),
         )
@@ -1421,7 +1455,7 @@ async fn encrypted_websocket_loop(
         }
         let watch = match &request {
             ClientApplicationMessage::CodexV1(r) if pairing.policy == ClientPolicy::ExecutionController => match &r.command {
-                polar_station_protocol::CodexCommandV1::ReadThreadPage { endpoint_id, thread_id, before: None, watch: true } =>
+                polar_station_protocol::CodexCommandV1::ReadThreadPage { turn_id: None, endpoint_id, thread_id, before: None, watch: true } =>
                     Some((endpoint_id.clone(), thread_id.clone())),
                 _ => None,
             },
@@ -2431,7 +2465,7 @@ async fn serve_local_connection(
         if request.extension == "polar.station.health" {
             local_ipc::verify_peer(&stream)?;
             anyhow::ensure!(request.version == 1, "unsupported readiness probe");
-            use polar_station_protocol::{StationBackendDescriptorV1, StationBackendCompositionV1 as Composition, StationBackendAdmissionV1 as Admission};
+            use polar_station_protocol::{StationBackendDescriptorV1, StationBackendAdmissionV1 as Admission};
             let instance = request.payload.get("frontend_instance_id").and_then(serde_json::Value::as_str);
             let admission = match state.frontends.registrations.lock().await.values().next() {
                 None => Admission::Available,
@@ -2446,7 +2480,7 @@ async fn serve_local_connection(
                 backend_selection_version: 1,
                 host_id: state.identity.host_id().to_owned(),
                 desktop_version: polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION,
-                composition: match state.composition { HostRuntimeComposition::StandalonePolarStation => Composition::Compact, HostRuntimeComposition::EmbeddedPolar => Composition::Full },
+                composition: state.composition.descriptor(),
                 execution_uid: local_ipc::effective_uid(), admission, host: state.host.clone(), source_associations,
             };
             let response = polar_local_access_contract::LocalExtensionResponseV1::for_request(request,

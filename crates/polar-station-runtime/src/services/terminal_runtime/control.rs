@@ -35,6 +35,22 @@ pub struct TerminalControl {
 }
 
 impl TerminalControl {
+    // Mobile and desktop must both carry the registry epoch into guarded
+    // SSH viewport commands. The instance belongs to the trusted bridge.
+    pub(super) async fn select_intent(
+        &mut self,
+        registry: &TerminalConsumerRegistry,
+        consumer: &str,
+        generation: u64,
+        intent: TerminalControlIntentV1,
+    ) -> bool {
+        let Some(epoch) = registry.select(
+            &intent.native_instance_id, intent.sequence, consumer, generation, intent.focused,
+        ).await else { return false };
+        self.epoch = Some(epoch);
+        self.accept(intent)
+    }
+
     pub fn accept(&mut self, intent: TerminalControlIntentV1) -> bool {
         if self.intent.as_ref().is_some_and(|old| {
             old.native_instance_id == intent.native_instance_id
@@ -253,8 +269,22 @@ impl TerminalControl {
         self.status != before
     }
 
-    // Reuse the attachment loop. One retry per foreground handoff, never
-    // for a later resize by another client and never after loss of focus.
+    // Only an active mobile takeover gets one corrective claim after a
+    // previously confirmed window drifts. Never loop against another client.
+    pub(super) fn reclaim_mobile_viewport(&mut self) -> bool {
+        if self.status.phase != Phase::Applied || self.recovery_used
+            || self.deadline.is_some() || self.pending.is_some()
+            || !self.epoch.as_ref().is_some_and(|epoch| epoch.is_current())
+            || !self.intent.as_ref().is_some_and(|intent| intent.focused)
+        {
+            return false;
+        }
+        self.claim_needed = true;
+        self.recovery_used = true;
+        true
+    }
+
+    // Reuse the attachment loop. One retry per foreground handoff.
     fn failed(&mut self) {
         self.pending = None;
         self.deadline = None;

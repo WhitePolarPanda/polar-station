@@ -12,6 +12,8 @@ const voice_settings = @import("voice_settings.zig");
 pub const Action = union(enum) {
     reload,
     appearance: settings.Appearance,
+    theme_selection: settings.Theme,
+    chat_send_mode: []const u8,
     attention: settings.Attention,
     tmux_status_bar: []const []const u8,
     preview_tmux_status_bar,
@@ -490,14 +492,23 @@ pub const Panel = struct {
         monitoring.append(monitoring_enabled.as(gtk.Widget));
         monitoring.append(monitoring_codex_titles.as(gtk.Widget));
         appendRow(monitoring, label("Analyze after quiet (seconds)", "caption").as(gtk.Widget), monitoring_quiet_period.as(gtk.Widget), save_monitoring.as(gtk.Widget));
-        const summary_enabled = toggle("Use Codex app-server summaries", false);
+        const summary_enabled = toggle("Use Adam summaries", false);
         const model = gtk.Entry.new();
-        model.setPlaceholderText("Model (empty means Auto)");
+        model.setPlaceholderText("No text profile selected");
+        model.as(gtk.Editable).setEditable(0);
+        model.as(gtk.Widget).setVisible(0);
+        const selected_profile = label("No text profile selected","caption");
+        selected_profile.setWrap(1);
+        selected_profile.setWrapMode(.word_char);
+        selected_profile.setXalign(0);
+        const summary_profiles = gtk.Box.new(.vertical, 4);
         const timeout = gtk.SpinButton.newWithRange(1, 60, 1);
         const quiet_period = gtk.SpinButton.newWithRange(1, 30, 1);
         const save_summary = gtk.Button.newWithLabel("Save");
         const test_summary = gtk.Button.newWithLabel("Test Provider");
         summaries.append(summary_enabled.as(gtk.Widget));
+        summaries.append(selected_profile.as(gtk.Widget));
+        summaries.append(summary_profiles.as(gtk.Widget));
         summaries.append(model.as(gtk.Widget));
         appendRow(summaries, label("Timeout (seconds)", "caption").as(gtk.Widget), timeout.as(gtk.Widget), save_summary.as(gtk.Widget));
         summaries.append(test_summary.as(gtk.Widget));
@@ -569,6 +580,10 @@ pub const Panel = struct {
         self.voice = voice_settings.Panel.create() catch null;
         if (self.voice) |panel| {
             if (self.prompt_editor) |editor| panel.attachTextEditor(editor);
+            panel.summary_entry = model;
+            panel.summary_label = selected_profile;
+            _ = gtk.Editable.signals.changed.connect(model.as(gtk.Editable), *voice_settings.Panel, voice_settings.Panel.summaryChanged, panel, .{});
+            panel.summary_rows = summary_profiles;
             panel.callback = voiceAction;
             panel.observations_changed = voiceObserved;
             panel.callback_context = self;
@@ -672,7 +687,6 @@ fn saveWidthClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     const layout_visible = self.layout_visible.?.getActive() != 0;
     const inbox_visible = self.inbox_visible.?.getActive() != 0;
     self.action_fn(self.action_context, .{ .appearance = .{
-        .theme = self.appearance_value.theme,
         .layout_map_width = if (self.adaptive_width.?.getActive() != 0) null else @intCast(self.width.?.getValueAsInt()),
         .interface_text_scale_percent = @intCast(self.interface_text_scale.?.getValueAsInt()),
         .layout_map_visible = layout_visible,
@@ -777,23 +791,23 @@ fn themeChosen(_: *gtk.Button, context: *ThemeChoice) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
     const projected = self.theme_projection orelse return;
     if (context.index >= projected.choices.len) return;
-    var appearance = self.appearance_value;
-    appearance.theme.mode = "preset";
-    appearance.theme.preset = projected.choices[context.index].id;
-    appearance.theme.terminal_theme = null;
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.mode = "preset";
+    selection.preset = projected.choices[context.index].id;
+    selection.terminal_theme = null;
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }
 fn themeFollowChanged(button: *gtk.CheckButton, self: *Panel) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
-    var appearance = self.appearance_value;
-    appearance.theme.mode = if (button.getActive() != 0) "system" else "preset";
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.mode = if (button.getActive() != 0) "system" else "preset";
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }
 fn terminalThemeChanged(dropdown: *gtk.DropDown, _: *gobject.ParamSpec, self: *Panel) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
     const selected = dropdown.getSelected();
     if (selected > self.theme_list.items.len) return;
-    var appearance = self.appearance_value;
-    appearance.theme.terminal_theme = if (selected == 0) null else self.theme_list.items[selected - 1];
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.terminal_theme = if (selected == 0) null else self.theme_list.items[selected - 1];
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }

@@ -28,7 +28,12 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+const workspace_view = @import("native_workspace_view.zig");
 pub const Manager = struct {
+    workspace_source: workspace_view.Source = null,
+    map_rows: workspace_view.View = .{},
+    preview_workspace: ?usize = null,
+    runtime: ?*const @import("session_runtime.zig").Cache = null,
     transfer: @import("workspace_transfer_window.zig").Transfer,
     allocator: std.mem.Allocator,
     context: ?*anyopaque,
@@ -55,7 +60,9 @@ pub const Manager = struct {
     page_actions: ?*gtk.Box = null,
     archived_button: ?*gtk.Button = null,
     status: ?*gtk.Label = null,
-    catalog: ?store.OwnedCatalog = null,
+    // Borrow the committed view for one synchronous GTK callback only.
+    get_catalog: ?*const fn () ?store.Catalog = null,
+    rendered_revision: ?u64 = null,
     machines: ?std.json.Parsed(Value) = null,
     connections_revision: ?[]u8 = null,
     projection: ?std.json.Parsed(Value) = null,
@@ -80,6 +87,7 @@ pub const Manager = struct {
         return self;
     }
     pub fn deinit(self: *Manager) void {
+        self.map_rows.close();
         if (self.layout_source) |source| _ = glib.Source.remove(source);
         if (self.layout_scroll) |scroll| {
             gobject.signalHandlerDisconnect(scroll.getHadjustment().as(gobject.Object), self.layout_width_handler);
@@ -90,7 +98,6 @@ pub const Manager = struct {
         if (self.dialog) |d| d.as(gtk.Window).destroy();
         if (self.root) |root| root.as(@import("gobject").Object).unref();
         self.clearDialog();
-        if (self.catalog) |*v| v.deinit();
         if (self.machines) |v| v.deinit();
         if (self.connections_revision) |v| self.allocator.free(v);
         if (self.projection) |v| v.deinit();
@@ -252,18 +259,20 @@ pub const Manager = struct {
             if (self.connections_revision) |old| self.allocator.free(old);
             self.connections_revision = null;
         }
-        self.render(false) catch {};
+        // Connection facts may arrive during mount, before the first render
+        // has created the archive heading. Refresh will paint both together.
+        if (self.rendered_revision != null) self.render(false) catch {};
     }
 
     pub fn refresh(self: *Manager, catalog: store.Catalog, pending: bool) void {
         if (self.root == null) return;
-        if (self.catalog) |v| if (v.value.catalog_revision == catalog.catalog_revision and self.pending == pending) return;
-        const next = store.OwnedCatalog.clone(self.allocator, catalog) catch |err| {
-            self.problem(@errorName(err));
+        if (self.rendered_revision == catalog.catalog_revision and self.pending == pending) {
+            if (self.preview_workspace) |index| {
+                if (index < catalog.workspaces.len and self.isPreview()) self.refreshPreview(catalog.workspaces[index]) catch |err| self.problem(@errorName(err));
+            }
             return;
-        };
-        if (self.catalog) |*v| v.deinit();
-        self.catalog = next;
+        }
+        self.rendered_revision = catalog.catalog_revision;
         self.pending = pending;
         if(!pending and catalog.catalog_revision==self.open_after_revision) if(self.open_after_save)|id| {
             self.open_after_save=null;defer self.allocator.free(id);self.dispatch(self.context,"open_resolved",id,"");
@@ -305,7 +314,7 @@ pub const Manager = struct {
         while (box.as(gtk.Widget).getFirstChild()) |child| box.remove(child);
     }
     fn render(self: *Manager, rebuild_rows: bool) !void {
-        const catalog = if (self.catalog) |v| v.value else return;
+        const catalog = (self.get_catalog orelse return)() orelse return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -347,7 +356,8 @@ pub const Manager = struct {
         }
         self.rendering = true;
         defer self.rendering = false;
-        if (rebuild_rows) {
+        if (rebuild_rows or self.archived_button == null) {
+            self.archived_button = null;
             self.window.?.setFocus(null);
             while (self.rows.?.as(gtk.Widget).getFirstChild()) |child| self.rows.?.remove(child);
             var archived_heading = false;
@@ -376,32 +386,62 @@ pub const Manager = struct {
         const live = self.live_section.?;
         const preview_cards = self.preview_cards.?;
         const preview = self.isPreview();
+        self.preview_workspace = null;
+        if (!preview) self.map_rows.close();
         live.as(gtk.Widget).setVisible(@intFromBool(!preview));
         preview_cards.as(gtk.Widget).setVisible(@intFromBool(preview));
         while (preview_cards.as(gtk.Widget).getFirstChild()) |child| preview_cards.remove(child);
-        for (catalog.workspaces) |w| {
+        for (catalog.workspaces, 0..) |w, workspace_index| {
             if (!eq(w.workspace_id, id)) continue;
             self.picker.?.setLabel(try a.dupeSentinel(u8, w.workspace_name, 0));
             if (!preview) break;
             _ = self.label(self.details.?, "Workspace preview");
-            const facts = if (self.get_projection) |get| get(self.context) else null;
-            const map = try @import("native_workspace_view.zig").build(a, w, facts, null, null);
-            for (map.tabs, 0..) |tab, index| {
-                if (tab.folded and !map.folded_tabs_expanded) continue;
-                var bindings: [9][]const u8 = undefined;
-                if (tab.panes.len > bindings.len) continue;
-                for (tab.panes, 0..) |pane, pane_index| {
-                    bindings[pane_index] = try std.fmt.allocPrint(a, "{s} · {s}", .{ pane.target_label, pane.tmux_session_id });
-                }
-                const card = try layout_view.makeTabCard(a, &tab, index, map.tabs.len, if (tab.folded) null else index + 1, 344, bindings[0..tab.panes.len]);
-                card.root.as(gtk.Widget).setSensitive(0);
-                preview_cards.insert(card.root.as(gtk.Widget), -1);
-            }
+            const map = try workspace_view.buildView(a, w, &self.map_rows, self.workspace_source, self.runtime, null, w.showsFoldedTabs());
+            try self.updatePreviewCards(a, map, null);
+            self.preview_workspace = workspace_index;
             break;
         }
         self.queueExpandedCardLayout();
         if (field(v, "error") == .string) self.problem(string(v, "error"));
     }
+    fn refreshPreview(self: *Manager, w: @import("workspace_rendering.zig").Snapshot) !void {
+        if (!eq(w.workspace_id, self.selected orelse "")) return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const previous = self.map_rows.sequence;
+        try self.map_rows.refresh(a, w, self.workspace_source, w.showsFoldedTabs());
+        if (previous == self.map_rows.sequence) return;
+        const map = try workspace_view.assemble(a, w, &self.map_rows, self.workspace_source, self.runtime, null, w.showsFoldedTabs());
+        try self.updatePreviewCards(a, map, previous);
+        self.queueExpandedCardLayout();
+    }
+
+    fn updatePreviewCards(self: *Manager, a: std.mem.Allocator, map: model.WorkspaceMap, previous: ?u64) !void {
+        const cards = self.preview_cards orelse return;
+        var child = cards.as(gtk.Widget).getFirstChild();
+        var position: c_int = 0;
+        for (map.tabs, 0..) |tab, index| {
+            if (tab.folded and !map.folded_tabs_expanded) continue;
+            defer position += 1;
+            const existing = child;
+            if (existing) |widget| child = widget.getNextSibling();
+            if (previous) |cursor| {
+                const group = self.map_rows.tabs.getPtr(tab.id) orelse continue;
+                if (group.changed_at <= cursor) continue;
+            }
+            var bindings: [9][]const u8 = undefined;
+            if (tab.panes.len > bindings.len) return error.InvalidPane;
+            for (tab.panes, 0..) |pane, pane_index| {
+                bindings[pane_index] = try std.fmt.allocPrint(a, "{s} · {s}", .{ pane.target_label, pane.tmux_session_id });
+            }
+            const card = try layout_view.makeTabCard(a, &tab, index, map.tabs.len, if (tab.folded) null else index + 1, 344, bindings[0..tab.panes.len]);
+            card.root.as(gtk.Widget).setSensitive(0);
+            if (existing) |widget| cards.remove(widget);
+            cards.insert(card.root.as(gtk.Widget), position);
+        }
+    }
+
     fn appendArchivedHeading(self: *Manager, title: []const u8) !void {
         const heading = gtk.ListBoxRow.new();
         heading.setSelectable(0);
@@ -519,7 +559,8 @@ pub const Manager = struct {
         if (eq(action, "rename")) {
             const entry = gtk.Entry.new();
             self.name_entry = entry;
-            for (self.catalog.?.value.workspaces) |workspace| {
+            const catalog = (self.get_catalog orelse return)() orelse return;
+            for (catalog.workspaces) |workspace| {
                 if (!eq(workspace.workspace_id, self.selected orelse "")) continue;
                 const name = self.allocator.dupeSentinel(u8, workspace.workspace_name, 0) catch break;
                 defer self.allocator.free(name);

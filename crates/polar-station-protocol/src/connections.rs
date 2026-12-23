@@ -95,6 +95,8 @@ pub struct ConnectionCheckV1 {
 pub struct MachineConnectionStatusV1 {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting_for_key: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piv_unlocked: bool,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub active_address:Option<usize>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]

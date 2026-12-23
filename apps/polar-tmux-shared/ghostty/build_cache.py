@@ -89,6 +89,10 @@ def graphics_inputs(root, godot, editor, extension, graphviz, adapter, tools=())
     paths = [Path(godot), Path(editor), Path(extension), Path(graphviz).resolve(),
              Path(adapter), Path(__file__), root / 'apps/polar-graphics-native',
              root / 'apps/polar-ideacave-godot', root / 'crates/polar-force-layout-core/upstream']
+    # Path.rglob does not follow the shared graphics directory symlink.
+    addon = root / 'apps/polar-ideacave-godot/addons/polar_graphics'
+    if addon.is_symlink():
+        paths.append(addon.resolve(strict=True))
     resources = Path(adapter).with_name('graphics_resources.py')
     paths.append(resources if resources.is_file() else Path(adapter).with_name('resources.py'))
     browsing = root / 'apps/polar-ideacave-godot/polar-browsing.itree.json'

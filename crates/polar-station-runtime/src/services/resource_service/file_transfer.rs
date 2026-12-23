@@ -1,5 +1,5 @@
 //! A single reservation covers replay, cancellation and the publication fence.
-use super::{file_download::DownloadStage, file_upload::NotificationControl, ResourceService};
+use super::{ResourceService, file_download::DownloadStage, file_upload::NotificationControl};
 use crate::services::application_state::ApplicationStatePublisher;
 use polar_station_protocol::{ApplicationStateApiV1, FileBrowserResultV1};
 use polar_station_resources::{TransferPhase as Phase, TransferRow};
@@ -31,6 +31,8 @@ pub(super) enum Stop {
 }
 
 struct Active {
+    browser: Option<polar_station_resources::TransferView>,
+    finished: Option<Instant>,
     signal: Option<oneshot::Sender<Stop>>,
     bytes: u64,
 }
@@ -53,6 +55,8 @@ impl Transfers {
         };
         let (signal, rx) = oneshot::channel();
         slot.insert(Active {
+            browser: None,
+            finished: None,
             signal: Some(signal),
             bytes: 0,
         });
@@ -63,6 +67,13 @@ impl Transfers {
         let Some(job) = active.get_mut(id) else {
             return Ok(false);
         };
+        if job.finished.is_some() && stop == Stop::Cancel {
+            active.remove(id);
+            return Ok(true);
+        }
+        if job.browser.is_some() && stop != Stop::Cancel {
+            return Err(FINISHED.into());
+        }
         if job.signal.take().is_some_and(|s| s.send(stop).is_ok()) {
             Ok(true)
         } else {
@@ -98,7 +109,63 @@ impl Progress {
     }
 }
 
+pub(super) enum BrowserProgress {
+    Running,
+    Finished,
+    Moved,
+}
+
 impl Transfer {
+    // Browser jobs never own a resumable upload or download record. Keep a bounded
+    // set of receipts until dismissed, including after the initiating Pane closes.
+    pub(super) fn browser_update(
+        &self,
+        path: &str,
+        host: &str,
+        note: String,
+        state: BrowserProgress,
+    ) {
+        let done = !matches!(state, BrowserProgress::Running);
+        let mut active = self.registry.0.lock().expect("transfer registry");
+        if let Some(item) = active.get_mut(&self.id) {
+            let mut view = polar_station_resources::TransferView::from(TransferRow {
+                id: self.id.clone(),
+                target_id: host.into(),
+                path: path.into(),
+                upload: false,
+                phase: if done {
+                    Phase::Attention
+                } else {
+                    Phase::Copying
+                },
+                bytes: item.bytes,
+                total: None,
+                message: Some(note),
+            });
+            view.pause = false;
+            view.resume = false;
+            view.cancel = !done;
+            view.dismiss = done;
+            view.clear_cut = matches!(state, BrowserProgress::Moved);
+            item.browser = Some(view);
+            if done {
+                item.signal = None;
+                item.finished = Some(Instant::now());
+            }
+        }
+        if done {
+            let mut old: Vec<_> = active
+                .iter()
+                .filter_map(|(id, a)| a.finished.map(|t| (t, id.clone())))
+                .collect();
+            old.sort_unstable();
+            for (_, id) in old.into_iter().rev().skip(16) {
+                active.remove(&id);
+            }
+        }
+        drop(active);
+        self.notify();
+    }
     pub fn progress(&self, bytes: u64) -> Progress {
         Progress {
             registry: self.registry.clone(),
@@ -127,11 +194,14 @@ impl Transfer {
 }
 impl Drop for Transfer {
     fn drop(&mut self) {
-        self.registry
-            .0
-            .lock()
-            .expect("transfer registry")
-            .remove(&self.id);
+        let mut active = self.registry.0.lock().expect("transfer registry");
+        if !active
+            .get(&self.id)
+            .is_some_and(|item| item.finished.is_some())
+        {
+            active.remove(&self.id);
+        }
+        drop(active);
         self.notify();
     }
 }
@@ -229,6 +299,12 @@ impl ResourceService {
                 }
                 job.row.into()
             })
+            .chain(active.values().filter_map(|v| {
+                v.browser.clone().map(|mut row| {
+                    row.row.bytes = v.bytes;
+                    row
+                })
+            }))
             .collect();
         Ok(FileBrowserResultV1::Transfers { rows })
     }
@@ -245,6 +321,8 @@ impl ResourceService {
             .transfers
             .stop(&id, stop)?
         {
+            self.state_events
+                .publish(ApplicationStateApiV1::ResourcesV1);
             return Ok(FileBrowserResultV1::Closed);
         }
         let ticket = self.reserve(&id)?;
@@ -344,7 +422,7 @@ impl ResourceService {
                         Ok(change)
                             if change.status == polar_ssh::SshConnectionStatus::Connected =>
                         {
-                            break Some(change.target_id)
+                            break Some(change.target_id);
                         }
                         Ok(_) => continue,
                         Err(RecvError::Lagged(_)) => break None,

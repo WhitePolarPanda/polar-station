@@ -91,13 +91,14 @@ public extension View {
 
 struct StationThemePicker: View {
     let projection: SettingsProjectionV1?
-    let save: (AppearanceSettingsV1) -> Void
+    let save: (ThemeSettingsV1) -> Void
     @ObservedObject private var theme = StationTheme.shared
     @State private var filter = ""
     private var selection: ThemeSettingsV1 { projection?.appearance.theme ?? .init() }
     private func change(_ edit: (inout ThemeSettingsV1) -> Void) {
-        guard var appearance = projection?.appearance else { return }
-        edit(&appearance.theme); save(appearance)
+        guard var value = projection?.appearance.theme else { return }
+        edit(&value)
+        if value != selection { save(value) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

@@ -43,11 +43,12 @@ public struct PolarConnectionV1: Codable, Equatable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey { case id; case displayName = "display_name", executionTargetID = "execution_target_id", socketPath = "socket_path", expectedNodeID = "expected_node_id", expectedPeerUID = "expected_peer_uid" }
 }
 public struct MachineConnectionStatusV1: Codable, Equatable, Sendable, Identifiable {
+    public var pivUnlocked: Bool?
     public var waitingForKey: Bool?
     public var activeAddress: Int?
     public var addressErrors: [String]?
     public var negotiatedAlgorithms: String?
-    enum CodingKeys: String, CodingKey { case id, connection, waitingForKey = "waiting_for_key", activeAddress = "active_address", addressErrors = "address_errors", negotiatedAlgorithms = "negotiated_algorithms" }
+    enum CodingKeys: String, CodingKey { case id, connection, pivUnlocked = "piv_unlocked", waitingForKey = "waiting_for_key", activeAddress = "active_address", addressErrors = "address_errors", negotiatedAlgorithms = "negotiated_algorithms" }
     public let id: String
     public let connection: ConnectionStatusProjectionV1
 }

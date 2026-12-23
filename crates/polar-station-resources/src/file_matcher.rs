@@ -231,3 +231,47 @@ pub(crate) fn file_shaped(text: &str, flavor: PathFlavor) -> bool {
 pub(crate) fn exact(text: &str, flavor: PathFlavor) -> Option<FileReference> {
     parse_source_reference(text, flavor)
 }
+
+/// A backwards page may defer a whole reference to the preceding page.
+/// Bound lookbehind by one page and never return an empty first page.
+pub fn file_page_start(text: &str, cut: usize, budget: usize) -> usize {
+    if cut == 0 || cut >= text.len() || !text.is_char_boundary(cut) {
+        return cut;
+    }
+    let mut start = cut.saturating_sub(budget);
+    while !text.is_char_boundary(start) { start += 1; }
+    let Some(found) = reference_at(&text[start..], cut - start, PathFlavor::Posix) else {
+        return cut;
+    };
+    let range = found.range;
+    let after = start + range.end;
+    if start + range.start < cut && range.end - range.start <= budget
+        && (after < text.len() || text.len() - cut < budget)
+    {
+        after
+    } else {
+        cut
+    }
+}
+
+/// Return source spans only. The Host repeats recognition and verifies the
+/// original message on activation. Work is bounded per 8 KiB conversation page.
+pub fn file_hit_ranges(text: &str) -> Vec<TextRange> {
+    let mut ranges = Vec::new();
+    let mut end = 0;
+    let mut probes = 0;
+    for (hit, _) in text.match_indices(['/', '.', '[', '`', '~']) {
+        if hit < end { continue; }
+        if probes == 64 || ranges.len() == 32 { break; }
+        probes += 1;
+        if let Some(found) = reference_at(text, hit, PathFlavor::Posix) {
+            if found.range.start >= end {
+                end = found.range.end;
+                ranges.push(found.range);
+            }
+        }
+    }
+    ranges
+}
+
+

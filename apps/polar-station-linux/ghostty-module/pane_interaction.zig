@@ -136,6 +136,7 @@ pub fn planDrop(
     const panes = try allocator.alloc(rendering.Pane, remaining.len + 1);
     @memcpy(panes[0..insert_at], remaining[0..insert_at]);
     panes[insert_at] = pane.*;
+    if (from_index != to_index) panes[insert_at].hidden = false;
     @memcpy(panes[insert_at + 1 ..], remaining[insert_at..]);
 
     const visual_remaining = try visualWithoutPane(allocator, target, drop.pane_id);
@@ -156,6 +157,19 @@ pub fn mergeDrop(allocator: std.mem.Allocator, current: rendering.Snapshot, sour
     const source = current.tabs[index];
     const tabs = try allocator.dupe(rendering.Tab, current.tabs);
     tabs[index] = try withPaneOrder(allocator, source, try withoutPane(allocator, source.panes, pane_id), try visualWithoutPane(allocator, source, pane_id));
+    const target_index = tabIndex(tabs, target_id) orelse return error.UnknownTab;
+    const incoming = source.pane(pane_id) orelse return error.UnknownPane;
+    const destination = &tabs[target_index];
+    if (destination.sessionPane(incoming.execution_target_id, incoming.tmux_session_id)) |existing| {
+        if (existing.hidden) {
+            const visible = try allocator.dupe(rendering.Pane, destination.panes);
+            for (visible) |*p| {
+                if (std.mem.eql(u8, p.id, existing.id)) p.hidden = false;
+            }
+            destination.panes = visible;
+            destination.split_ratios = &.{};
+        }
+    }
     return finishDrop(allocator, current, tabs, target_id);
 }
 
@@ -240,7 +254,27 @@ fn withPaneOrder(
     var result = source;
     result.panes = panes;
     result.visual_pane_ids = visual;
-    result.focused_pane_id = if (source.display_mode == .focus and visual.len > 0) visual[0] else null;
+    if (panes.len > 0) {
+        for (panes) |pane| {
+            if (!pane.hidden) break;
+        } else {
+            const visible = try allocator.dupe(rendering.Pane, panes);
+            visible[0].hidden = false;
+            result.panes = visible;
+        }
+    }
+    var order: [9][]const u8 = undefined;
+    const visible = result.visibleOrder(&order);
+    result.focused_pane_id = if (source.display_mode == .focus and visible.len > 0) visible[0] else null;
+    if (result.focused_pane_id) |main| {
+        if (!std.mem.eql(u8, main, visual[0])) {
+            const normalized = try allocator.dupe([]const u8, visual);
+            for (normalized, 0..) |id, i| {
+                if (std.mem.eql(u8, id, main)) std.mem.swap([]const u8, &normalized[0], &normalized[i]);
+            }
+            result.visual_pane_ids = normalized;
+        }
+    }
     result.layout = .{
         .pane_order = try paneIDs(allocator, panes),
         .slots = &.{},

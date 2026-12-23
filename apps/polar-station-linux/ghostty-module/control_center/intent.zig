@@ -137,12 +137,14 @@ pub const Action = union(enum) {
         replacement_tab_id: ?[]const u8 = null,
     },
     reorder_tab: struct { tab_id: []const u8, to_index: usize },
+    set_pane_hidden: struct { tab_id: []const u8, pane_id: []const u8, hidden: bool },
     reorder_pane: struct { tab_id: []const u8, pane_id: []const u8, to_index: usize },
     move_pane: struct {
         pane_id: []const u8,
         from_tab_id: []const u8,
         to_tab_id: []const u8,
         to_index: usize,
+        stay_in_source: bool = false,
     },
     toggle_display_mode: struct { tab_id: []const u8 },
     select_session: struct {
@@ -450,5 +452,7 @@ fn encodeIntent(
         },
     }, .{ .emit_null_optional_fields = false });
 }
+
+
 
 

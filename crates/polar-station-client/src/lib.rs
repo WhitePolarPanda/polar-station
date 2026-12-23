@@ -1,5 +1,6 @@
 //! Authenticated Station IPC clients; no Host execution or provider ownership.
-#[cfg(any(all(unix, feature = "desktop"), feature = "station-mobile"))]
+pub mod codex_reading;
+#[cfg(all(unix, feature = "desktop"))]
 mod reconnect;
 #[cfg(feature = "desktop")]
 pub mod desktop_client;
@@ -33,3 +34,7 @@ pub mod local_ipc {
 }
 #[cfg(all(unix, feature = "desktop-pairing"))]
 pub mod desktop_pairing;
+
+#[cfg(feature = "keyboard")]
+#[path = "mobile/keyboard.rs"]
+pub mod keyboard;

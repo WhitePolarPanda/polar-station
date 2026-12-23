@@ -67,6 +67,7 @@ pub use runtime::{
     SessionOperationReceipt, SessionRecoveryDecision, SessionRecoveryStatus, SessionRuntimeState, SessionStartupGit,
     SESSION_RUNTIME_SCHEMA_VERSION,
 };
+pub use schema::native::{DesktopCatalog, DesktopCommand, LayoutFormat, LAYOUT_LIMIT};
 pub use schema::{decode_catalog_json, encode_catalog_json};
 pub use validation::validate_catalog;
 

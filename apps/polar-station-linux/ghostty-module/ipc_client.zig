@@ -28,6 +28,7 @@ pub const Client = struct {
     wake_fn: WakeFn,
     wake_context: ?*anyopaque,
     handle: ?*c.DesktopClientHandle = null,
+    workspace_source: ?*c.StationWorkspaceSource = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -75,9 +76,11 @@ pub const Client = struct {
             return error.ClientStartFailed;
         }
         self.handle = handle;
+        self.workspace_source = c.polar_station_workspace_source(handle);
     }
 
     pub fn deinit(self: *Client) void {
+        c.polar_station_workspace_source_free(self.workspace_source);
         if (self.handle) |handle| {
             c.polar_station_desktop_client_stop(handle);
             c.polar_station_desktop_client_free(handle);
@@ -136,7 +139,7 @@ pub const Client = struct {
         const handle = self.handle orelse return error.NotStarted;
         const json = try self.allocator.dupeSentinel(u8, request, 0);
         defer self.allocator.free(json);
-        if (!c.polar_station_desktop_client_native_state_json(handle, json.ptr)) return error.OutboundUnavailable;
+        if (!c.polar_station_desktop_client_layout_request_json(handle, json.ptr)) return error.OutboundUnavailable;
     }
 
     pub fn sendContentJson(self: *Client, socket_path: []const u8, request_json: []const u8) !void {

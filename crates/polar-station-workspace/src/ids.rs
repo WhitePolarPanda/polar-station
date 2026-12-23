@@ -135,6 +135,15 @@ macro_rules! revision {
                 self.0
             }
 
+            pub fn checked_next(self) -> Result<Self, crate::WorkspaceError> {
+                self.0.checked_add(1).map(Self).ok_or_else(|| {
+                    crate::WorkspaceError::new(
+                        crate::WorkspaceErrorCode::RevisionStale,
+                        "Workspace revision exhausted",
+                    )
+                })
+            }
+
             pub const fn next(self) -> Self {
                 Self(self.0.saturating_add(1))
             }

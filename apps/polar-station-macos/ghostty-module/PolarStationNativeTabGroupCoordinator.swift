@@ -687,8 +687,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
 
     private func tabDrop(at point: NSPoint, in slots: [TabSlot])
         -> (placement: NativeTabGroupPlacement, marker: NSRect)? {
-        guard !foldedStrip.contains(screenPoint: point),
-              let slot = slots.first(where: { $0.frame.insetBy(dx: -1, dy: 0).contains(point) })
+        guard let slot = slots.first(where: { $0.frame.insetBy(dx: -1, dy: 0).contains(point) })
         else { return nil }
         let after = point.x >= slot.frame.midX
         let x = after ? slot.frame.maxX - 2 : slot.frame.minX
@@ -717,22 +716,33 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         let slots = tabSlots(in: bar).filter { folded || !membership.contains($0.id) }
         let canFold = !folded && catalogTabIDs.count - membership.count > 1
         foldDragTabID = tabID
+        // Snapshot both kinds of hit region together. A high-rate mouse may
+        // deliver hundreds of points over one edge before it actually changes.
+        let foldTarget = foldedStrip.screenBounds
+        var highlighted = false
+        var previousMarker: NSRect?
         let end = gesture.follow { [self] point in
-            guard let point else {
-                foldedStrip.highlight(false)
-                foldInsertionMarker.removeFromSuperview()
-                return
+            let overFold = point.map { foldTarget.contains($0) } ?? false
+            let highlight = canFold && overFold
+            if highlight != highlighted {
+                highlighted = highlight
+                foldedStrip.highlight(highlight)
             }
-            foldedStrip.highlight(canFold && foldedStrip.contains(screenPoint: point))
-            guard let drop = tabDrop(at: point, in: slots), drop.placement.neighbor != tabID,
-                  let host = bar.superview, let window = host.window else {
+            let marker: NSRect? = point.flatMap { location in
+                guard !overFold, let drop = tabDrop(at: location, in: slots),
+                      drop.placement.neighbor != tabID else { return nil }
+                return drop.marker
+            }
+            guard marker != previousMarker else { return }
+            previousMarker = marker
+            guard let marker, let host = bar.superview, let window = host.window else {
                 foldInsertionMarker.removeFromSuperview()
                 return
             }
             if foldInsertionMarker.superview !== host {
                 host.addSubview(foldInsertionMarker, positioned: .above, relativeTo: bar)
             }
-            foldInsertionMarker.frame = host.convert(window.convertFromScreen(drop.marker), from: nil)
+            foldInsertionMarker.frame = host.convert(window.convertFromScreen(marker), from: nil)
         }
         finishFoldDrag()
         guard let end, expectedTabIDs == order, foldedTabIDs == membership,
@@ -742,7 +752,8 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             tabGroupAction?(.fold, tabID, nil)
             return
         }
-        guard let placement = tabDrop(at: end, in: slots)?.placement,
+        guard canFold || !foldedStrip.contains(screenPoint: end),
+              let placement = tabDrop(at: end, in: slots)?.placement,
               placement.neighbor != tabID else { return }
         if folded && !membership.contains(placement.neighbor) {
             tabGroupAction?(.restore, tabID, placement)
@@ -1582,6 +1593,11 @@ private final class NativeFoldedStrip {
         if view === bar || view === track || view === plus || view === clip { return true }
         guard case let .between(boundary, _) = slot else { return false }
         return view === boundary.left || view === boundary.right
+    }
+
+    var screenBounds: NSRect {
+        guard let window = button.window, window.isVisible, !button.isHiddenOrHasHiddenAncestor else { return .zero }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
     func contains(screenPoint: NSPoint) -> Bool {

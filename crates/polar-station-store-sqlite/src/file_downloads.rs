@@ -39,52 +39,59 @@ pub enum FileDownloadStoreError {
 
 #[derive(Clone)]
 pub struct SqliteFileDownloads {
-    database: HostDatabase,
+    pub(crate) database: HostDatabase,
 }
 
 #[derive(Debug)]
 pub enum FileTransferRecord {
     Download(FileDownloadRecord),
     Upload(i64, crate::FileUploadRecord),
+    Received(crate::FileReceivedRecord),
 }
 
 impl SqliteFileDownloads {
-    /// Page the two indexed tables in one read snapshot. The discriminator
-    /// breaks ties even for identical IDs imported into both tables.
-    pub fn transfers(
+    /// Page all three sources in one read snapshot, breaking ties by kind.
+    pub fn history_page(
         &self,
-        before: Option<(i64, String, bool)>,
+        before: Option<(i64, String, u8)>,
         limit: u16,
     ) -> Result<Vec<FileTransferRecord>, FileDownloadStoreError> {
         if !(1..=500).contains(&limit) {
             return Err(FileDownloadStoreError::InvalidPageSize);
         }
-        let (time, id, upload) = before.unwrap_or((i64::MAX, String::new(), false));
+        let (time, id, kind) = before.unwrap_or((i64::MAX, String::new(), 0));
         Ok(self
             .database
             .runtime()?
             .read_blocking(move |db| {
                 let mut statement = db.prepare(
                     "WITH page AS (
-                    SELECT created_unix_ms AS ts, download_id AS id, 0 AS uploading
+                    SELECT created_unix_ms AS ts, download_id AS id, 0 AS kind
                       FROM station_file_download
                      WHERE (created_unix_ms,download_id,0) < (?1,?2,?3)
                     UNION ALL
                     SELECT created_unix_ms,upload_id,1 FROM station_file_upload
                      WHERE phase!='prepared' AND NOT EXISTS (SELECT 1 FROM station_file_transfer WHERE id=upload_id) AND (created_unix_ms,upload_id,1) < (?1,?2,?3)
-                    ORDER BY ts DESC,id DESC,uploading DESC LIMIT ?4
+                    UNION ALL
+                    SELECT created_unix_ms,receipt_id,2 FROM station_file_received
+                     WHERE (created_unix_ms,receipt_id,2) < (?1,?2,?3)
+                    ORDER BY ts DESC,id DESC,kind DESC LIMIT ?4
                  )
-                 SELECT p.id,p.ts,d.target_id,d.account,d.remote_path,d.local_path,
-                        d.size_bytes,d.sha256,d.codex_owner_host_id,d.codex_endpoint_id,
-                        d.codex_session_id,d.system_identity,p.uploading,
+                 SELECT p.id,p.ts,coalesce(d.target_id,r.device_id),coalesce(d.account,r.device_name),
+                        coalesce(d.remote_path,r.platform),coalesce(d.local_path,r.local_path),
+                        coalesce(d.size_bytes,r.size_bytes),coalesce(d.sha256,r.sha256),d.codex_owner_host_id,d.codex_endpoint_id,
+                        d.codex_session_id,d.system_identity,p.kind,
                         u.confirmed,u.phase,u.notification,u.message,u.payload
                    FROM page p
-                   LEFT JOIN station_file_download d ON p.uploading=0 AND d.download_id=p.id
-                   LEFT JOIN station_file_upload u ON p.uploading=1 AND u.upload_id=p.id
-                  ORDER BY p.ts DESC,p.id DESC,p.uploading DESC",
+                   LEFT JOIN station_file_download d ON p.kind=0 AND d.download_id=p.id
+                   LEFT JOIN station_file_upload u ON p.kind=1 AND u.upload_id=p.id
+                   LEFT JOIN station_file_received r ON p.kind=2 AND r.receipt_id=p.id
+                  ORDER BY p.ts DESC,p.id DESC,p.kind DESC",
                 )?;
-                let rows = statement.query_map(params![time, id, upload, limit], |row| {
-                    if row.get::<_, bool>(12)? {
+                let rows = statement.query_map(params![time, id, kind, limit], |row| {
+                    if row.get::<_, u8>(12)? == 2 {
+                        crate::file_received::read_received(row).map(FileTransferRecord::Received)
+                    } else if row.get::<_, bool>(12)? {
                         Ok(FileTransferRecord::Upload(
                             row.get(1)?,
                             crate::FileUploadRecord {

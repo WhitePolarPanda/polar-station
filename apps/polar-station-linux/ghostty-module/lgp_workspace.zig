@@ -365,6 +365,7 @@ pub const Workspace = struct {
             return false; // Existing Codex surfaces also observe these frames.
         }
         if (!std.mem.eql(u8, kind, "extension_event") and !std.mem.eql(u8, kind, "extension_response")) return false;
+        if (std.mem.eql(u8, string(field(parsed.value, "response") orelse .null, "extension") orelse "", "polar.station.workspace-tabs")) return true;
         var composers = self.composers.valueIterator();
         while (composers.next()) |composer| composer.*.inquiryEnvironment();
         self.input(.{ .type = "frame", .generation = generation, .frame = parsed.value });

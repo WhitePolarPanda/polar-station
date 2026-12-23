@@ -121,7 +121,11 @@ pub const State = struct {
         if (content.kind == .idea_tree) {
             for (selected.panes) |pane| {
                 if (pane.content) |existing| {
-                    if (existing.kind == .idea_tree) return .{ .snapshot = source, .tab_id = selected.id, .pane_id = pane.id };
+                    if (existing.kind == .idea_tree) {
+                        const opened = if (pane.hidden) try planSnapshotAction(allocator, source,
+                            .{ .activate_pane = .{ .pane_id = pane.id } }, selected.id) else source;
+                        return .{ .snapshot = opened, .tab_id = selected.id, .pane_id = pane.id };
+                    }
                 }
             }
         }
@@ -135,6 +139,10 @@ pub const State = struct {
             for (tab.panes) |pane| {
                 const existing = pane.content orelse continue;
                 if (existing.kind != .settings_pane) continue;
+                if (pane.hidden) {
+                    const opened = try planSnapshotAction(allocator, source, .{ .activate_pane = .{ .pane_id = pane.id } }, selected.id);
+                    return .{ .snapshot = opened, .tab_id = selected.id, .pane_id = pane.id };
+                }
                 if (tab.display_mode == .focus and std.mem.eql(u8, tab.focused_pane_id orelse "", pane.id))
                     return .{ .snapshot = source, .tab_id = tab.id, .pane_id = pane.id };
                 const order = try allocator.dupe([]const u8, tab.visual_pane_ids);
@@ -217,40 +225,48 @@ pub const State = struct {
 
     pub fn planColumbus(alloc: std.mem.Allocator, source: renderpkg.Snapshot, tab_id: []const u8,
         sessions: []const controller_model.SessionIdentity, batch: bool, reserved: usize) !renderpkg.Snapshot {
-        if (sessions.len == 0) return source;
-        var candidate = source;
-        const original = source.tab(tab_id) orelse return error.UnknownTab;
+        return planColumbusPlacement(alloc, source, tab_id, sessions, batch, reserved, null);
+    }
 
-        if (!batch and sessions.len == 1) {
+    pub fn planColumbusPlacement(alloc: std.mem.Allocator, source: renderpkg.Snapshot, tab_id: []const u8,
+        sessions: []const controller_model.SessionIdentity, batch: bool, reserved: usize, preview_id: ?[]const u8) !renderpkg.Snapshot {
+        if (sessions.len == 0) return source;
+        if (source.tab(tab_id) == null) return error.UnknownTab;
+        var candidate = source;
+        if (!batch) {
+            if (sessions.len != 1 or !std.mem.eql(u8, source.selected_tab_id, tab_id)) return error.WorkspaceChanged;
+            // Only this Tab participates in admission. A shared terminal in another
+            // Tab may supply a Surface but must never select that Tab.
+            candidate = try planAddReserved(alloc, source, tab_id, sessions, reserved, preview_id);
             const session = sessions[0];
-            if (original.sessionPane(session.execution_target_id, session.tmux_session_id) orelse
-                source.sessionPane(session.execution_target_id, session.tmux_session_id)) |existing| {
-                return State.planSnapshotAction(alloc, source, .{ .activate_pane = .{ .pane_id = existing.id } }, null);
-            }
+            const pane = candidate.tab(tab_id).?.sessionPane(session.execution_target_id, session.tmux_session_id) orelse return error.UnknownPane;
+            return State.planSnapshotAction(alloc, candidate, .{ .activate_pane = .{ .pane_id = pane.id } }, null);
         }
-        if (!batch and original.panes.len + reserved < 9) {
-            candidate = try State.planAddSessions(alloc, candidate, tab_id, sessions);
-            const pane = candidate.tab(tab_id).?.sessionPane(sessions[0].execution_target_id, sessions[0].tmux_session_id) orelse return error.UnknownPane;
-            candidate = try State.planSnapshotAction(alloc, candidate, .{ .activate_pane = .{ .pane_id = pane.id } }, null);
-        } else {
-            var first: ?[]const u8 = null;
-            var start: usize = 0;
-            while (start < sessions.len) : (start += 9) {
-                const id = try newNativeIdentifier(alloc);
-                candidate = try State.planSnapshotAction(alloc, candidate, .{ .add_tab = .{ .tab_id = id, .title = "Columbus" } }, null);
-                candidate = try State.planAddSessions(alloc, candidate, id, sessions[start..@min(start + 9, sessions.len)]);
-                if (first == null) first = id;
-            }
-            candidate = try State.planSnapshotAction(alloc, candidate, .{ .select_tab = .{ .tab_id = first.? } }, null);
+
+        var first: ?[]const u8 = null;
+        var start: usize = 0;
+        while (start < sessions.len) : (start += 9) {
+            const id = try newNativeIdentifier(alloc);
+            candidate = try State.planSnapshotAction(alloc, candidate, .{ .add_tab = .{ .tab_id = id, .title = "Columbus" } }, null);
+            candidate = try State.planAddSessions(alloc, candidate, id, sessions[start..@min(start + 9, sessions.len)]);
+            if (first == null) first = id;
         }
-        return candidate;
+        return State.planSnapshotAction(alloc, candidate, .{ .select_tab = .{ .tab_id = first.? } }, null);
     }
 
     pub fn planAddSessions(allocator: std.mem.Allocator, source: renderpkg.Snapshot, tab_id: []const u8, sessions: []const controller_model.SessionIdentity) !renderpkg.Snapshot {
+        return planAddReserved(allocator, source, tab_id, sessions, 0, null);
+    }
+
+    fn planAddReserved(allocator: std.mem.Allocator, source: renderpkg.Snapshot, tab_id: []const u8,
+        sessions: []const controller_model.SessionIdentity, reserved: usize, preview_id: ?[]const u8) !renderpkg.Snapshot {
         const tab = source.tab(tab_id) orelse return error.UnknownTab;
-        var placement = try @import("workspace_lifecycle.zig").planPanePlacement(allocator, tab.*, sessions, 0, 0);
+        var placement = try @import("workspace_lifecycle.zig").planPanePlacement(allocator, tab.*, sessions, reserved, 0);
         defer placement.deinit();
         if (placement.value.full) return error.TabFull;
+        if (preview_id) |id| {
+            if (placement.value.additions.len != 0 and source.pane(id) != null) return error.WorkspaceChanged;
+        }
         var candidate = source;
         for (placement.value.additions, 0..) |session, index| {
             candidate = try planPreparedAction(allocator, candidate, .{ .toggle_session_assignment = .{
@@ -258,7 +274,7 @@ pub const State = struct {
                 .tab_id = tab_id,
                 .execution_target_id = try allocator.dupe(u8, session.execution_target_id),
                 .tmux_session_id = try allocator.dupe(u8, session.tmux_session_id),
-                .pane_id = try newNativeIdentifier(allocator), .focus_new = tab.panes.len == 0 and index == 0,
+                .pane_id = preview_id orelse try newNativeIdentifier(allocator), .focus_new = tab.panes.len == 0 and index == 0,
                 .promote_new = tab.panes.len == 0 and index == 0,
             } }, source.selected_tab_id);
         }
@@ -280,7 +296,9 @@ pub const State = struct {
                 defer placement.deinit();
                 if (placement.value.full) return error.TabFull;
                 if (placement.value.existing.len != 0) {
-                    return @import("pane_interaction.zig").mergeDrop(allocator, workspace, origin.id, target.id, pane.id);
+                    var merged = try @import("pane_interaction.zig").mergeDrop(allocator, workspace, origin.id, target.id, pane.id);
+                    if (move.stay_in_source) merged.selected_tab_id = origin.id;
+                    return merged;
                 }
             }
         };
@@ -315,6 +333,18 @@ pub const State = struct {
             return planTabGroup(allocator, workspace, selected_native_tab_id, action);
         };
         if (immediate_action) |action| switch (action) {
+            .set_pane_hidden => |change| {
+                const tab = workspace.tab(change.tab_id) orelse return error.UnknownTab;
+                const pane = tab.pane(change.pane_id) orelse return error.UnknownPane;
+                if (pane.hidden == change.hidden) return workspace;
+                for (source.tabs) |item| {
+                    if (!std.mem.eql(u8, item.id, change.tab_id)) continue;
+                    for (item.panes) |row| {
+                        if (std.mem.eql(u8, row.id, change.pane_id) and !(row.choice orelse return error.InvalidPane).can_toggle)
+                            return error.LastVisiblePane;
+                    }
+                }
+            },
             .toggle_session_assignment => |assignment| {
                 const target = assignment.tab_id orelse return error.MissingNativeIdentity;
                 _ = workspace.tab(target) orelse return error.UnknownTab;
@@ -408,6 +438,7 @@ pub const State = struct {
                 if (workspace.sessionPane(add.execution_target_id, add.tmux_session_id)) |previous| {
                     panes[pane_index] = previous.*;
                     panes[pane_index].id = add.pane_id;
+                    panes[pane_index].hidden = false;
                 } else {
                     panes[pane_index] = try controlPane(allocator, add.pane_id, add.execution_target_id, add.tmux_session_id, .recovering);
                 }
@@ -416,10 +447,28 @@ pub const State = struct {
             if (movementAddition(source, source_tab, immediate_action)) |pane_id| {
                 const moving = workspace.pane(pane_id) orelse return error.UnknownPane;
                 panes[pane_index] = moving.pane.*;
+                panes[pane_index].hidden = false;
                 pane_index += 1;
             }
             std.debug.assert(pane_index == panes.len);
             try applyPaneOrdering(panes, source_tab.id, immediate_action);
+            if (immediate_action) |action| for (panes) |*pane| {
+                switch (action) {
+                    .set_pane_hidden => |change| if (std.mem.eql(u8, change.pane_id, pane.id)) {
+                        pane.hidden = change.hidden;
+                    },
+                    inline .select_pane, .activate_pane => |activate| if (std.mem.eql(u8, activate.pane_id, pane.id)) {
+                        pane.hidden = false;
+                    },
+                    else => {},
+                }
+            };
+            // A removal can leave a nonempty Tab with only hidden bindings.
+            if (panes.len > 0) {
+                for (panes) |pane| {
+                    if (!pane.hidden) break;
+                } else panes[0].hidden = false;
+            }
             const display_mode = desiredDisplayMode(
                 source_tab,
                 immediate_action,
@@ -431,7 +480,7 @@ pub const State = struct {
                 display_mode,
                 immediate_action,
             );
-            const reset_ratios = if(immediate_action) |action| switch(action){.toggle_display_mode=>|v|std.mem.eql(u8,v.tab_id,source_tab.id),else=>false} else false;
+            const reset_ratios = if(immediate_action) |action| switch(action){inline .set_pane_hidden, .toggle_display_mode=>|v|std.mem.eql(u8,v.tab_id,source_tab.id),else=>false} else false;
             tabs[tab_index] = .{
                 .split_ratios = if(reset_ratios) &.{} else if(workspace.tab(source_tab.id)) |old| old.split_ratios else &.{},
                 .id = source_tab.id,
@@ -544,7 +593,7 @@ pub const State = struct {
         return candidate;
     }
 
-    pub fn prepareWorkspace(
+    fn prepareWorkspace(
         self: *const State,
         desired: renderpkg.Snapshot,
     ) !native_workspace_store.OwnedCatalog {
@@ -591,46 +640,7 @@ pub const State = struct {
         return native_workspace_store.OwnedCatalog.clone(self.allocator, candidate);
     }
 
-    pub fn prepareTabTransfer(self: *State, tab_id: []const u8, target_id: ?[]const u8, new_name: []const u8) !native_workspace_store.OwnedCatalog {
-        const before = self.snapshot() orelse return error.NativeWorkspaceUnavailable;
-        var created: ?native_workspace_store.OwnedCatalog = null;
-        defer if (created) |*value| value.deinit();
-        if (target_id == null) created = try self.prepareCatalogAction(.{ .create_workspace = .{ .name = new_name } });
-        var catalog = if (created) |value| value.value else self.catalogView() orelse return error.NativeWorkspaceUnavailable;
-        const destination = target_id orelse catalog.selected_workspace_id;
-        if (std.mem.eql(u8, before.workspace_id, destination) or catalog.isArchived(destination)) return error.InvalidWorkspace;
-        const moved = before.tab(tab_id) orelse return error.UnknownTab;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        const workspaces = try allocator.dupe(renderpkg.Snapshot, catalog.workspaces);
-        var found = false;
-        for (workspaces) |*workspace| {
-            if (std.mem.eql(u8, workspace.workspace_id, before.workspace_id)) {
-                workspace.* = try State.planSnapshotAction(allocator, before, .{ .delete_tab = .{
-                    .tab_id = tab_id, .confirmation_id = "native-move",
-                    .replacement_tab_id = if (before.tabs.len == 1) try newNativeIdentifier(allocator) else null,
-                } }, null);
-            } else if (std.mem.eql(u8, workspace.workspace_id, destination)) {
-                if (workspace.tab(tab_id) != null) return error.InvalidNativeIdentity;
-                const tabs = try allocator.alloc(renderpkg.Tab, workspace.tabs.len + 1);
-                @memcpy(tabs[0..workspace.tabs.len], workspace.tabs);
-                tabs[workspace.tabs.len] = moved.*;
-                workspace.tabs = tabs;
-                workspace.selected_tab_id = tab_id;
-                workspace.workspace_revision = try std.math.add(u64, workspace.workspace_revision, 1);
-                found = true;
-            }
-        }
-        if (!found) return error.InvalidWorkspace;
-        catalog.workspaces = workspaces;
-        // Destination is retained for the caller; the source binding is explicit.
-        catalog.selected_workspace_id = destination;
-        catalog.catalog_revision = try std.math.add(u64, self.catalogView().?.catalog_revision, 1);
-        return native_workspace_store.OwnedCatalog.clone(self.allocator, catalog);
-    }
-
-    pub fn prepareCatalogAction(
+    fn prepareCatalogAction(
         self: *const State,
         action: control_intent.Action,
     ) !native_workspace_store.OwnedCatalog {
@@ -858,6 +868,7 @@ pub fn isNativeWorkspaceAction(action: control_intent.Action) bool {
         .reorder_tab,
         .tab_group,
         .reorder_pane,
+        .set_pane_hidden,
         .move_pane,
         .toggle_display_mode,
         .toggle_session_assignment,
@@ -1126,20 +1137,9 @@ fn omitsPane(
         .remove_pane => |remove| std.mem.eql(u8, pane.id, remove.pane_id),
         .toggle_session_assignment => |assignment| blk: {
             const target_tab_id = assignment.tab_id orelse break :blk false;
-            break :blk std.mem.eql(u8, tab.id, target_tab_id) and
-                controlTabHasSession(
-                    tab,
-                    assignment.execution_target_id,
-                    assignment.tmux_session_id,
-                ) and std.mem.eql(
-                u8,
-                pane.execution_target_id,
-                assignment.execution_target_id,
-            ) and std.mem.eql(
-                u8,
-                pane.tmux_session_id,
-                assignment.tmux_session_id,
-            );
+            if (!std.mem.eql(u8, tab.id, target_tab_id)) return false;
+            if (!std.mem.eql(u8, pane.execution_target_id, assignment.execution_target_id)) return false;
+            break :blk std.mem.eql(u8, pane.tmux_session_id, assignment.tmux_session_id);
         },
         .move_pane => |move| std.mem.eql(u8, tab.id, move.from_tab_id) and
             std.mem.eql(u8, pane.id, move.pane_id),
@@ -1232,6 +1232,9 @@ fn desiredFocusMain(
     action: ?control_intent.Action,
 ) ?[]const u8 {
     if (mode == .monitor or panes.len == 0) return null;
+    const fallback = for (panes) |pane| {
+        if (!pane.hidden) break pane.id;
+    } else return null;
     if (action) |value| switch (value) {
         .toggle_session_assignment => |assignment| if (assignment.promote_new and std.mem.eql(u8, assignment.tab_id orelse "", source.id)) return assignment.pane_id,
         .activate_pane => |activate| if (controlTabHasPane(
@@ -1249,19 +1252,27 @@ fn desiredFocusMain(
             source.id,
         )) {
             for (source.panes) |pane| {
-                if (pane.selected and renderedHasPane(panes, pane.id)) {
+                if (pane.selected and !(pane.choice orelse continue).hidden and renderedHasPane(panes, pane.id)) {
                     return pane.id;
                 }
             }
-            return panes[0].id;
+            return fallback;
         },
         else => {},
     };
     if (source.focused_pane_id) |focused| {
-        if (renderedHasPane(panes, focused)) return focused;
-        for (source.visual_pane_ids) |id| if (renderedHasPane(panes,id)) return id;
+        for (panes) |pane| {
+            if (!std.mem.eql(u8, pane.id, focused)) continue;
+            if (!pane.hidden) return focused;
+            for (source.panes) |row| {
+                if (std.mem.eql(u8, row.id, focused)) return (row.choice orelse return fallback).replacement orelse fallback;
+            }
+        }
+        for (source.visual_pane_ids) |id| {
+            for (panes) |pane| if (!pane.hidden and std.mem.eql(u8, id, pane.id)) return id;
+        }
     }
-    return panes[0].id;
+    return fallback;
 }
 
 fn desiredTabTitle(
@@ -1289,7 +1300,7 @@ fn desiredSelectedTab(
     return switch (value) {
         .add_tab => |add| add.tab_id orelse current,
         .select_tab => |select| select.tab_id,
-        .move_pane => |move| move.to_tab_id,
+        .move_pane => |move| if (move.stay_in_source) move.from_tab_id else move.to_tab_id,
         .activate_pane => |activate| blk: {
             const owner = controlWorkspaceTabForPane(
                 &workspace,
@@ -1374,7 +1385,11 @@ fn renderedHasPane(panes: []const renderpkg.Pane, pane_id: []const u8) bool {
 
 
 
+
+
 // Both windows share stored mappings but retain their own selected Workspace.
+
+
 
 
 

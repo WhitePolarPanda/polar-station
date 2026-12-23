@@ -1,5 +1,7 @@
 //! User-visible file operations shared by both native panes.
 
+mod management;
+pub use management::{FileAction, FileClipboard, ConflictChoice, FileManagement, FileOutcome};
 mod navigation;
 pub use navigation::{Browse, BrowseAction, Listing, Trail};
 mod order;
@@ -97,12 +99,28 @@ pub struct BrowserEntry {
     pub modified_unix_seconds: Option<u32>,
 }
 
+/// The discriminants also break ties in the SQLite History ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum HistoryKind {
+    Download = 0,
+    Upload = 1,
+    Received = 2,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DownloadCursor {
     pub created_unix_ms: i64,
     pub download_id: String,
-    #[serde(default)]
-    pub upload: bool,
+    pub kind: HistoryKind,
+}
+
+impl DownloadCursor {
+    pub fn into_order_key(self) -> (i64, String, u8) {
+        (self.created_unix_ms, self.download_id, self.kind as u8)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +159,8 @@ pub struct HistoryUpload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileBrowserHost {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub actions: Vec<FileAction>,
     pub id: String,
     pub name: String,
 }

@@ -1,5 +1,7 @@
 //! Desktop directory cursors and the existing local download history.
 
+mod management;
+
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -15,7 +17,7 @@ use polar_station_protocol::{
     ResourcesResponseEnvelopeV1, ResourcesResultV1, PROTOCOL_VERSION,
 };
 use polar_station_resources::{
-    Browse, BrowserEntry, BrowserEntryKind, DirectoryOrder, DownloadCursor, DownloadHistoryEntry, FileBrowserHost,
+    Browse, BrowserEntry, BrowserEntryKind, DirectoryOrder, DownloadCursor, DownloadHistoryEntry, HistoryKind, FileBrowserHost,
     FileOrigin, FileReference, PathFlavor, RemoteFileLocation, ResolvedFile, ResolvedFileSource,
 };
 use polar_station_store_sqlite::{
@@ -47,6 +49,20 @@ struct DirectoryCursor {
     accessed: Instant,
 }
 
+fn browser_error_message(message: String) -> String {
+    let mut text = message.replace(char::is_control, " ");
+    if text.trim().is_empty() {
+        return "File operation failed.".into();
+    }
+    if text.len() > 512 {
+        text.truncate(text.floor_char_boundary(509));
+        text.push('…');
+    }
+    text
+}
+
+
+
 impl ResourceService {
     pub(super) async fn dispatch_file_browser(
         &self,
@@ -56,23 +72,7 @@ impl ResourceService {
     ) -> ResourcesResponseEnvelopeV1 {
         let result = match action {
             FileBrowserRequestV1::Hosts => {
-                let mut hosts: Vec<_> = self
-                    .target_registry
-                    .as_ref()
-                    .map(|registry| {
-                        registry
-                            .connections()
-                            .machines
-                            .into_iter()
-                            .map(|host| FileBrowserHost {
-                                id: host.id,
-                                name: host.display_name,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                hosts.retain(|host| host.id != "local");
-                hosts.insert(0, FileBrowserHost { id: "local".into(), name: "Local".into() });
+                let hosts = self.file_browser_hosts();
                 let recent = self
                     .recent_directory()
                     .await
@@ -80,6 +80,7 @@ impl ResourceService {
                     .or_else(|| Some(RemoteFileLocation { target_id:"local".into(), path:std::env::var("HOME").ok()? }));
                 Ok(FileBrowserResultV1::Hosts { hosts, recent, orders: DirectoryOrder::choices() })
             }
+            FileBrowserRequestV1::Manage(command) => self.manage_files(*command).await,
             FileBrowserRequestV1::Browse(browse) => self.browse_directory(*browse).await,
             FileBrowserRequestV1::Directory { location, reveal, order } => {
                 self.open_file_directory(location, reveal, order).await
@@ -163,24 +164,7 @@ impl ResourceService {
                 transfer_id,
                 save_to,
             } => {
-                let file = ResolvedFile {
-                    source: ResolvedFileSource {
-                        target_configuration_revision: self
-                            .file_source_revision(&location.target_id),
-                        origin: FileOrigin {
-                            execution_target_id: location.target_id,
-                            cwd: None,
-                            terminal_session_id: None,
-                        },
-                        flavor: PathFlavor::Posix,
-                        home: None,
-                    },
-                    reference: FileReference {
-                        path: location.path,
-                        location: None,
-                        anchor: None,
-                    },
-                };
+                let file = self.browser_file(location);
                 if background {
                     self.start_download(&file, None, transfer_id, save_to)
                         .await
@@ -208,6 +192,9 @@ impl ResourceService {
                 },
             },
             Err(message) => {
+                // ProtocolError rejects control characters and limits the UTF-8 byte length.
+                // Keep the reason first so a long directory does not hide the failure.
+                let message = browser_error_message(message);
                 self.error_response(request.request_id, "file_browser_failed", message)
                     .await
             }
@@ -223,12 +210,11 @@ impl ResourceService {
             .as_ref()
             .ok_or("Local download history is unavailable.")?;
         let history = downloads.history.clone();
-        let before =
-            before.map(|cursor| (cursor.created_unix_ms, cursor.download_id, cursor.upload));
+        let before = before.map(DownloadCursor::into_order_key);
         let database = downloads.database.clone();
         let (rows, (download_directory, custom_directory)) =
             tokio::task::spawn_blocking(move || {
-                let rows = history.transfers(before, PAGE_SIZE as u16 + 1).ok()?;
+                let rows = history.history_page(before, PAGE_SIZE as u16 + 1).ok()?;
                 Some((rows, super::file_download::download_directory(&database).ok()?))
             })
                 .await
@@ -239,6 +225,7 @@ impl ResourceService {
         let mut order = Vec::with_capacity(rows.len());
         let mut downloads = Vec::new();
         let mut uploads = Vec::new();
+        let mut received = Vec::new();
         for row in rows.into_iter().take(PAGE_SIZE) {
             match row {
                 FileTransferRecord::Download(record) => {
@@ -246,11 +233,27 @@ impl ResourceService {
                     order.push(entry.cursor.clone());
                     downloads.push(entry);
                 }
+                FileTransferRecord::Received(record) => {
+                    let cursor = DownloadCursor {
+                        created_unix_ms: record.created_unix_ms,
+                        download_id: record.receipt_id,
+                        kind: HistoryKind::Received,
+                    };
+                    order.push(cursor.clone());
+                    received.push(polar_station_protocol::ReceivedHistoryEntry {
+                        attachment_id: format!("received/{}", cursor.download_id),
+                        cursor,
+                        device_name: record.device_name,
+                        platform: record.platform,
+                        local_path: record.local_path,
+                        size_bytes: record.size_bytes,
+                    });
+                }
                 FileTransferRecord::Upload(created_unix_ms, record) => {
                     order.push(DownloadCursor {
                         created_unix_ms,
                         download_id: record.id.clone(),
-                        upload: true,
+                        kind: HistoryKind::Upload,
                     });
                     uploads.push(file_upload::status(&record)?);
                 }
@@ -262,6 +265,7 @@ impl ResourceService {
             order,
             downloads,
             uploads,
+            received,
         })
     }
 
@@ -330,8 +334,76 @@ impl ResourceService {
         Ok(result)
     }
 
+    pub(super) fn file_browser_hosts(&self) -> Vec<FileBrowserHost> {
+        let mut hosts: Vec<_> = self
+            .target_registry
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .connections()
+                    .machines
+                    .into_iter()
+                    .map(|host| FileBrowserHost {
+                        actions: polar_station_resources::FileAction::available(false),
+                        id: host.id,
+                        name: host.display_name,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        hosts.retain(|host| host.id != "local");
+        hosts.insert(0, FileBrowserHost { actions: polar_station_resources::FileAction::available(true), id: "local".into(), name: "Local".into() });
+        hosts
+    }
+
+    pub(super) fn browser_file(&self, location: RemoteFileLocation) -> ResolvedFile {
+        ResolvedFile {
+            source: ResolvedFileSource {
+                target_configuration_revision: self
+                    .file_source_revision(&location.target_id),
+                origin: FileOrigin {
+                    execution_target_id: location.target_id,
+                    cwd: None,
+                    terminal_session_id: None,
+                },
+                flavor: PathFlavor::Posix,
+                home: None,
+            },
+            reference: FileReference {
+                path: location.path,
+                location: None,
+                anchor: None,
+            },
+        }
+    }
+
+    pub(super) async fn checked_browser_file(
+        &self,
+        snapshot: &str,
+        name: &str,
+        auth: &polar_station_protocol::mobile_wire::MobileAuthorizationV1,
+    ) -> io::Result<ResolvedFile> {
+        polar_station_resources::validate_file_name(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let entry = self.directories.0.lock().await.get(snapshot).cloned().ok_or(io::ErrorKind::NotFound)?;
+        let entry = entry.lock().await;
+        let target = &entry.location.target_id;
+        if !auth.read.iter().any(|t| t.as_str() == target)
+            || (target != "local" && self.file_source_revision(target) != Some(entry.revision)) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if entry.accessed.elapsed() >= DIRECTORY_IDLE ||
+            !entry.pending.iter().any(|row| row.kind == BrowserEntryKind::File && row.name == name) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let location = entry.location.browser_child(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        Ok(self.browser_file(location))
+    }
+
     async fn browse_directory(&self, browse: Browse) -> Result<FileBrowserResultV1, String> {
-        let query = browse.navigate()?;
+        self.browse_query(browse.navigate()?, PAGE_SIZE, true).await
+    }
+
+    pub(super) async fn browse_query(&self, query: Browse, limit: usize, remember: bool) -> Result<FileBrowserResultV1, String> {
         let existing = if let Some(id) = &query.snapshot {
             self.directories.0.lock().await.get(id).cloned().map(|entry| (id.clone(), entry))
         } else { None };
@@ -358,9 +430,9 @@ impl ResourceService {
             query.order.sort(entry.pending.make_contiguous());
             entry.order = query.order;
         }
-        let page = query.page(id, entry.pending.make_contiguous(), PAGE_SIZE);
+        let page = query.page(id, entry.pending.make_contiguous(), limit);
         drop(entry);
-        if fresh { self.remember_directory(&page.location).await; }
+        if fresh && remember { self.remember_directory(&page.location).await; }
         Ok(FileBrowserResultV1::Listing(Box::new(page)))
     }
 
@@ -571,11 +643,11 @@ fn browser_entry(row: RemoteDirectoryEntry) -> BrowserEntry {
     }
 }
 
-fn history_row(record: FileDownloadRecord) -> DownloadHistoryEntry {
+pub(super) fn history_row(record: FileDownloadRecord) -> DownloadHistoryEntry {
     DownloadHistoryEntry {
         host_name: None, session_name: None,
         cursor: DownloadCursor {
-            upload: false,
+            kind: HistoryKind::Download,
             created_unix_ms: record.created_unix_ms,
             download_id: record.download_id,
         },

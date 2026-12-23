@@ -36,7 +36,7 @@ pub(super) async fn first_ready<K: Clone + Eq + std::hash::Hash, T>(
     while let Some((key, result)) = race.next().await {
         match result {
             Ok(value) => return Ok((key, value)),
-            Err(error) if supervisor_error_is_fail_closed(error.code()) => return Err(error),
+            Err(error) if supervisor_error_is_fail_closed(error.code()) || error.code()==SshConnectionErrorCode::AccessUnavailable => return Err(error),
             Err(mut error) => {
                 errors.append(&mut error.path_errors);
                 if let Some(key) = error.server_key_change() {
