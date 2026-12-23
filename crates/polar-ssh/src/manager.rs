@@ -997,7 +997,7 @@ impl SshConnectionManager {
         destination: &str,
         after: Option<SshTransportGenerationV1>,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
-        self.wait_for_connected_after_internal(target_id, destination, None, after)
+        self.wait_for_connected_after_internal(target_id, destination, None, after, false)
             .await
     }
 
@@ -1008,14 +1008,20 @@ impl SshConnectionManager {
         profile: &SshRouteProfile,
         after: Option<SshTransportGenerationV1>,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
-        if !profile.validate() {
-            return Err(SshConnectionError::new(
-                SshConnectionErrorCode::InvalidTarget,
-                "the configured SSH route profile is invalid",
-            ));
-        }
-        self.wait_for_connected_after_internal(target_id, destination, Some(profile), after)
+        self.wait_for_connected_after_internal(target_id, destination, Some(profile), after, false)
             .await
+    }
+
+    /// Explicit user demand only. The caller owns the check deadline.
+    /// A Resource or background refresh must never advance a retry.
+    pub async fn connect_now(
+        &self,
+        target_id: &str,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<SshConnectionLease, SshConnectionError> {
+        self.wait_for_connected_after_internal(target_id, destination, profile, None, true).await?;
+        self.lease_if_connected(target_id, destination, profile).await
     }
 
     async fn wait_for_connected_after_internal(
@@ -1024,10 +1030,20 @@ impl SshConnectionManager {
         destination: &str,
         profile: Option<&SshRouteProfile>,
         after: Option<SshTransportGenerationV1>,
+        manual: bool,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
         validate_target(target_id, destination)?;
+        if profile.is_some_and(|profile| !profile.validate()) {
+            return Err(SshConnectionError::new(
+                SshConnectionErrorCode::InvalidTarget,
+                "the configured SSH route profile is invalid",
+            ));
+        }
         let mut changes = self.subscribe_status_changes();
         self.ensure_supervisor_internal(target_id, destination, profile.cloned())?;
+        if manual {
+            self.retry_now(target_id).await;
+        }
         loop {
             // OpenSSH status subscribers may observe routes installed by a routed
             // owner. A managed requester must see the exact pinned configuration.

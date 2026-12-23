@@ -384,6 +384,13 @@ final class PolarStationLgpWorkspace: NSObject {
         return .init(targetID: host, path: path)
     }
 
+    func setupRetired(_ paneID: String) {
+        // A replacement Pane may already own the window's input lease.
+        for (windowID, panel) in composers where panel.paneID == paneID {
+            input(["type": "deselect", "window_id": windowID])
+        }
+    }
+
     func setupSelected(_ paneID:String,in window:NSWindow) {
         guard let id=attachWindow(window) else {return}
         composers[id]?.commitDraft()

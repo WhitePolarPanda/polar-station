@@ -663,6 +663,9 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         setIdeaMode(false)
         paneID = nil; currentScope = [:]; channelID = ""
         paintPaneLabel(nil)
+        pageTitle.stringValue = ""
+        pageSlot.isHidden = true
+        footerLayout.isHidden = false
         targetButton.toolTip = "Choose a conversation"
         send.title = "Send"
         changing = true; text.string = ""; changing = false

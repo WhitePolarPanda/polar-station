@@ -154,23 +154,18 @@ impl ControlCenterService {
     async fn check_connection(&self, id: &str, polar: bool, request_id: &str) -> ConnectionCheckV1 {
         // The editor already verified the requesting desktop. A manual host joins
         // the grant only on Connect. Waiting for the PIN is outside the network deadline.
-        if !polar {
-            if let Some(target) = self.targets.get(id) {
-                target.request_ssh_connection();
-            }
-            if let Some(host) = self.targets.ssh_targets().into_iter().find(|host| host.target_id == id) {
-                if let Some(key) = host.identity.filter(|key| key.source == polar_ssh::AgentSource::Piv
-                    && self.ssh_connections.waiting_for_host(key, id, &host.destination,
-                        host.route_profile.as_ref().and_then(|p| p.managed_host_key()))) {
-                    let unlock = self.key_authorization.release(&self.targets, &self.ssh_connections, key);
-                    let problem = match tokio::time::timeout(std::time::Duration::from_secs(90), unlock).await {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(error.message),
-                        Err(_) => Some("Card unlock timed out. Connect again to retry.".to_owned()),
-                    };
-                    if let Some(summary) = problem {
-                        return ConnectionCheckV1 { request_id: request_id.into(), target_id: id.into(), polar, ready: false, summary };
-                    }
+        let requested = if polar { None } else { self.targets.get(id) };
+        if let Some(target) = &requested {
+            target.request_ssh_connection();
+            if let Some(key) = target.pending_piv_key(&self.ssh_connections) {
+                let unlock = self.key_authorization.release(&self.targets, &self.ssh_connections, key);
+                let problem = match tokio::time::timeout(std::time::Duration::from_secs(90), unlock).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.message),
+                    Err(_) => Some("Card unlock timed out. Connect again to retry.".to_owned()),
+                };
+                if let Some(summary) = problem {
+                    return ConnectionCheckV1 { request_id: request_id.into(), target_id: id.into(), polar, ready: false, summary };
                 }
             }
         }
@@ -182,7 +177,10 @@ impl ControlCenterService {
                 return Ok("Polar socket, pinned identity and Vault chat authorization verified. No message was sent.".to_owned());
             }
             let target = self.targets.get(id).ok_or_else(|| "Machine is no longer configured.".to_owned())?;
-            let lease = target.resource_ssh_lease(&self.ssh_connections).await
+            if requested.as_ref().map(|t| t.configuration_revision()) != Some(target.configuration_revision()) {
+                return Err("Machine settings changed. Check again.".to_owned());
+            }
+            let lease = target.manual_ssh_lease(&self.ssh_connections).await
                 .map_err(|_| "SSH connection failed. Check the destination, host key and authenticated account.".to_owned())?;
             let client = match &lease {
                 Some(lease) => target.client_for_lease(&self.ssh_connections, lease.clone())

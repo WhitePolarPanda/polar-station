@@ -534,16 +534,21 @@ public struct StationPaneChoice: Decodable, Equatable, Sendable {
         let target: String?
         let session: String?
         let thread: String?
-        let content: StationPaneContentV1?
-
+        // Equality must match the fields Rust indexes. A new setupID in
+        // the same slot emits no row delta and must not evict the old row.
+        let kind: String?
+        let host: String?
+        let cwd: String?
         let hidden: Bool
         public init(id: String, target: String?, session: String?, thread: String?, content: StationPaneContentV1?, hidden: Bool = false) {
-            self.hidden = hidden
             self.id = id
-            self.target = target
-            self.session = session
-            self.thread = thread
-            self.content = content
+            self.target = content == nil ? target : nil
+            self.session = content == nil ? session : nil
+            self.thread = content == nil ? thread : nil
+            kind = content?.kind.rawValue
+            host = content?.location?.target_id ?? content?.targetID
+            cwd = content?.location?.path
+            self.hidden = hidden
         }
     }
 
@@ -651,13 +656,9 @@ public final class StationWorkspaceRows {
             for (tab, panes) in tabs {
                 let group = span(tab)
                 for pane in panes {
-                    let content = pane.content
                     records.append(StationRowBinding(tab: group, id: span(pane.id),
-                        target: span(content == nil ? pane.target : nil),
-                        session: span(content == nil ? pane.session : nil),
-                        thread: span(content == nil ? pane.thread : nil), kind: span(content?.kind.rawValue),
-                        host: span(content?.location?.target_id ?? content?.targetID),
-                        cwd: span(content?.location?.path), hidden: pane.hidden))
+                        target: span(pane.target), session: span(pane.session), thread: span(pane.thread),
+                        kind: span(pane.kind), host: span(pane.host), cwd: span(pane.cwd), hidden: pane.hidden))
                 }
             }
         }

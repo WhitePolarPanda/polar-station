@@ -299,6 +299,7 @@
         var displayActivated: ((String) -> Void)? { didSet { surfaceCoordinator.displayActivated = displayActivated } }
         var inputPanePressed: ((NSWindow, String) -> Void)? { didSet { surfaceCoordinator.inputPanePressed = inputPanePressed } }
         var displaySelected: ((String) -> Void)? { didSet { surfaceCoordinator.displaySelected = displaySelected } }
+        var setupRetired: ((String) -> Void)? { didSet { surfaceCoordinator.setupRetired = setupRetired } }
         var setupSelected:((NSWindow,String)->Void)? {didSet {surfaceCoordinator.setupSelected=setupSelected}}
         var terminalSelected: ((NSWindow, String, String, String) -> Void)? { didSet { surfaceCoordinator.terminalSelected = terminalSelected } }
         func focusInputSource(paneID:String, window:NSWindow) { surfaceCoordinator.focusInputSource(paneID:paneID,window:window) }
@@ -318,9 +319,14 @@
                         }
                         let origin = old.flatMap { self.surfaceCoordinator.setupPane($0.id)?.origin }
                             ?? .init(tabID:tab.id, mode:tab.mode, selected:workspace.selectedPaneID)
-                        try self.surfaceCoordinator.stageSetup(setup,origin:origin,started:started,exited:exited)
+                        let setupID = setup.id
+                        try self.surfaceCoordinator.stageSetup(setup, origin: origin, started: { [weak self] error in
+                            // Creation can fail while the layout mutation is still committing.
+                            if error != nil { self?.closeFinishedSetup(setupID, failedStart: true) }
+                            started(error)
+                        }, exited: exited)
                         do {try await self.openConversation(.init(setupID:setup.id,executionTargetID:setup.execution_target_id), replacing:old?.id)}
-                        catch {self.surfaceCoordinator.failPendingSetup(error.localizedDescription);throw error}
+                        catch {self.surfaceCoordinator.completeSetupStart(setup.id, error: error.localizedDescription)}
                     }
                 } catch {started(error.localizedDescription)}
             }
@@ -330,10 +336,14 @@
             guard let pane=workspace?.tabs.flatMap(\.panes).first(where: {$0.content?.setupID==status.setup_id}) else {return}
             surfaceCoordinator.setupPane(pane.id)?.showResult(status,retry:retry)
         }
-        private func closeFinishedSetup(_ id:String) {
+        private func closeFinishedSetup(_ id: String, failedStart: Bool = false) {
             enqueueWork({ [weak self] in
-                guard let self, let pane=workspace?.tabs.flatMap(\.panes).first(where: {$0.content?.setupID==id}),
-                      let task=surfaceCoordinator.setupPane(pane.id), task.content.setupID==id, !task.running else {return}
+                guard let self, let pane = workspace?.tabs.flatMap(\.panes).first(where: {
+                    $0.content?.kind == .toolSetup && $0.content?.setupID == id
+                }) else { return }
+                if let task = surfaceCoordinator.setupPane(pane.id) {
+                    guard task.content.setupID == id, failedStart || !task.running else { return }
+                } else if !failedStart { return }
                 try await self.closeContentPane(pane.id)
             }, true) { error in
                 if let error { NSLog("Station setup close failed %@",error.localizedDescription) }

@@ -108,6 +108,7 @@ impl DiagnosticsEngine {
             return vec![];
         }
         let token = self.token();
+        self.message = None;
         let mut preparation = self.preparations.remove(&target).filter(|a|a.row_id==row_id)
             .map(|a|a.preparation).unwrap_or_default();
         preparation.start_tools(token, target.clone(), &request);

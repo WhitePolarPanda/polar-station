@@ -16,6 +16,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     var displayActivated: ((String) -> Void)?
     var inputPanePressed: ((NSWindow, String) -> Void)?
     var displaySelected: ((String) -> Void)?
+    var setupRetired: ((String) -> Void)?
     var setupSelected:((NSWindow,String)->Void)?
     var terminalSelected: ((NSWindow, String, String, String) -> Void)?
     var displayFailed: ((String, String) -> Void)?
@@ -47,16 +48,40 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     private struct PendingSetup {
         let origin: PolarStationToolSetupSurface.Origin
         let setup:ToolSetupLaunchV1
-        let started:@MainActor (String?)->Void
         let exited:@MainActor (UInt32?)->Void
     }
+    // The launch material is consumed during layout. Keep only the callback
+    // and deadline until AppKit mounts that attempt's view or the PTY exits.
+    private struct SetupStart {
+        let started: @MainActor (String?) -> Void
+        let deadline: Task<Void, Never>
+    }
+    private var setupStarts: [String: SetupStart] = [:]
     private var pendingSetup:PendingSetup?
     func stageSetup(_ setup:ToolSetupLaunchV1,origin:PolarStationToolSetupSurface.Origin,started:@escaping @MainActor (String?)->Void,exited:@escaping @MainActor (UInt32?)->Void) throws {
-        guard pendingSetup == nil else {throw PolarStationNativeExecutorError.workspaceUnavailable}
-        pendingSetup=PendingSetup(origin:origin,setup:setup,started:started,exited:exited)
+        let id = setup.id
+        guard pendingSetup == nil, setupStarts[id] == nil else {throw PolarStationNativeExecutorError.workspaceUnavailable}
+        let deadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            self?.completeSetupStart(id, error: "The setup terminal could not be attached to its workspace.")
+        }
+        setupStarts[id] = SetupStart(started: started, deadline: deadline)
+        pendingSetup = PendingSetup(origin: origin, setup: setup) { [weak self] code in
+            // ToolPreparation accepts exit while launching and rechecks once.
+            self?.takeSetupStart(id)
+            exited(code)
+        }
     }
-    func failPendingSetup(_ message:String) {
-        let pending=pendingSetup;pendingSetup=nil;pending?.started(message)
+    @discardableResult private func takeSetupStart(_ id: String) -> SetupStart? {
+        if pendingSetup?.setup.id == id { pendingSetup = nil }
+        let start = setupStarts.removeValue(forKey: id)
+        start?.deadline.cancel()
+        return start
+    }
+    func completeSetupStart(_ id: String, error: String?) {
+        guard let start = takeSetupStart(id) else { return }
+        if let error { NSLog("Station setup %@ failed before attachment: %@", id, error) }
+        start.started(error)
     }
     func confirmSetupRetirement(retaining:Set<String>) async -> Bool {
         for (id,setup) in setupPanes where !retaining.contains(id) {
@@ -178,7 +203,9 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     func reset() {
         for id in Array(setupPanes.keys) {retireSetup(id)}
-        failPendingSetup("The originating workspace closed before setup started.")
+        if let id = pendingSetup?.setup.id {
+            completeSetupStart(id, error: "The originating workspace closed before setup started.")
+        }
         for id in Array(displayPanes.keys) { retireDisplay(id) }
         focusedPaneID = nil
         for id in residentPanes.keys { sendRecovery(paneID: id, command: .unobserveRecovery) }
@@ -299,15 +326,21 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
                         let setup=try PolarStationToolSetupSurface(app:app,setup:pending.setup,fontSize:fontSize,exited:pending.exited)
                         setup.origin = pending.origin
                         let setupID = pending.setup.id
+                        let paneID = pane.id
                         setup.view.dismissResult = { [weak self] in self?.closeSetup?(setupID) }
                         setupPanes[pane.id]=setup;result[pane.id]=setup.view
-                        DispatchQueue.main.async {[weak self,weak setup] in
-                            guard let setup,self?.setupPanes[pane.id] === setup,setup.view.window != nil else {
-                                pending.started("The setup terminal could not be attached to its workspace.");return
+                        setup.mounted = { [weak self, weak setup, weak controller] window in
+                            guard let self, let setup, self.setupPanes[paneID] === setup,
+                                  setup.content.setupID == setupID else { return }
+                            guard controller?.window === window else {
+                                NSLog("Station setup %@ Pane %@ mounted outside expected window", setupID, paneID)
+                                return
                             }
-                            pending.started(nil)
+                            NSLog("Station setup %@ Pane %@ mounted", setupID, paneID)
+                            setup.mounted = nil
+                            self.completeSetupStart(setupID, error: nil)
                         }
-                    } catch {pending.started(error.localizedDescription)}
+                    } catch {completeSetupStart(pending.setup.id, error: error.localizedDescription)}
                     continue
                 }
                 // No launch material after restore. Use the existing processless
@@ -503,6 +536,8 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             for (id,waiter) in viewReadyWaiters where waiter.paneID == pane.id {
                 finishViewWaiter(id,error:CancellationError())
             }
+            // Retry replaces the PTY but keeps the Pane and its selection.
+            if pane.content?.kind == .toolSetup { setupRetired?(pane.id) }
             retireSetup(pane.id)
             retireDisplay(pane.id)
             guard let leaseID = beginRetirement(paneID: pane.id) else {

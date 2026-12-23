@@ -1964,6 +1964,7 @@
                 if let self,id == self.settingsTextPaneID {self.settingsTextBuffer.focus()}
                 else {self?.lgpWorkspace.selected(id)}
             }
+            executor.setupRetired = { [weak self] id in self?.lgpWorkspace.setupRetired(id) }
             executor.setupSelected = {[weak self] window,id in self?.lgpWorkspace.setupSelected(id,in:window)}
             executor.terminalSelected = { [weak self] window, paneID, targetID, sessionID in self?.lgpWorkspace.terminalSelected(paneID, in: window, targetID:targetID, sessionID:sessionID) }
             executor.displayFailed = { [weak self] id, error in self?.lgpWorkspace.failed(id, error) }

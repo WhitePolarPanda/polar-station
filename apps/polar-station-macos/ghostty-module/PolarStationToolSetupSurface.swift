@@ -27,6 +27,7 @@ final class PolarStationSetupTerminalView: Ghostty.SurfaceView {
     }
     var origin: Origin?
     let view:PolarStationSetupTerminalView
+    var mounted: (@MainActor (NSWindow) -> Void)?
     private let resultBar=NSStackView()
     private let detail=NSTextField(wrappingLabelWithString: "")
     private let retryButton=NSButton(title:"",target:nil,action:nil)
@@ -50,8 +51,13 @@ final class PolarStationSetupTerminalView: Ghostty.SurfaceView {
         super.init()
         view.setTitle(setup.title)
         guard view.surface != nil else {throw PolarStationNativeExecutorError.workspaceUnavailable}
+        NotificationCenter.default.addObserver(self, selector: #selector(didMount), name: .init("PolarStationTerminalMounted"), object: view)
         NotificationCenter.default.addObserver(self,selector:#selector(childExited(_:)),name:.init("PolarStationChildExited"),object:view)
         NotificationCenter.default.addObserver(self,selector:#selector(pasteCommitted),name:.init("PolarStationPasteCommitted"),object:view)
+    }
+    @objc private func didMount() {
+        guard let window = view.window else { return }
+        mounted?(window)
     }
     @objc private func pasteCommitted() {
         guard running else { return }
@@ -108,6 +114,7 @@ final class PolarStationSetupTerminalView: Ghostty.SurfaceView {
     @objc private func retry() { retryAction?() }
     @objc private func dismiss() { view.dismissResult?() }
     private func finish(_ code:UInt32?) {
+        mounted = nil
         pasteNotice?.removeFromSuperview()
         commandResult = nil
         let callback=exited;exited=nil;callback?(code)

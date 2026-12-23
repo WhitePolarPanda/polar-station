@@ -280,6 +280,30 @@ impl RegisteredTarget {
         self.ssh_manager(manager).ok()?.lease_if_connected(&self.id,destination,self.route_profile.as_ref()).await.ok()
     }
 
+    pub(crate) fn pending_piv_key(&self, ssh: &SshConnectionManager) -> Option<polar_ssh::DeviceKey> {
+        let key = self.identity.as_ref()?;
+        let destination = self.ssh_destination()?;
+        let server = self.route_profile.as_ref().and_then(SshRouteProfile::managed_host_key);
+        (key.source == polar_ssh::AgentSource::Piv
+            && ssh.waiting_for_host(key, &self.id, destination, server))
+            .then(|| key.clone())
+    }
+
+    /// Saved-host Connect / Reconnect only. Resource reads retain the normal retry schedule.
+    pub(crate) async fn manual_ssh_lease(
+        &self,
+        ssh: &SshConnectionManager,
+    ) -> Result<Option<SshConnectionLease>, SshConnectionError> {
+        let Some(destination) = self.ssh_destination() else { return Ok(None) };
+        if !self.ssh_connection_requested() {
+            return Err(SshConnectionError::manual_connection_required());
+        }
+        self.ssh_manager(ssh)?
+            .connect_now(&self.id, destination, self.route_profile.as_ref())
+            .await
+            .map(Some)
+    }
+
     pub async fn resource_ssh_lease(
         &self,
         ssh_connections: &SshConnectionManager,

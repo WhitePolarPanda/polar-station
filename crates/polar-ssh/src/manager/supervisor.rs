@@ -173,7 +173,24 @@ impl SshConnectionManager {
             .get(target)
             .cloned();
         if let Some(entry) = entry {
-            entry.lock().await.retry.send_replace(());
+            let mut entry = entry.lock().await;
+            if entry.retired || matches!(entry.state, ConnectionState::Online(_)) {
+                return;
+            }
+            // Registration spawns the supervisor. Its watch receiver may not
+            // exist yet, so commit the wakeup to the same deadline it reads.
+            let now = Instant::now();
+            if let ConnectionState::Recovering { next_retry, .. } = &mut entry.state {
+                if *next_retry > now {
+                    *next_retry = now;
+                } else if !self.current_status_change(target).is_some_and(|status| {
+                    matches!(status.waiting_for, Some(Wait::Attention | Wait::Access))
+                }) {
+                    // A due or active attempt already covers this click.
+                    return;
+                }
+            }
+            entry.retry.send_replace(());
         }
     }
 
@@ -208,6 +225,9 @@ impl SshConnectionManager {
                 Action::Connect => Some(self.retry_deadline(target_id).await.unwrap_or(now)),
             };
             if wait.is_some_and(|deadline| deadline <= now) {
+                // A deadline and a manual wake can win the same select. Do not
+                // carry the duplicate wake into the next failure's backoff.
+                retry.borrow_and_update();
                 let attempt = self.acquire_internal(target_id, destination, profile);
                 tokio::pin!(attempt);
                 let result = loop {
