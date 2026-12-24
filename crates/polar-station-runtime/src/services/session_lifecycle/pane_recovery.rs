@@ -193,10 +193,10 @@ impl SessionLifecycle {
         let kind = SessionKind::from_restore_spec(&launch.process);
         let marker = id.to_string();
         let (bound, pane, _) = client.observe_session_pane(session, None).await?;
-        let state = recovery::foreground(kind, &pane.current_command, pane.dead)?;
-        if state == recovery::Foreground::Running {
+        if native_claude::running(client, &pane, kind, launch.process.original_agent_id()).await? {
             return Ok((bound, pane.current_command));
         }
+        let state = recovery::foreground(kind, &pane.current_command, pane.dead)?;
         if state == recovery::Foreground::IdleShell
             && bound.managed_marker.as_ref().is_none_or(|m| m == &marker)
         {
@@ -219,7 +219,7 @@ impl SessionLifecycle {
                 )
                 .await?;
         }
-        wait_agent(client, session, kind).await
+        wait_agent(client, session, kind, launch.process.original_agent_id()).await
     }
 
     pub(crate) fn check_desktop_reference(reference: &str) -> Result<()> {
@@ -362,7 +362,12 @@ impl SessionLifecycle {
                 .ok_or_else(|| check("Cannot verify the active terminal"))?;
             match recovery::foreground(kind, command, *dead)? {
                 recovery::Foreground::Running if owned => return Ok(None),
-                recovery::Foreground::Running => {
+                recovery::Foreground::VerifyClaude if owned => {
+                    let original = launch.process.original_agent_id().context("Missing Claude identity")?;
+                    snapshot.verify_native(client, &session.id, command, original).await?;
+                    return Ok(None);
+                }
+                recovery::Foreground::Running | recovery::Foreground::VerifyClaude => {
                     let repair = self
                         .unmarked_thread(client, record, snapshot, session, confirm_thread)
                         .await?;
@@ -562,7 +567,8 @@ impl SessionLifecycle {
             Action::Resume => {
                 let mut record = record.context("missing recipe")?;
                 record.launch.validate()?;
-                self.prepare_terminal_profile(&record.launch.process).await?;
+                self.prepare_terminal_profile(&record.launch.process)
+                    .await?;
                 let claim =
                     super::shared_recovery::ClaimedRecovery::for_record(client, &record).await?;
                 let launch = &record.launch;
@@ -645,7 +651,7 @@ impl SessionLifecycle {
                 record.status = SessionRecoveryStatus::Ready;
                 record.process_completed = false;
                 if launch.process.original_agent_id().is_some() {
-                    wait_agent(client, id, kind).await?;
+                    wait_agent(client, id, kind, launch.process.original_agent_id()).await?;
                 }
                 let (binding, pane, _) = client.observe_session_pane(id, None).await?;
                 anyhow::ensure!(
@@ -665,10 +671,14 @@ impl SessionLifecycle {
     }
 }
 
+pub(super) const START_FAILED: &str =
+    "The agent CLI did not start. Check its installation and working directory.";
+
 pub(super) async fn wait_agent(
     client: &TmuxClient,
     session: &str,
     kind: SessionKind,
+    original: Option<&str>,
 ) -> Result<(TmuxSessionBinding, String)> {
     for delay in [0, 40, 80, 160, 320, 640, 1000] {
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -676,9 +686,9 @@ pub(super) async fn wait_agent(
         if pane.dead {
             break;
         }
-        if running(kind, &pane.current_command) {
+        if native_claude::running(client, &pane, kind, original).await? {
             return Ok((binding, pane.current_command));
         }
     }
-    Err(check("The agent CLI did not start. Check its installation and working directory.").into())
+    Err(check(START_FAILED).into())
 }

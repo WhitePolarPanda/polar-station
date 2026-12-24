@@ -2,7 +2,7 @@
 use crate::{SqliteFileDownloads, StoreError};
 use rusqlite::{params, OptionalExtension, Row};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileReceivedRecord {
     pub receipt_id: String,
     pub created_unix_ms: i64,
@@ -30,10 +30,12 @@ pub(crate) fn read_received(row: &Row<'_>) -> rusqlite::Result<FileReceivedRecor
 impl SqliteFileDownloads {
     pub fn record_received(&self, record: FileReceivedRecord) -> Result<(), StoreError> {
         self.database.runtime()?.write_blocking(move|db|{
-            db.execute("INSERT INTO station_file_received
+            let transaction = db.unchecked_transaction()?;
+            transaction.execute("INSERT INTO station_file_received
               (receipt_id,created_unix_ms,device_id,device_name,platform,local_path,size_bytes,sha256)
               VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![record.receipt_id,record.created_unix_ms,record.device_id,record.device_name,record.platform,record.local_path,record.size_bytes,record.sha256])?;
-            Ok(())
+            transaction.execute("DELETE FROM station_file_transfer WHERE id=?1", [&record.receipt_id])?;
+            transaction.commit()
         })?;
         Ok(())
     }

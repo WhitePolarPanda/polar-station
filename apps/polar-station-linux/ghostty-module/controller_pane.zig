@@ -3752,7 +3752,7 @@ pub const Controller = struct {
         var count: usize = 0;
         const numbers = self.tabNumbers();
         for (workspace_map.tabs, 0..) |tab, index| {
-            if (tab.folded and !group_open) continue;
+            if (tab.folded and !group_open and !tab.selected) continue;
             const number = ordinalAt(numbers, index);
             // Selection can move without a structural receipt. Keep it separate
             // from row content when deciding whether to reuse the card.
@@ -3820,7 +3820,7 @@ pub const Controller = struct {
         if (compact_header.getPrevSibling() != previous[0]) self.layout_box.reorderChildAfter(compact_header, previous[0]);
         compact_header.setVisible(@intFromBool(folded_count != 0 and !expanded));
         self.expanded_folded_header.as(gtk.Widget).setVisible(@intFromBool(folded_count != 0 and expanded));
-        self.expanded_folded_cards.as(gtk.Widget).setVisible(@intFromBool(folded_count != 0 and group_open));
+        self.expanded_folded_cards.as(gtk.Widget).setVisible(@intFromBool(folded_count != 0 and (group_open or count > workspace_map.tabs.len - folded_count)));
         if (folded_count != 0) layout_view.updateFoldedHeader(
             self.allocator,
             if (expanded) self.expanded_folded_header else self.compact_folded_header,
@@ -8455,11 +8455,11 @@ pub const Controller = struct {
         const executor = self.native_executor orelse return &.{};
         const snapshot = executor.nativeWorkspaceSnapshot() orelse return &.{};
         const expanded = snapshot.showsFoldedTabs();
-        const stamp = rowFingerprint(.{ snapshot.workspace_id, snapshot.workspace_revision, expanded });
+        const stamp = rowFingerprint(.{ snapshot.workspace_id, snapshot.workspace_revision, snapshot.selected_tab_id, expanded });
         if (self.tab_numbers_stamp == stamp) {
             if (self.tab_numbers) |numbers| return numbers.value;
         }
-        const numbers = @import("workspace_lifecycle.zig").tabNumbers(self.allocator, snapshot.tabs, expanded) catch return &.{};
+        const numbers = @import("workspace_lifecycle.zig").tabNumbers(self.allocator, snapshot.tabs, expanded, snapshot.selectedSlot()) catch return &.{};
         if (self.tab_numbers) |old| old.deinit();
         self.tab_numbers = numbers;
         self.tab_numbers_stamp = stamp;

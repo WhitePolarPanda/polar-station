@@ -456,7 +456,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
                 }
             }
             .buttonStyle(.plain).padding(8).frame(width: 480)
-            .focusable().focused($focused).onAppear { focused = true }
+            .focusable().focusEffectDisabled().focused($focused).onAppear { focused = true }
             .onMoveCommand { direction in
                 guard !rows.isEmpty else { return }
                 if direction == .up { cursorID = rows[max(0, current - 1)].id }

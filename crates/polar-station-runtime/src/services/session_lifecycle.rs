@@ -3,6 +3,7 @@ pub mod runtime;
 mod automatic;
 mod catalog;
 mod input;
+mod native_claude;
 pub use input::validate_pane_reference;
 mod pane_access;
 pub use pane_access::PaneAccess;
@@ -260,6 +261,7 @@ pub struct PublishedSession {
     pub fact: SessionFact,
     pub binding: Option<polar_tmux_core::TmuxSessionBinding>,
     pub available: bool,
+    transport: Option<polar_station_protocol::SshTransportGenerationV1>,
 }
 
 pub(super) fn saved_session_fact(record: &ManagedSessionRecord) -> SessionFact {
@@ -532,6 +534,11 @@ impl SessionLifecycle {
             if error.to_string() == "Working directory is unavailable on the selected target" {
                 return SessionOperationError { code: "working_directory_unavailable", message: "The working directory is unavailable on the selected Host." };
             }
+            if let Some(choice) = error.downcast_ref::<pane_recovery::Choice>() {
+                if matches!(choice.message, pane_recovery::START_FAILED | native_claude::UNVERIFIED | native_claude::DIFFERENT) {
+                    return SessionOperationError { message: choice.message, ..SessionOperationError::failed() };
+                }
+            }
             error
                 .downcast_ref::<polar_tmux_core::TmuxError>()
                 .map_or_else(
@@ -732,6 +739,7 @@ impl SessionLifecycle {
                 record.is_some() || reference.starts_with("station-session-") || binding.session_id == reference
             });
         Some(PublishedSession {
+            transport: observed.transport.clone(),
             available: observed.available && fact.transport_status == TransportStatus::Online,
             fact: fact.clone(),
             binding,
@@ -776,6 +784,7 @@ impl SessionLifecycle {
                     fact,
                     binding: None,
                     available: false,
+                    transport: None,
                 });
             }
         }
@@ -1373,7 +1382,7 @@ impl SessionLifecycle {
         // Otherwise a Pane mounted before the next refresh can still see the old Shell.
         let (marker, generation, foreground) = if reuse_public_name && launch.process.original_agent_id().is_some() {
             let (binding, foreground) = if created {
-                pane_recovery::wait_agent(client, &session.id, SessionKind::from_restore_spec(&launch.process)).await?
+                pane_recovery::wait_agent(client, &session.id, SessionKind::from_restore_spec(&launch.process), launch.process.original_agent_id()).await?
             } else {
                 self.ensure_agent(client, &session.id, &launch, id, command.as_deref()).await?
             };
@@ -1515,6 +1524,12 @@ impl SessionLifecycle {
             && marker == Some(r.id.to_string().as_str()));
         match recovery::foreground(kind, foreground, *dead)? {
             recovery::Foreground::Running => {}
+            recovery::Foreground::VerifyClaude => {
+                // First registration and unmarked repair verify their own fresh binding below.
+                if incumbent.is_some() {
+                    observed.verify_native(client, &id, foreground, original).await?;
+                }
+            }
             recovery::Foreground::IdleShell => {
                 if let (SessionKind::CodexPlane, Some(marker), None) = (kind, marker, incumbent) {
                     // Resolve a previously unplaced binding before New / Resume
@@ -2117,6 +2132,8 @@ async fn ensure_cli_launcher(client: &TmuxClient, directory: Option<&str>, tool:
         .context("Codex launcher or working directory is unavailable on the selected target")?;
     Ok(())
 }
+
+
 
 
 

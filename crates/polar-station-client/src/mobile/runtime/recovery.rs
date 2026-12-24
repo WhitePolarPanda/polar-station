@@ -16,6 +16,8 @@ impl Default for Environment {
 
 impl ConnectionPool {
     pub fn network_changed(&self, available: bool) {
+        #[cfg(feature = "tunnel-io")]
+        if let Some(binding) = &self.managed { binding.invalidate(); }
         self.environment.0.publish(Event::Path { available });
     }
     pub fn foreground_changed(&self, active: bool) {

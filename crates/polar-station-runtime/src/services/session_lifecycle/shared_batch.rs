@@ -1,8 +1,8 @@
 //! One manual operation per execution target. The UI never supplies launch
 //! commands, working directories, endpoint addresses or agent identities.
 use super::super::{
-    pane_recovery::running, restore_command, ExecutionTargetId, OperationAdmission, SessionKind,
-    SessionLaunchSpec, SessionLifecycle, SessionRecoveryStatus, StableTmuxSessionId,
+    native_claude, pane_recovery::running, restore_command, ExecutionTargetId, OperationAdmission,
+    SessionKind, SessionLaunchSpec, SessionLifecycle, SessionRecoveryStatus, StableTmuxSessionId,
     TargetObservation,
 };
 use super::*;
@@ -60,7 +60,8 @@ impl Scope<'_> {
 }
 
 impl Candidate {
-    fn row(self, scope: &Scope<'_>, snapshot: &TargetObservation) -> RecoveryCandidateV1 {
+    fn row(self, scope: &Scope<'_>, batch: &BatchObservation) -> RecoveryCandidateV1 {
+        let snapshot = &batch.snapshot;
         let registration = self.registration;
         let (harness, original, kind) = match registration.work {
             Work::Claude { uuid } => ("Claude", uuid, SessionKind::ClaudePlane),
@@ -72,7 +73,7 @@ impl Candidate {
             "unknown" => ("Outcome unknown", false),
             _ if registration.ended => ("Ended", false),
             _ if snapshot.by_marker.contains_key(&marker) => {
-                if live(snapshot, &marker, kind).is_some() {
+                if batch.live(&marker, kind, &original).is_some() {
                     ("Reconnect", true)
                 } else {
                     ("Check terminal", false)
@@ -102,14 +103,58 @@ impl Candidate {
     }
 }
 
-fn live<'a>(
-    snapshot: &'a TargetObservation,
-    marker: &str,
-    kind: SessionKind,
-) -> Option<&'a polar_station_protocol::TmuxSession> {
-    let session = snapshot.unique_managed_session(&format!("station-session-{marker}"))?;
-    let (command, dead) = snapshot.foreground.get(&session.id)?;
-    (!*dead && running(kind, command)).then_some(session)
+struct BatchObservation {
+    snapshot: TargetObservation,
+    native: std::collections::BTreeMap<u32, Option<String>>,
+}
+
+impl BatchObservation {
+    async fn verify<'a>(
+        client: &TmuxClient,
+        snapshot: TargetObservation,
+        registrations: impl Iterator<Item = &'a Registration>,
+    ) -> Result<Self> {
+        let mut checks = native_claude::Checks::default();
+        for registration in registrations {
+            let Work::Claude { uuid } = &registration.work else {
+                continue;
+            };
+            let reference = format!("station-session-{}", registration.terminal);
+            let Some(session) = snapshot.unique_managed_session(&reference) else {
+                continue;
+            };
+            if let (Some((command, false)), Some(pid)) = (
+                snapshot.foreground.get(&session.id),
+                snapshot.active_pid(&session.id),
+            ) {
+                checks.add(pid, command, uuid);
+            }
+        }
+        let native = checks.run(client).await?;
+        Ok(Self { snapshot, native })
+    }
+
+    fn live(
+        &self,
+        marker: &str,
+        kind: SessionKind,
+        original: &str,
+    ) -> Option<&polar_station_protocol::TmuxSession> {
+        let snapshot = &self.snapshot;
+        let session = snapshot.unique_managed_session(&format!("station-session-{marker}"))?;
+        let (command, dead) = snapshot.foreground.get(&session.id)?;
+        if *dead {
+            return None;
+        }
+        if running(kind, command) {
+            return Some(session);
+        }
+        if !native_claude::candidate(kind, command) {
+            return None;
+        }
+        let pid = snapshot.active_pid(&session.id)?;
+        (self.native.get(&pid)?.as_deref() == Some(original)).then_some(session)
+    }
 }
 
 struct Prepared {
@@ -133,10 +178,17 @@ impl Prepared {
         &self,
         claim: &ClaimedRecovery,
         target: &str,
-        snapshot: &TargetObservation,
+        batch: &BatchObservation,
     ) -> Result<ManagedSessionRecord> {
         let kind = SessionKind::from_restore_spec(&self.launch.process);
-        let session = live(snapshot, &self.marker, kind).context("Agent not verified")?;
+        let original = self
+            .launch
+            .process
+            .original_agent_id()
+            .context("Missing agent identity")?;
+        let session = batch
+            .live(&self.marker, kind, original)
+            .context("Agent not verified")?;
         let mut launch = self.launch.clone();
         launch.session_name = session.name.clone();
         Ok(ManagedSessionRecord {
@@ -145,7 +197,7 @@ impl Prepared {
             launch,
             runtime_tmux_session_id: StableTmuxSessionId::new(&session.id)?,
             created_unix_seconds: session.created_unix_seconds,
-            server_generation: snapshot.generation.clone().context("No terminal")?,
+            server_generation: batch.snapshot.generation.clone().context("No terminal")?,
             status: SessionRecoveryStatus::Ready,
             process_completed: false,
         })
@@ -195,8 +247,16 @@ impl SessionLifecycle {
                     list(&client, cursor.as_deref()),
                     TargetObservation::read(&client)
                 )?;
+                let batch = BatchObservation::verify(
+                    &client,
+                    snapshot,
+                    page.iter()
+                        .filter(|r| !r.registration.ended && r.phase == "ready")
+                        .map(|r| &r.registration),
+                )
+                .await?;
                 scope.current(registry)?;
-                let items = page.into_iter().map(|c| c.row(&scope, &snapshot)).collect();
+                let items = page.into_iter().map(|c| c.row(&scope, &batch)).collect();
                 Ok(Reply::RecoverablePage { items, next_cursor })
             }
             Request::ResumeSelected {
@@ -338,7 +398,11 @@ impl SessionLifecycle {
             };
             // Explicitly selected recovery only. Prepare before taking the tmux
             // write gate so a slow remote Profile never blocks other terminals.
-            if self.prepare_terminal_profile(&launch.process).await.is_err() {
+            if self
+                .prepare_terminal_profile(&launch.process)
+                .await
+                .is_err()
+            {
                 results[index].outcome = Outcome::Unavailable;
                 continue;
             }
@@ -366,19 +430,31 @@ impl SessionLifecycle {
         let gate = target.operation_gate();
         let _lock = gate.write().await;
         scope.current(registry)?;
-        let before = TargetObservation::read(client).await?;
+        let before = BatchObservation::verify(
+            client,
+            TargetObservation::read(client).await?,
+            planned.iter().map(|(_, row, _)| &row.registration),
+        )
+        .await?;
         let mut takes = String::new();
         let mut names = std::collections::BTreeSet::new();
         let mut markers = std::collections::BTreeSet::new();
         planned.sort_by(|a, b| a.1.key.cmp(&b.1.key));
         planned.retain_mut(|(item, row, token)| {
             let kind = SessionKind::from_restore_spec(&item.launch.process);
-            item.reuse = live(&before, &item.marker, kind).is_some();
+            item.reuse = item
+                .launch
+                .process
+                .original_agent_id()
+                .is_some_and(|id| before.live(&item.marker, kind, id).is_some());
             if !markers.insert(item.marker.clone())
                 || !names.insert(item.launch.session_name.clone())
                 || (!item.reuse
-                    && (before.by_marker.contains_key(&item.marker)
-                        || before.by_name.contains_key(&item.launch.session_name)))
+                    && (before.snapshot.by_marker.contains_key(&item.marker)
+                        || before
+                            .snapshot
+                            .by_name
+                            .contains_key(&item.launch.session_name)))
             {
                 results[item.index].outcome = Outcome::Conflict;
                 return false;
@@ -431,9 +507,14 @@ impl SessionLifecycle {
             scope.current(registry)?;
             // A failed queue can still have run a prefix. Reconcile every marker.
             let _attempt = client
-                .restore_agents(&commands, before.generation.as_deref())
+                .restore_agents(&commands, before.snapshot.generation.as_deref())
                 .await;
-            TargetObservation::read(client).await?
+            BatchObservation::verify(
+                client,
+                TargetObservation::read(client).await?,
+                admitted.iter().map(|(_, claim)| &claim.registration),
+            )
+            .await?
         };
         // Only a bounded launch check, never an idle scan. All items share it.
         for ms in [50, 150, 300, 500] {
@@ -444,7 +525,12 @@ impl SessionLifecycle {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-            after = TargetObservation::read(client).await?;
+            after = BatchObservation::verify(
+                client,
+                TargetObservation::read(client).await?,
+                admitted.iter().map(|(_, claim)| &claim.registration),
+            )
+            .await?;
         }
         scope.current(registry)?;
         let mut commits = String::new();

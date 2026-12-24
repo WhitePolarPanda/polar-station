@@ -1,4 +1,6 @@
 //! Shared mobile client operations used by native Station bridges.
+#[cfg(feature = "tunnel-io")]
+pub mod managed;
 mod recovery;
 pub(super) mod feeds;
 use super::cache::{CatalogQuery, MobileCache, SavedDraft};
@@ -128,6 +130,8 @@ pub struct LeaseRequest {
 
 #[derive(Default)]
 struct Slots {
+    #[cfg(feature = "tunnel-rtc")]
+    worker_session: Arc<Mutex<Weak<managed::PeerCell>>>,
     identity: Option<(String, uuid::Uuid)>,
     files: Option<(u64, Weak<Lease>)>,
     browse: Option<(u64, Weak<Lease>)>,
@@ -145,14 +149,18 @@ impl Slots {
 pub struct ConnectionPool {
     environment: recovery::Environment,
     cache: Option<Arc<Mutex<MobileCache>>>,
-    slots: Mutex<Slots>,
+    #[cfg(feature = "tunnel-io")]
+    managed: Option<managed::Binding>,
+    slots: Arc<Mutex<Slots>>,
 }
 
 impl ConnectionPool {
     pub fn new(cache: Option<MobileCache>) -> Self {
         Self {
             cache: cache.map(|cache| Arc::new(Mutex::new(cache))),
-            slots: Mutex::default(),
+            #[cfg(feature = "tunnel-io")]
+            managed: None,
+            slots: Arc::default(),
             environment: recovery::Environment::default(),
         }
     }
@@ -178,13 +186,24 @@ impl ConnectionPool {
             Slots::release(&mut slots.files);
             Slots::release(&mut slots.browse);
             Slots::release(&mut slots.detail);
+            #[cfg(feature = "tunnel-io")]
+            if let Some(binding) = &self.managed { binding.invalidate(); }
+            #[cfg(feature = "tunnel-rtc")]
+            { slots.worker_session = Default::default(); }
             slots.identity = Some(identity.clone());
         }
+        #[cfg(feature = "tunnel-rtc")]
+        let worker_session = slots.worker_session.clone();
         let slot = match request.role {
             Role::Files => &mut slots.files,
             Role::Browse => &mut slots.browse,
             Role::Detail => &mut slots.detail,
         };
+        if slot.as_ref().is_some_and(|(generation, _)| *generation > request.generation) {
+            let stale = self.local();
+            stale.0.close();
+            return stale;
+        }
         if let Some(lease) = slot
             .as_ref()
             .filter(|(generation, _)| *generation == request.generation)
@@ -194,8 +213,24 @@ impl ConnectionPool {
             return lease;
         }
         Slots::release(slot);
-        let mut client = Client::new(self.cache.clone(), Some(identity), Some(request.role));
+        let mut client = Client::new(self.cache.clone(), Some(identity.clone()), Some(request.role));
+        #[cfg(feature = "tunnel-io")]
+        if let Some(binding) = self.managed.as_ref().filter(|b| b.matches(&identity)) {
+            client.state.get_mut().managed = Some((binding.clone(), request.role));
+        }
         client.environment = self.environment.clone();
+        client.slots = Arc::downgrade(&self.slots);
+        #[cfg(feature = "tunnel-rtc")]
+        if self.managed.is_none() {
+            if let (Some(cache),Some(route))=(&self.cache,&route) {
+                if route.profile.host.host_node_id==identity.0 && route.profile.offer_id==identity.1 {
+                    let binding = managed::Binding::for_worker(
+                        cache.clone(),route.profile.clone(),worker_session,
+                    );
+                    client.state.get_mut().managed=Some((binding,request.role));
+                }
+            }
+        }
         client.state.get_mut().configured = route;
         let lease = Arc::new(Lease(Arc::new(client)));
         *slot = Some((request.generation, Arc::downgrade(&lease)));
@@ -205,7 +240,7 @@ impl ConnectionPool {
 
 impl Drop for ConnectionPool {
     fn drop(&mut self) {
-        let slots = self.slots.get_mut().expect("Station pool lock");
+        let mut slots = self.slots.lock().expect("Station pool lock");
         Slots::release(&mut slots.files);
         Slots::release(&mut slots.browse);
         Slots::release(&mut slots.detail);
@@ -449,6 +484,8 @@ pub(super) async fn shared_read<K: Eq + std::hash::Hash>(
 type LiveOutput = Arc<Mutex<Option<Arc<TerminalOutput>>>>;
 
 pub struct Client {
+    slots: Weak<Mutex<Slots>>,
+    file_events: watch::Sender<Value>,
     reader_storage: Option<Arc<Mutex<MobileCache>>>,
     pairing_host: Option<String>,
     pub(super) pairing_offer: Option<uuid::Uuid>,
@@ -460,13 +497,16 @@ pub struct Client {
     discovered: watch::Sender<Vec<MobileAddressV1>>,
     interactive: watch::Sender<u64>,
     feed_waiter: watch::Sender<Option<usize>>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     reconnect: recovery::Reconnect,
     environment: recovery::Environment,
 }
 
 #[derive(Default)]
 struct State {
+    closed: Arc<AtomicBool>,
+    progress: Option<super::files::Progress>,
+    preview_pin: Option<std::fs::File>,
     connected_path: u64,
     history_binding: Option<(MobileSessionLocatorV1, uuid::Uuid)>,
     configured: Option<OpenRequest>,
@@ -479,6 +519,8 @@ struct State {
     live_output: LiveOutput,
     host_id: Option<String>,
     activated: Option<(uuid::Uuid, Value)>,
+    #[cfg(feature = "tunnel-io")]
+    managed: Option<(managed::Binding, Role)>,
     route_timings: std::collections::BTreeMap<String, super::routes::DialTimings>,
     storage: Option<Arc<Mutex<MobileCache>>>,
 }
@@ -499,12 +541,23 @@ pub enum Call {
     LiveFile(Box<polar_station_protocol::mobile_file_wire::MobileLiveFileHitV1>),
     #[serde(rename = "files.reference")]
     FileReference(Box<polar_station_protocol::mobile_file_wire::MobileFileReferenceV1>),
+    #[serde(rename = "files.attachments")]
+    FileAttachments {
+        request: Box<polar_station_protocol::mobile_file_wire::MobileAttachmentRequestV1>,
+        group: Option<String>,
+    },
     #[serde(rename = "files.history")]
     FileHistory(polar_station_protocol::mobile_file_wire::MobileFileHistoryV1),
+    #[serde(rename = "files.offline")]
+    FileOffline { cache_root: std::path::PathBuf, id: Option<String> },
+    #[serde(rename = "files.clear_previews")]
+    FileClearPreviews { cache_root: std::path::PathBuf },
+    #[serde(rename = "files.progress")]
+    FileProgress { token:String, after:Option<u64> },
     #[serde(rename = "files.upload")]
-    FileUpload { path: std::path::PathBuf, platform: polar_station_protocol::mobile_file_wire::MobileFilePlatformV1 },
+    FileUpload { resume: Option<String>, token: Option<String>, path: std::path::PathBuf, platform: polar_station_protocol::mobile_file_wire::MobileFilePlatformV1 },
     #[serde(rename = "files.open")]
-    FileOpen { source: polar_station_protocol::mobile_file_wire::MobileFileSourceV1, cache_root: std::path::PathBuf },
+    FileOpen { token: Option<String>, source: polar_station_protocol::mobile_file_wire::MobileFileSourceV1, cache_root: std::path::PathBuf },
     #[serde(rename = "pair.scan")]
     PairScan { invitation: String },
     #[serde(rename = "pair.open_qr")]
@@ -658,13 +711,17 @@ impl Client {
         role: Option<Role>,
     ) -> Self {
         let live_output = LiveOutput::default();
+        let closed = Arc::new(AtomicBool::new(false));
         Self {
+            slots: Weak::new(),
+            file_events: watch::channel(Value::Null).0,
             reader_storage: storage.clone(),
             pairing_host: expected_pairing.as_ref().map(|(host, _)| host.clone()),
             pairing_offer: expected_pairing.as_ref().map(|(_, offer)| *offer),
             role,
             heads: Mutex::default(),
             state: AsyncMutex::new(State {
+                closed: closed.clone(),
                 storage,
                 expected_pairing,
                 live_output: live_output.clone(),
@@ -675,7 +732,7 @@ impl Client {
             discovered: watch::channel(Vec::new()).0,
             interactive: watch::channel(0).0,
             feed_waiter: watch::channel(None).0,
-            closed: AtomicBool::new(false),
+            closed,
             reconnect: recovery::Reconnect::new(role),
             environment: recovery::Environment::default(),
         }
@@ -703,14 +760,72 @@ impl Client {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            state.disconnect();
+        }
         self.cancel
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    // Authorization is shared by all roles. A retired lease must not erase
+    // data written by its replacement, even on a late authenticated denial.
+    fn revoke_pairing(&self) -> Result<()> {
+        let Some(slots) = self.slots.upgrade() else { return Ok(()) };
+        let mut slots = slots.lock().expect("Station pool lock");
+        let Some((host, offer)) = &slots.identity else { return Ok(()) };
+        if self.is_closed() || self.pairing_host.as_ref() != Some(host) || self.pairing_offer != Some(*offer) {
+            return Ok(());
+        }
+        let purge = self.reader_storage.as_ref().map(|cache| {
+            cache.lock().expect("Station cache lock").purge_host(host)
+        });
+        Slots::release(&mut slots.files);
+        Slots::release(&mut slots.browse);
+        Slots::release(&mut slots.detail);
+        slots.identity = None;
+        purge.transpose()?;
+        Ok(())
+    }
+
+    async fn offline(&self,state:&mut State,root:&std::path::Path,id:Option<&str>)->Result<Value>{
+        use sha2::{Digest,Sha256};
+        let (host,offer)=self.pairing_host.as_deref().zip(self.pairing_offer).context("Pairing required")?;
+        let expected=format!("{:x}",Sha256::digest(host.as_bytes()));
+        ensure!(root.file_name().and_then(|v|v.to_str())==Some(&expected),"Wrong preview Host");
+        let cache=self.reader_storage.as_ref().context("Missing preview storage")?;
+        let entries=cache.lock().expect("Station cache").preview_entries(host,offer,id)?;
+        let mut list=Vec::new();
+        for entry in entries {
+            ensure!(!self.is_closed(),"Station request canceled");
+            let file=match super::files::offline_file(root,&entry,id.is_some()).await {
+                Ok(file)=>file,
+                Err(e)=>{
+                    if e.downcast_ref::<std::io::Error>().is_some_and(|v|v.kind()==std::io::ErrorKind::NotFound){
+                        cache.lock().expect("Station cache").forget_previews(host,offer,Some(&entry))?;
+                    }
+                    if id.is_some(){return Err(e)}
+                    continue
+                }
+            };
+            if id.is_some(){
+                let guard=cache.lock().expect("Station cache");
+                ensure!(!self.is_closed() && guard.preview_entries(host,offer,id)?.first()==Some(&entry),
+                    "Preview authorization changed");
+                let value=serde_json::to_value(&file)?;
+                state.preview_pin=Some(file.pin);
+                return Ok(value)
+            }
+            list.push(entry.summary());
+        }
+        ensure!(id.is_none(),"Saved preview expired or unavailable");
+        ensure!(!self.is_closed(),"Station request canceled");
+        Ok(json!({"entries":list}))
     }
 
     pub async fn call(self: &Arc<Self>, input: Call) -> Result<Value> {
         let required = match &input {
             Call::Host { operation, .. } => Some(operation.role()),
-            Call::FileUpload { .. } | Call::FileOpen { .. } | Call::LiveFile(_) | Call::FileReference(_) | Call::FileHistory(_) | Call::FileBrowser(_) => Some(Role::Files),
+            Call::FileOffline { .. } | Call::FileClearPreviews { .. } | Call::FileProgress { .. } | Call::FileUpload { .. } | Call::FileOpen { .. } | Call::LiveFile(_) | Call::FileReference(_) | Call::FileAttachments { .. } | Call::FileHistory(_) | Call::FileBrowser(_) => Some(Role::Files),
             Call::SyncCatalog { .. } => Some(Role::Browse),
             Call::TerminalOpen { .. }
             | Call::TerminalNext
@@ -723,6 +838,16 @@ impl Client {
             self.role.is_none() || required.is_none() || self.role == required,
             "Wrong Station connection role"
         );
+        if let Call::FileProgress {token,after}=input {
+            let mut cancel=self.cancel.subscribe();
+            ensure!(!self.closed.load(Ordering::Acquire),"Station request canceled");
+            let mut events=self.file_events.subscribe();
+            return tokio::select!{
+                _=cancel.changed()=>Ok(Value::Null),
+                _=tokio::time::sleep(std::time::Duration::from_secs(90))=>Ok(Value::Null),
+                event=events.wait_for(|v| v["token"]==token && (v["finished"]==true || v["bytes"].as_u64()!=after))=>Ok(event?.clone()),
+            };
+        }
         let head = match &input {
             Call::Open(route)
                 if route.address.is_none()
@@ -736,7 +861,7 @@ impl Client {
             // A Files lease is scoped to one Host, pairing and generation.
             // Only concurrent reads share a result. A subsequent open must
             // validate the current version and authorization again.
-            Call::FileOpen { source, cache_root } if self.role == Some(Role::Files) => {
+            Call::FileOpen { source, cache_root, .. } if self.role == Some(Role::Files) => {
                 FeedHead::File(serde_json::to_string(source)?, cache_root.clone())
             }
             Call::SyncCatalog { page: None } => FeedHead::Sessions,
@@ -826,9 +951,7 @@ impl Client {
                 _ = cancel.changed() => anyhow::bail!("Station request canceled"),
                 bytes = output.next() => {
                     if bytes["reason"] == "grant_revoked" {
-                        if let (Some(cache), Some(host)) = (&self.reader_storage, &self.pairing_host) {
-                            cache.lock().expect("Station cache lock").purge_host(host)?;
-                        }
+                        self.revoke_pairing()?;
                     }
                     return Ok(bytes);
                 },
@@ -860,7 +983,26 @@ impl Client {
                 return Ok(json!({"applied":false,"revision":revision}));
             }
         }
-        tokio::select! {
+        if let Call::FileOffline {cache_root,id} = input {
+            return Box::pin(self.offline(&mut state,&cache_root,id.as_deref())).await;
+        }
+        if let Call::FileClearPreviews { cache_root } = input {
+            let host = self.pairing_host.clone().context("Files pairing unavailable")?;
+            // This caller has dismissed its own viewer. Other leases retain
+            // shared directory locks. No RPC or connection is needed.
+            state.preview_pin = None;
+            let scope=host.clone();
+            tokio::task::spawn_blocking(move || super::files::clear_previews(&scope, &cache_root)).await??;
+            if let (Some(cache),Some(offer))=(&self.reader_storage,self.pairing_offer) {
+                cache.lock().expect("Station cache").forget_previews(&host,offer,None)?;
+            }
+            return Ok(Value::Null);
+        }
+        state.progress=match &input{
+            Call::FileUpload {token,..}|Call::FileOpen{token,..}=>token.as_ref().map(|token|super::files::Progress{token:token.clone(),events:self.file_events.clone()}),
+            _=>None
+        };
+        let result = tokio::select! {
             biased;
             _ = cancel.changed() => {
                 state.disconnect();
@@ -876,7 +1018,17 @@ impl Client {
                 }
             },
             _ = interactive.changed(), if waiting_for_output => Ok(idle),
+        };
+        state.progress=None;
+        if result.as_ref().is_err_and(|e| e.to_string().starts_with("grant_revoked")) {
+            state.disconnect();
+            drop(state);
+            self.revoke_pairing()?;
+        } else if self.is_closed() {
+            state.disconnect();
+            anyhow::bail!("Station request canceled");
         }
+        result
     }
 }
 
@@ -898,13 +1050,135 @@ impl State {
         self.used = false;
     }
 
+    async fn attachments(
+        &mut self,
+        mut request: polar_station_protocol::mobile_file_wire::MobileAttachmentRequestV1,
+        group: Option<String>,
+    ) -> Result<Value> {
+        use polar_station_protocol::mobile_file_wire::{
+            MobileAttachmentActionV1 as Action, MobileChatSourceV1, MOBILE_FILE_ATTACHMENTS_METHOD,
+        };
+        let host = self.host_id.as_deref().context("Files Host unavailable")?;
+        let offer = self
+            .activated
+            .as_ref()
+            .context("Files pairing unavailable")?
+            .0;
+        let identity = match &request.source {
+            MobileChatSourceV1::Session(locator) => {
+                ensure!(locator.host_node_id == host, "Submission Host mismatch");
+                DraftIdentity::Session(locator.clone())
+            }
+            MobileChatSourceV1::Notice(id) => {
+                let group = group.unwrap_or_else(|| id.clone());
+                ensure!(
+                    [id, &group]
+                        .iter()
+                        .all(|id| id.split_once('/').is_some_and(|(h, _)| h == host)),
+                    "Notification Host mismatch"
+                );
+                DraftIdentity::NoticeGroup(group)
+            }
+        };
+        let mut connection = self
+            .connection
+            .take()
+            .context("Files connection unavailable")?;
+        let intent = {
+            let mut cache = self.cache()?;
+            let mut draft = cache.draft(&identity)?;
+            match &request.action {
+                Action::Cancel { .. } => None,
+                Action::Review { files, .. } => {
+                    ensure!(
+                        draft.attachment_offer == Some(offer)
+                            && draft.pending.is_none()
+                            && draft.attachments.iter().map(|a| &a.source).eq(files),
+                        "The draft changed. Review its files again."
+                    );
+                    None
+                }
+                Action::Confirm { items, text } => {
+                    let intent = items
+                        .last()
+                        .context("Missing attachment review")?
+                        .id
+                        .clone();
+                    ensure!(
+                        draft.attachment_offer == Some(offer)
+                            && draft.text == *text
+                            && draft.attachments.len() == items.len(),
+                        "The draft changed. Review again."
+                    );
+                    if draft.pending.is_some() {
+                        ensure!(
+                            draft.pending_files == *items,
+                            "An earlier submission is pending"
+                        );
+                        request.action = Action::Check {
+                            items: items.clone(),
+                        };
+                    } else {
+                        draft.pending = Some(intent.clone());
+                        draft.pending_files = items.clone();
+                        cache.save_draft(&identity, &draft)?;
+                    }
+                    Some(intent)
+                }
+                Action::Check { items } => {
+                    ensure!(
+                        draft.attachment_offer == Some(offer)
+                            && !items.is_empty()
+                            && draft.pending_files == *items,
+                        "The pending review changed"
+                    );
+                    draft.pending
+                }
+            }
+        };
+        let reply = connection
+            .call(
+                MOBILE_FILE_ATTACHMENTS_METHOD,
+                serde_json::to_value(request)?,
+            )
+            .await?;
+        if let Some(intent) = intent {
+            let mut cache = self.cache()?;
+            let mut draft = cache.draft(&identity)?;
+            if draft.pending.as_deref() == Some(&intent) && draft.attachment_offer == Some(offer) {
+                match reply["disposition"].as_str() {
+                    Some("confirmed") => draft = SavedDraft::default(),
+                    Some("rejected") => {
+                        draft.pending = None;
+                        draft.pending_files.clear();
+                    }
+                    _ => return Ok(reply),
+                }
+                cache.save_draft(&identity, &draft)?;
+            }
+        }
+        Ok(reply)
+    }
+
     fn cache(&self) -> Result<MutexGuard<'_, MobileCache>> {
-        Ok(self
+        let cache = self
             .storage
             .as_ref()
             .context("Station storage is unavailable")?
             .lock()
-            .expect("Station cache lock"))
+            .expect("Station cache lock");
+        Self::verify_cache(&cache, &self.closed, &self.activated, &self.host_id)?;
+        Ok(cache)
+    }
+
+    fn verify_cache(
+        cache: &MobileCache, closed: &AtomicBool, activated: &Option<(uuid::Uuid, Value)>, host_id: &Option<String>,
+    ) -> Result<()> {
+        ensure!(!closed.load(Ordering::Acquire), "Station request canceled");
+        if let (Some((offer, grant)), Some(host)) = (activated, host_id) {
+            cache.verify_owner(host, &offer.to_string(), grant["grant_revision"].as_u64().context("Missing grant revision")?)?;
+        }
+        Ok(())
     }
 
     async fn execute(
@@ -928,11 +1202,14 @@ impl State {
         let network = matches!(
             &input,
             Call::FrozenHistory { .. }
-                | Call::FileBrowser(_) | Call::LiveFile(_) | Call::FileReference(_) | Call::FileHistory(_) | Call::FileUpload { .. } | Call::FileOpen { .. }
+                | Call::FileBrowser(_) | Call::LiveFile(_) | Call::FileReference(_) | Call::FileAttachments { .. } | Call::FileHistory(_) | Call::FileUpload { .. } | Call::FileOpen { .. }
                 | Call::Host { .. }
                 | Call::SyncCatalog { .. }
                 | Call::TerminalOpen { .. }
         );
+        if network && self.connection.is_some() && self.storage.is_some() && self.cache().is_err() {
+            self.connection = None;
+        }
         let opening = matches!(input, Call::Open(_)) || (network && self.connection.as_ref().is_none_or(|connection| connection.unusable));
         if opening {
             ensure!(!path.suspended && !path.offline, "transport_lost: waiting for network");
@@ -981,7 +1258,7 @@ impl State {
             .as_ref()
             .is_err_and(|error| error.to_string().starts_with("grant_revoked"))
         {
-            if let (Some(storage), Some(host)) = (&self.storage, &self.host_id) {
+            if let (None, Some(storage), Some(host)) = (&self.expected_pairing, &self.storage, &self.host_id) {
                 storage
                     .lock()
                     .expect("Station cache lock")
@@ -1026,6 +1303,9 @@ impl State {
                 let mut connection = self.connection.take().context("Files connection unavailable")?;
                 connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_BROWSER_METHOD, serde_json::to_value(request)?).await
             }
+            Call::FileAttachments { request, group } => {
+                Box::pin(self.attachments(*request, group)).await
+            }
             Call::FileHistory(request) => {
                 let mut connection = self.connection.take().context("Files connection unavailable")?;
                 let mut page = connection.call(polar_station_protocol::mobile_file_wire::MOBILE_FILE_HISTORY_METHOD, serde_json::to_value(&request)?).await?;
@@ -1040,11 +1320,11 @@ impl State {
                 }
                 Ok(page)
             }
-            Call::FileUpload { path, platform } => {
+            Call::FileUpload { path, platform,resume,.. } => {
                 let connection = self.connection.take().context("Files connection unavailable")?;
                 let host = self.host_id.as_deref().context("Files Host unavailable")?;
                 let offer = self.activated.as_ref().context("Files pairing unavailable")?.0;
-                let ready = super::files::upload_on(connection, &path, platform, |receipt| {
+                let ready = super::files::upload_on(connection, &path, platform, resume, self.progress.as_ref(), |receipt| {
                     if let Some(storage) = &self.storage {
                         storage.lock().expect("Station cache lock")
                             .remember_upload(host, offer, &receipt.id, &receipt.name)?;
@@ -1056,10 +1336,20 @@ impl State {
                 }
                 Ok(serde_json::to_value(ready)?)
             }
-            Call::FileOpen { source, cache_root } => {
+            Call::FileOpen { source, cache_root, .. } => {
                 let connection = self.connection.take().context("Files connection unavailable")?;
                 let offer = self.activated.as_ref().context("Files pairing unavailable")?.0;
-                Ok(serde_json::to_value(super::files::open_on(connection, offer, source, &cache_root).await?)?)
+                let copy=super::files::open_on(connection, offer, source, &cache_root,self.progress.as_ref()).await?;
+                if let (Some(storage),Some(host),Some((_,activation)))=(&self.storage,&self.host_id,&self.activated) {
+                    let revision=activation["grant_revision"].as_u64().context("Missing grant revision")?;
+                    let expires=activation["expires_at_ms"].as_i64().context("Missing grant expiry")?;
+                    let mut cache = storage.lock().expect("Station cache");
+                    ensure!(!self.closed.load(Ordering::Acquire), "Station request canceled");
+                    cache.index_preview(host,offer,revision,expires,&copy)?;
+                }
+                let value=serde_json::to_value(&copy)?;
+                self.preview_pin=Some(copy.pin);
+                Ok(value)
             }
             Call::PairScan { invitation } => {
                 let invitation = Zeroizing::new(invitation);
@@ -1117,6 +1407,7 @@ impl State {
                     "Station lease belongs to another pairing"
                 );
                 if address.is_none()
+                    && self.storage.as_ref().is_none_or(|_| self.cache().is_ok())
                     && self
                         .connection
                         .as_ref()
@@ -1140,9 +1431,10 @@ impl State {
                     saved.extend(cache.known_addresses(host)?);
                 }
                 let connected =
-                    connect_routes(profile, address.clone(), saved, discovered.clone(), hints, &self.route_timings)
+                    connect_routes(profile, address.clone(), saved, discovered.clone(), hints, &self.route_timings,
+                        #[cfg(feature="tunnel-io")] self.managed.as_ref())
                         .await;
-                if let Err(error) = &connected {
+                if let (None, Err(error)) = (&self.expected_pairing, &connected) {
                     if error.to_string().starts_with("grant_revoked") {
                         if let Some(cache) = &mut self.storage {
                             cache
@@ -1155,22 +1447,41 @@ impl State {
                 let ConnectedRoute {
                     connection,
                     address,
+                    grant_revision,
+                    expires_at_ms,
                     mut learned,
-                    timings,
+                    timings, kind, channel_ms,
+                    #[cfg(feature = "tunnel-rtc")] worker,
                 } = connected?;
-                if self.route_timings.len() >= polar_station_protocol::mobile_wire::MOBILE_ADDRESS_LIMIT {
+                if address.is_some() && self.route_timings.len() >= polar_station_protocol::mobile_wire::MOBILE_ADDRESS_LIMIT {
                     self.route_timings.pop_first();
                 }
-                self.route_timings.insert(address.authority(), timings.clone());
-                learned.insert(0, address.clone());
+                ensure!(!self.closed.load(Ordering::Acquire), "Station request canceled");
+                if let Some(address) = &address {
+                    self.route_timings.insert(address.authority(), timings.clone());
+                    learned.insert(0, address.clone());
+                }
                 if let Some(cache) = &mut self.storage {
                     let mut cache = cache.lock().expect("Station cache lock");
-                    cache.remember_connected_lan(host, &address)?;
-                    cache.remember_addresses(host, learned)?;
+                    ensure!(!self.closed.load(Ordering::Acquire), "Station request canceled");
+                    cache.bind_feeds(host,&profile.offer_id.to_string(),Some(grant_revision))?;
+                    if let Some(address) = &address {
+                        #[cfg(feature = "tunnel-rtc")]
+                        cache.remember_worker(host,&profile.offer_id.to_string(),grant_revision,expires_at_ms,worker.as_deref())?;
+                        cache.remember_connected_lan(host, address)?;
+                        cache.remember_addresses(host, learned)?;
+                    }
                 }
                 self.host_id = Some(profile.host.host_node_id.clone());
                 self.connection = Some(connection);
-                let result = json!({"host":profile.host.host_name,"node_id":profile.host.host_node_id,"address":address,"timings":timings});
+                let mut result = json!({"host":profile.host.host_name,"node_id":profile.host.host_node_id,
+                    "route":{"kind":kind},"address":address,"grant_revision":grant_revision,"expires_at_ms":expires_at_ms});
+                if let Some(channel_ms) = channel_ms {
+                    result["managed_timings"] = json!({"channel_ms":channel_ms, "tls_ms":timings.tls_ms,
+                        "websocket_ms":timings.websocket_ms, "activate_ms":timings.activate_ms});
+                } else {
+                    result["timings"] = json!(timings);
+                }
                 self.activated = Some((profile.offer_id, result.clone()));
                 self.reopen = Some(request);
                 self.used = false;
@@ -1222,6 +1533,7 @@ impl State {
                     let text = params["text"].as_str().context("Missing submission text")?.to_owned();
                     let mut cache = self.cache()?;
                     let draft = cache.draft(&identity)?;
+                    ensure!(draft.attachments.is_empty(), "Review the attached files before sending");
                     if let Some(pending) = draft.pending {
                         ensure!(
                             pending == intent && draft.text == text,
@@ -1235,6 +1547,7 @@ impl State {
                             &SavedDraft {
                                 text,
                                 pending: Some(intent.clone()),
+                                ..Default::default()
                             },
                         )?;
                     }
@@ -1502,6 +1815,9 @@ impl State {
                     .storage
                     .as_ref()
                     .map(|cache| cache.lock().expect("Station cache lock"));
+                if let (Ok(_), Some(cache)) = (&reply, cache.as_deref()) {
+                    Self::verify_cache(cache, &self.closed, &self.activated, &self.host_id)?;
+                }
                 match (&reply, cache.as_deref_mut(), &self.host_id) {
                     (Ok(value), Some(cache), _) if method == MOBILE_TERMINAL_HISTORY_METHOD => {
                         let (locator, page, saved) = history.context("Missing history request")?;
@@ -1564,7 +1880,8 @@ impl State {
                         if let Some(queries) = queries { page["queries"] = queries; }
                         return Ok(page);
                     }
-                    (Ok(value), Some(cache), Some(host)) if method == MOBILE_ADDRESSES_METHOD => {
+                    (Ok(value), Some(cache), Some(host)) if method == MOBILE_ADDRESSES_METHOD &&
+                        self.activated.as_ref().is_some_and(|(_, route)| route["address"].is_object()) => {
                         cache.remember_addresses(host, serde_json::from_value(value.clone())?)?;
                     }
                     (Ok(value), Some(cache), Some(host))
@@ -1709,13 +2026,14 @@ impl State {
                     None
                 };
                 let incremental = since.is_some() || page.is_some();
-                let mut reply = connection.sync_catalog(cache, since, page).await;
+                let verify = |cache: &MobileCache| Self::verify_cache(cache, &self.closed, &self.activated, &self.host_id);
+                let mut reply = connection.sync_catalog_checked(cache, since, page, verify).await;
                 if incremental
                     && reply
                         .as_ref()
                         .is_err_and(|error| error.to_string().starts_with("cursor_expired"))
                 {
-                    reply = connection.sync_catalog(cache, None, None).await;
+                    reply = connection.sync_catalog_checked(cache, None, None, verify).await;
                 }
                 reply
             }
@@ -1746,10 +2064,12 @@ impl State {
                 Ok(serde_json::to_value(self.cache()?.draft(&locator)?)?)
             }
             Call::SaveDraft { locator, draft } => {
-                self.cache()?.save_draft(&locator, &draft)?;
+                let mut cache = self.cache()?;
+                ensure!(cache.draft(&locator)?.pending.is_none(), "Check the pending delivery first");
+                cache.save_draft(&locator, &draft)?;
                 Ok(Value::Null)
             }
-            Call::Close | Call::Dispose => unreachable!(),
+            Call::FileOffline { .. } | Call::FileClearPreviews { .. } | Call::FileProgress {..} | Call::Close | Call::Dispose => unreachable!(),
         }
     }
 }

@@ -613,7 +613,7 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
             }
             let result = try decideNativeTabGroup(operation: operation, index: index,
                 folded: tabs.map { $0.folded == true }, selected: selected,
-                expanded: foldedTabsExpanded == true || tabs[selected].folded == true,
+                expanded: foldedTabsExpanded == true,
                 placement: destination)
             let next = result.selected
             guard tabs.indices.contains(next) else {

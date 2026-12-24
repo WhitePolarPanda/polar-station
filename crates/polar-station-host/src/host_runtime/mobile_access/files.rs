@@ -35,7 +35,79 @@ impl MobileAccess {
                 true,
             ),
         };
-        let page = if request.method == MOBILE_FILE_LIVE_METHOD {
+        let page = if request.method == MOBILE_FILE_ATTACHMENTS_METHOD {
+            #[cfg(feature = "codex-control")]
+            {
+                let input: MobileAttachmentRequestV1 = params(request)?;
+                let auth: MobileAuthorizationV1 =
+                    serde_json::from_str(&grant.authorization).map_err(|_| denied())?;
+                if !auth.validate() || !auth.read.contains(&ExecutionTarget::local()) {
+                    return Err(denied());
+                }
+                let (target, owner, endpoint, thread, revision) = match &input.source {
+                    MobileChatSourceV1::Session(locator) => {
+                        let target = &locator.session_key.execution_target;
+                        if locator.host_node_id != self.node_id || !auth.write.contains(target) {
+                            return Err(denied());
+                        }
+                        let (entry, _, _, _) = self.selected_session(&state, locator).await?;
+                        let backend = Backend {
+                            state: (*state).clone(),
+                        };
+                        let binding = backend.original_codex_binding(&entry).await?;
+                        (
+                            target.clone(),
+                            binding.owner_host_id,
+                            binding.endpoint_id,
+                            binding.thread_id,
+                            binding.revision,
+                        )
+                    }
+                    MobileChatSourceV1::Notice(id) => {
+                        let (origin, target) = self.notice_origin(&state, id, &auth).await?;
+                        if !auth.write.contains(&target) {
+                            return Err(denied());
+                        }
+                        (
+                            target,
+                            origin.owner_host_id,
+                            origin.endpoint_id,
+                            origin.thread_id,
+                            0,
+                        )
+                    }
+                };
+                let key = polar_station_session::codex_recipient(&owner, &endpoint, &thread)
+                    .ok_or_else(changed_session)?;
+                let scope = fingerprint(
+                    &serde_json::to_vec(&(
+                        &grant.grant_id,
+                        grant.revision,
+                        &input.source,
+                        revision,
+                        &key,
+                    ))
+                    .map_err(|_| unavailable())?,
+                );
+                if self.mobile_grant(certificate).await? != grant {
+                    return Err(revoked());
+                }
+                let control = state.codex.clone().ok_or_else(unavailable)?;
+                let response = Box::pin(state.resources.mobile_attachments(
+                    control,
+                    target.as_str(),
+                    key,
+                    scope,
+                    &auth,
+                    input.action,
+                ))
+                .await
+                .map_err(|reason| ProtocolError::new("attachment_unavailable", &reason, false))?;
+                serde_json::to_value(response)
+            }
+            #[cfg(not(feature = "codex-control"))]
+            return Err(unavailable());
+        } else if request.method == MOBILE_FILE_LIVE_METHOD {
             #[cfg(feature = "codex-control")]
             {
                 let input: MobileLiveFileHitV1 = params(request)?;
@@ -139,6 +211,16 @@ impl MobileAccess {
         )
         .await??;
         let Some((grant, file)) = transfer else {
+            // A flushed response may still be queued in SCTP. Immediately
+            // dropping the detached channel can reset it before the peer
+            // reads the cache confirmation. Drive the WebSocket close until
+            // the peer replies or releases its one-shot socket.
+            let _ = timeout(HANDSHAKE_DURATION, async {
+                if ws.close(None).await.is_ok() {
+                    let _ = ws.next().await;
+                }
+            })
+            .await;
             return Ok(());
         };
         let mut wire =
@@ -148,10 +230,11 @@ impl MobileAccess {
         let (mut bridge, stream) = tokio::io::duplex(65536);
         let handler = SingleFile {
             
+            
+            offset: file.ready.prefix.map_or(0, |v| v.size),
+            digest: file.digest.clone(),
             file: Some(file),
             opened: false,
-            offset: 0,
-            digest: Sha256::new(),
             stores: self.stores.clone(),
             certificate: certificate.into(),
             grant: grant.clone(),
@@ -174,6 +257,7 @@ impl MobileAccess {
 }
 
 struct SingleFile {
+    
     
     file: Option<PreparedFile>,
     opened: bool,
@@ -216,7 +300,9 @@ impl Handler for SingleFile {
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let file = self.file.as_ref().ok_or(StatusCode::PermissionDenied)?;
-        let expected = if file.incoming.is_some() {
+        let expected = if file.incoming.is_some() && file.ready.prefix.is_some() {
+            OpenFlags::WRITE
+        } else if file.incoming.is_some() {
             OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE
         } else {
             OpenFlags::READ
@@ -275,6 +361,11 @@ impl Handler for SingleFile {
         }
         self.digest.update(&data);
         self.offset += data.len() as u64;
+        
+        if file.incoming.as_mut().unwrap().wrote(data.len()).is_err() {
+            self.file = None;
+            return Err(StatusCode::Failure);
+        }
         Ok(ok(id))
     }
 
@@ -282,7 +373,13 @@ impl Handler for SingleFile {
         self.check(&handle, self.offset)?;
         let file = self.file.take().ok_or(StatusCode::PermissionDenied)?;
         let digest: [u8; 32] = std::mem::take(&mut self.digest).finalize().into();
-        if self.offset != file.ready.version.size || digest != file.ready.version.sha256 {
+        if self.offset != file.ready.version.size {
+            return Err(StatusCode::Failure);
+        }
+        if digest != file.ready.version.sha256 {
+            if let Some(incoming) = file.incoming {
+                incoming.reject();
+            }
             return Err(StatusCode::Failure);
         }
         let grants = self.stores.grants.clone();
@@ -304,5 +401,7 @@ impl Handler for SingleFile {
         Ok(ok(id))
     }
 }
+
+
 
 

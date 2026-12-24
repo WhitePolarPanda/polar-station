@@ -95,6 +95,16 @@ impl SqliteMobileGrants {
             .read_blocking(move |db| lookup(db, &certificate, now_ms))?)
     }
 
+    /// Resolve only a currently activated device. TLS activation still
+    /// rechecks the actual leaf certificate and revision for each channel.
+    pub fn active_certificate(&self, offer: String, device: String, now_ms: i64) -> Result<Option<String>, StoreError> {
+        Ok(self.database.runtime()?.read_blocking(move |db| {
+            db.query_row("SELECT certificate_fingerprint FROM station_mobile_grant
+               WHERE offer_id=?1 AND device_node_id=?2 AND activated_at_ms IS NOT NULL
+                 AND revoked=0 AND expires_at_ms>?3",params![offer,device,now_ms],|row|row.get(0)).optional()
+        })?)
+    }
+
     pub fn revoke(&self, grant_id: &str) -> Result<bool, StoreError> {
         let grant_id = grant_id.to_owned();
         Ok(self.database.runtime()?.write_blocking(move |db| {

@@ -2742,7 +2742,7 @@ const AppliedRenderState = struct {
 
     fn updateTabStrip(self: *AppliedRenderState, snapshot: renderpkg.Snapshot) !void {
         const numbers = try @import("workspace_lifecycle.zig").tabNumbers(
-            self.arena.child_allocator, snapshot.tabs, snapshot.showsFoldedTabs(),
+            self.arena.child_allocator, snapshot.tabs, snapshot.showsFoldedTabs(), snapshot.selectedSlot(),
         );
         defer numbers.deinit();
         for (snapshot.tabs, numbers.value) |desired, ordinal| {
@@ -3393,9 +3393,9 @@ const AppliedRenderState = struct {
         // Reattach ordinary and revealed Tab pages before parking anything.
         // The visible TabView never goes through an empty intermediate state.
         for ([_]bool{ false, true }) |group| {
-            if (group and !expanded) break;
             for (snapshot.tabs) |desired| {
                 if (desired.folded != group) continue;
+                if (group and !expanded and !std.mem.eql(u8, desired.id, snapshot.selected_tab_id)) continue;
                 const binding = self.findTab(desired.id) orelse return error.UnknownTab;
                 const native = self.pageForTab(binding.tab) orelse return error.UnknownTab;
                 if (native.view != visible) {
@@ -3408,7 +3408,7 @@ const AppliedRenderState = struct {
         }
         if (expanded) return;
         for (snapshot.tabs) |desired| {
-            if (!desired.folded) continue;
+            if (!desired.folded or std.mem.eql(u8, desired.id, snapshot.selected_tab_id)) continue;
             const binding = self.findTab(desired.id) orelse return error.UnknownTab;
             const native = self.pageForTab(binding.tab) orelse return error.UnknownTab;
             if (native.view != visible) continue;

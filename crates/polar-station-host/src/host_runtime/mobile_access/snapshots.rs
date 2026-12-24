@@ -42,7 +42,7 @@ impl MobileAccess {
         let target = state.targets.get(&origin.target).ok_or_else(changed_session)?;
         let execution_target = ExecutionTarget::new(origin.target.clone()).map_err(|_| changed_session())?;
         let revision = target.configuration_revision();
-        let candidate = if let Some(codex) = &origin.codex {
+        let mut candidate = if let Some(codex) = &origin.codex {
             #[cfg(feature = "codex-control")]
             {
                 let service = state.codex.as_ref().ok_or_else(unavailable)?;
@@ -59,6 +59,9 @@ impl MobileAccess {
             let session = origin.session.as_deref().ok_or_else(closed)?;
             state.session_lifecycle.published_session(&origin.target, revision, session).await.ok_or_else(closed)?
         };
+        state.session_lifecycle.confirm_publication(
+            &origin.target, revision, &state.ssh_connections, std::slice::from_mut(&mut candidate),
+        ).await;
         let binding = candidate.binding.as_ref().filter(|_| candidate.available).ok_or_else(closed)?;
         let key = candidate.fact.identity.tmux_session_id.as_str();
         if origin.codex.is_none() {

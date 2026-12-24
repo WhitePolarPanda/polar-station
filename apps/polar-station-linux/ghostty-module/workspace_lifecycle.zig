@@ -17,11 +17,11 @@ pub fn decide(allocator: std.mem.Allocator, input: anytype) !std.json.Parsed(Dec
 
 const rendering = @import("workspace_rendering.zig");
 const Session = @import("control_center/model.zig").SessionIdentity;
-pub fn tabNumbers(allocator: std.mem.Allocator, tabs: anytype, expanded: bool) !std.json.Parsed([]?usize) {
+pub fn tabNumbers(allocator: std.mem.Allocator, tabs: anytype, expanded: bool, selected: ?usize) !std.json.Parsed([]?usize) {
     const folded = try allocator.alloc(bool, tabs.len);
     defer allocator.free(folded);
     for (tabs, folded) |tab, *flag| flag.* = tab.folded;
-    const bytes = try std.json.Stringify.valueAlloc(allocator, .{ .action = "tab_numbers", .folded = folded, .expanded = expanded }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(allocator, .{ .action = "tab_numbers", .folded = folded, .expanded = expanded, .selected = selected }, .{});
     defer allocator.free(bytes);
     const result = c.polar_station_workspace_transfer(bytes.ptr, bytes.len) orelse return error.InvalidTabNumbers;
     defer c.polar_station_desktop_string_free(result);
@@ -55,4 +55,12 @@ pub fn planPanePlacement(
     const result = c.polar_station_plan_pane_placement(bytes.ptr, bytes.len) orelse return error.InvalidPanePlacement;
     defer c.polar_station_desktop_string_free(result);
     return std.json.parseFromSlice(PanePlacement, allocator, std.mem.span(result), .{ .allocate = .alloc_always });
+}
+
+/// The supplied allocator is the menu's per-render arena.
+pub fn tabList(a: std.mem.Allocator, comptime Row: type, tabs: anytype, snapshot: rendering.Snapshot, query: []const u8) ![]const Row {
+    const bytes = try std.json.Stringify.valueAlloc(a, .{ .action = "tab_list", .tabs = tabs, .expanded = snapshot.folded_tabs_expanded, .selected = snapshot.selected_tab_id, .query = query }, .{});
+    const result = c.polar_station_workspace_transfer(bytes.ptr, bytes.len) orelse return error.InvalidTabList;
+    defer c.polar_station_desktop_string_free(result);
+    return std.json.parseFromSliceLeaky([]const Row, a, std.mem.span(result), .{ .allocate = .alloc_always });
 }

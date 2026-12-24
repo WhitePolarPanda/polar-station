@@ -18,10 +18,7 @@ impl Preferences {
             value.validate()?;
         }
         if let Some(endpoint) = &self.selected_backend {
-            anyhow::ensure!(
-                endpoint.socket_path.is_absolute(),
-                "Invalid saved backend path"
-            );
+            validate_backend_path(&endpoint.socket_path).context("Invalid saved backend path")?;
             polar_station_protocol::validate_stable_identifier(
                 endpoint
                     .host_id

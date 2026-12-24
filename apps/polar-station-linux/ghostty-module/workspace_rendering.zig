@@ -125,7 +125,14 @@ pub const Snapshot = struct {
     snapshot_fingerprint: []const u8,
 
     pub fn showsFoldedTabs(self: Snapshot) bool {
-        return self.folded_tabs_expanded or (self.tab(self.selected_tab_id) orelse return false).folded;
+        return self.folded_tabs_expanded;
+    }
+
+    pub fn selectedSlot(self: Snapshot) ?usize {
+        for (self.tabs, 0..) |item, index| {
+            if (std.mem.eql(u8, item.id, self.selected_tab_id)) return index;
+        }
+        return null;
     }
 
     pub fn tab(self: Snapshot, tab_id: []const u8) ?*const Tab {

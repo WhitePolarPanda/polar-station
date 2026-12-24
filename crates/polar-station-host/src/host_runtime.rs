@@ -65,6 +65,8 @@ mod session_management;
 mod listener_lifecycle;
 #[cfg(unix)]
 mod mobile_access;
+#[cfg(all(unix, feature = "tunnel-rtc"))]
+pub use mobile_access::managed::{RtcAcceptor, RtcPath, RtcPending, RtcSession};
 #[cfg(unix)]
 mod mobile_keyboards;
 
@@ -590,6 +592,8 @@ where
 
 #[derive(Default)]
 pub struct HostServices {
+    #[cfg(all(unix, feature = "tunnel-rtc"))]
+    pub rtc_ready: Option<tokio::sync::oneshot::Sender<RtcAcceptor>>,
     pub sessions: Option<Arc<polar_station_session::SessionRuntime>>,
     pub dictate: Option<Arc<polar_dictate::runtime::DictateRuntime>>,
     pub dictate_resources: Option<crate::dictate_host::DictateResources>,
@@ -756,6 +760,7 @@ pub async fn run_config_with_services_until<S>(
             session_lifecycle.clone(),
             Arc::new(
                 TargetRegistrySessionFactProvider::new(targets.clone(), ssh_connections.clone())
+                    .with_host_name(host.host_name.clone())
                     .with_lifecycle(session_lifecycle.clone()),
             ),
             application_state.clone(),
@@ -895,6 +900,10 @@ pub async fn run_config_with_services_until<S>(
     #[cfg(unix)]
     if let Some(access) = &state.mobile_access {
         access.attach(Arc::downgrade(&state));
+        #[cfg(feature = "tunnel-rtc")]
+        if let Some(ready) = services.rtc_ready {
+            let _ = ready.send(RtcAcceptor::new(access));
+        }
     }
     let _session_backend = session_management::mount(&state, session_runtime.as_ref())?;
 

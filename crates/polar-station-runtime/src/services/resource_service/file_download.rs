@@ -331,6 +331,7 @@ impl ResourceService {
             },
             download: Some(Box::new(stage)),
             remote_stage: None,
+            mobile: None,
         };
         ticket
             .store
@@ -547,23 +548,27 @@ pub(super) struct DownloadStage {
     digest: Option<[u8; 32]>,
 }
 
+pub(super) fn open_staging(staging: &Path, dev: u64, ino: u64) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(staging)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.dev() != dev
+        || meta.ino() != ino
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
 impl DownloadStage {
     fn open_owned(&self) -> io::Result<std::fs::File> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.staging)?;
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.dev() != self.dev
-            || meta.ino() != self.ino
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(file)
+        open_staging(&self.staging, self.dev, self.ino)
     }
     pub fn discard(&self) -> Result<(), String> {
         match self.open_owned() {

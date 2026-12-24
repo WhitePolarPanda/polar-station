@@ -322,6 +322,7 @@ impl FileBrowserRequestV1 {
 
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct ReceivedHistoryEntry {
+    pub missing: bool,
     pub attachment_id: String,
     pub cursor: DownloadCursor,
     pub device_name: String,

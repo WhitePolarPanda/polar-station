@@ -461,7 +461,18 @@
                 }
             )
             coordinator.tabGroupAction = { [weak self] operation, tabID, placement in
-                self?.performTabGroupAction?(.nativeTabGroup(operation, tabID: tabID, placement: placement))
+                self?.performTabGroupAction?(.nativeTabGroup(operation, tabID: tabID, placement: placement), nil)
+            }
+            coordinator.openTabList = { [weak self] anchor in
+                guard let self, let current = self.workspace else { return }
+                self.tabList.show(at: anchor, projection: { [weak self, id = current.id] query in
+                    guard let workspace = self?.workspace, workspace.id == id else { return nil }
+                    return nativeTabList(tabs: workspace.tabs.map { .init(id: $0.id, title: $0.title, folded: $0.folded == true) },
+                                         expanded: workspace.foldedTabsExpanded == true,
+                                         selected: workspace.selectedTabID, query: query)
+                }, submit: { [weak self] action, completion in
+                    self?.performTabGroupAction?(action, completion)
+                })
             }
             coordinator.terminalFocusSettled = { [weak self] paneID, surface in
                 self?.surfaceCoordinator.terminalFocusSettled(paneID, surface: surface)
@@ -491,7 +502,8 @@
         private var persistence: PolarStationNativeWorkspacePersistence? { (catalogOwner ?? self).ownedPersistence }
         private let ownedPersistenceQueue = DispatchQueue(label: "com.polarealm.PolarStation.native-state", qos: .utility)
         private var persistenceQueue: DispatchQueue { (catalogOwner ?? self).ownedPersistenceQueue }
-        var performTabGroupAction: (@MainActor (ControlCenterIntentOperationV1) -> Void)?
+        private let tabList = StationTabListPopover()
+        var performTabGroupAction: (@MainActor (ControlCenterIntentOperationV1, (@MainActor (String?) -> Void)?) -> Void)?
         var persistenceFailed: (@MainActor (String) -> Void)?
         weak var sessionSource: ControlCenterStore?
         private var sessionRuntime: [PolarTmuxSessionKey: PolarTmuxSessionProjection] {
@@ -1844,8 +1856,8 @@
             var locations: [SessionRowProjectionV1.Identity: [NativeSessionLocation]] = [:]
             for workspace in catalog.openWorkspaces where workspace.id != workspaceID {
                 let folded = workspace.tabs.map { $0.folded == true }
-                let selectedFolded = workspace.tabs.contains { $0.id == workspace.selectedTabID && $0.folded == true }
-                let numbers = nativeTabNumbers(folded: folded, expanded: workspace.foldedTabsExpanded == true || selectedFolded)
+                let selected = workspace.tabs.firstIndex { $0.id == workspace.selectedTabID }
+                let numbers = nativeTabNumbers(folded: folded, expanded: workspace.foldedTabsExpanded == true, selected: selected)
                 for (index, tab) in workspace.tabs.enumerated() {
                     let number = numbers.indices.contains(index) ? numbers[index] : nil
                     for pane in tab.panes {
@@ -2205,8 +2217,8 @@
             var installedAll = true
             let controllers = tabGroupCoordinator.reconcileTabs(
                 workspace.tabs,
-                revealsFoldedTabs: logicalWorkspace.foldedTabsExpanded == true ||
-                    logicalWorkspace.tabs.first(where: { $0.id == logicalWorkspace.selectedTabID })?.folded == true,
+                revealsFoldedTabs: logicalWorkspace.foldedTabsExpanded == true,
+                selectedTabID: logicalWorkspace.selectedTabID,
                 retireAbsent: retireAbsent,
                 beforeInstalling: { [self] in detachTerminalTransfers(transfers, fontSize: fontSize) }
             ) { [unowned self] tab, controller, hasInstalledController in

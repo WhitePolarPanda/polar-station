@@ -121,6 +121,7 @@ pub const View = struct {
     sequence: u64 = 0,
     revision: u64 = 0,
     expanded: bool = false,
+    selected_slot: ?usize = null,
     workspace_id: []const u8 = "",
     fingerprint: []const u8 = "",
     tabs: std.StringHashMapUnmanaged(TabRows) = .empty,
@@ -146,14 +147,14 @@ pub const View = struct {
             self.handle = ffi.polar_station_workspace_view_new(source) orelse return error.InvalidPane;
             self.source = source;
         }
-        const replace = self.sequence == 0 or self.revision != snapshot.workspace_revision or self.expanded != expanded or
+        const replace = self.sequence == 0 or self.revision != snapshot.workspace_revision or self.expanded != expanded or self.selected_slot != snapshot.selectedSlot() or
             !std.mem.eql(u8, self.workspace_id, snapshot.workspace_id) or snapshot.snapshot_fingerprint.len == 0 or
             !std.mem.eql(u8, self.fingerprint, snapshot.snapshot_fingerprint);
         var input = Input{ .arena = arena };
         if (replace) {
             var wanted: std.StringHashMapUnmanaged(usize) = .empty;
             for (snapshot.tabs) |tab| {
-                if (tab.folded and !expanded) continue;
+                if (tab.folded and !expanded and !std.mem.eql(u8, tab.id, snapshot.selected_tab_id)) continue;
                 try input.add(tab);
                 try wanted.put(arena, tab.id, tab.panes.len);
             }
@@ -181,6 +182,7 @@ pub const View = struct {
             owner.free(self.fingerprint);
             self.fingerprint = fingerprint;
             self.expanded = expanded;
+            self.selected_slot = snapshot.selectedSlot();
             self.revision = snapshot.workspace_revision;
         }
         var changes: ffi.StationRowChanges = undefined;
@@ -255,7 +257,7 @@ pub fn assemble(
             controller_model.Pane,
             source_tab.panes.len,
         );
-        const visible = !source_tab.folded or expanded;
+        const visible = !source_tab.folded or expanded or std.mem.eql(u8, source_tab.id, snapshot.selected_tab_id);
         const choices = if (rows == null) try paneChoices(allocator, source_tab, source) else &.{};
         const saved = if (rows) |view| view.tabs.getPtr(source_tab.id) else null;
         for (source_tab.panes, 0..) |source_pane, pane_index| {

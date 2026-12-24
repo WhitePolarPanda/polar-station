@@ -182,7 +182,7 @@ public struct NativeWorkspaceLayoutView: Equatable, Sendable {
     public let tabNumbers: [String: Int]
 
     public var showsFoldedTabs: Bool {
-        foldedTabsExpanded || tab(selectedTabID)?.folded == true
+        foldedTabsExpanded
     }
 
     public init(
@@ -210,7 +210,7 @@ public struct NativeWorkspaceLayoutView: Equatable, Sendable {
         self.tabIndices = Dictionary(uniqueKeysWithValues: tabs.indices.map { (tabs[$0].tabID, $0) })
         self.foldedTabsExpanded = foldedTabsExpanded
         let numbers = nativeTabNumbers(folded: tabs.map(\.folded),
-            expanded: foldedTabsExpanded || tabs.contains { $0.tabID == selectedTabID && $0.folded })
+            expanded: foldedTabsExpanded, selected: tabs.firstIndex { $0.tabID == selectedTabID })
         self.tabNumbers = Dictionary(uniqueKeysWithValues: zip(tabs, numbers).compactMap { tab, number in
             number.map { (tab.tabID, $0) }
         })
@@ -254,9 +254,9 @@ public final class WorkspaceMapRows {
             } else {
                 projected.removeAll()
             }
-            if previous?.tabs != native?.tabs || previous?.showsFoldedTabs != native?.showsFoldedTabs {
+            if previous?.tabs != native?.tabs || previous?.tabNumbers != native?.tabNumbers {
                 bindings = (native?.tabs ?? []).compactMap { tab in
-                    guard !tab.folded || native?.showsFoldedTabs == true else { return nil }
+                    guard !tab.folded || native?.tabNumbers[tab.tabID] != nil else { return nil }
                     return (tab.tabID, tab.panes.map {
                         StationPaneChoice.Binding(id: $0.paneID, target: $0.executionTargetID,
                             session: $0.tmuxSessionID, thread: $0.originalAgentID, content: $0.content, hidden: $0.hidden)
@@ -280,7 +280,7 @@ public enum NativeWorkspaceLayoutProjection {
         guard let nativeView else { return [] }
         return nativeView.tabs.map { nativeTab in
             if liveRuntime.isEmpty, let existing = cache?.projected[nativeTab.tabID] { return existing }
-            let visible = !nativeTab.folded || nativeView.showsFoldedTabs
+            let visible = !nativeTab.folded || nativeView.tabNumbers[nativeTab.tabID] != nil
             let panesByID = Dictionary(
                 uniqueKeysWithValues: (visible ? nativeTab.panes : []).map {
                     ($0.paneID, $0)
@@ -737,7 +737,8 @@ public struct WorkspaceMapView: View {
                         .buttonStyle(.bordered)
                         .disabled(readOnly || draftBindings != nil)
                         .background { measureCard(foldedHeadingID) }
-                        if nativeView.showsFoldedTabs { tabGrid(folded) }
+                        let revealed = folded.filter { nativeView.tabNumbers[$0.id] != nil }
+                        if !revealed.isEmpty { tabGrid(revealed) }
                     }
                 }
             }

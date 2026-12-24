@@ -4,7 +4,7 @@ mod connections;
 mod transfer;
 pub(crate) mod recovery_files;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -595,6 +595,32 @@ impl WorkspaceSshTarget {
             None => ssh_connections.ensure_supervisor(&self.target_id, &self.destination),
         }
     }
+}
+
+/// The control center, desktop Session API and mobile catalogs use the same registered targets. Filter before
+/// resolving duplicate names so invisible targets cannot affect a visible row.
+pub fn session_targets(
+    mut targets: Vec<ExecutionTargetDescriptor>,
+    computer: &str,
+    allowed: Option<&BTreeSet<ExecutionTarget>>,
+) -> Vec<ExecutionTargetDescriptor> {
+    if let Some(allowed) = allowed {
+        targets.retain(|target| allowed.contains(&target.id));
+    }
+    let mut counts = BTreeMap::new();
+    for target in &mut targets {
+        let label = if target.id.is_local() { computer } else { &target.display_name };
+        let label = label.trim();
+        target.display_name = if label.is_empty() { target.id.to_string() } else { label.to_owned() };
+        *counts.entry(target.display_name.to_lowercase()).or_insert(0usize) += 1;
+    }
+    for target in &mut targets {
+        if !target.id.is_local() && counts[&target.display_name.to_lowercase()] > 1 {
+            target.display_name.push_str(" · ");
+            target.display_name.push_str(target.id.as_str());
+        }
+    }
+    targets
 }
 
 impl TargetRegistry {

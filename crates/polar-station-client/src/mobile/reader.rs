@@ -183,10 +183,10 @@ impl Reader {
         ensure!(source.params.is_object(), "Invalid reader parameters");
         ensure!(source.operation.paged(), "Invalid reader operation");
         client.check_reader(&source.host, source.operation)?;
-        if matches!(source.operation, Operation::Inbox | Operation::Sessions | Operation::DesktopTabs) {
-            if let (Some(offer),Some(cache)) = (client.pairing_offer, client.reader_cache()) {
-                cache.lock().expect("Station cache").bind_feeds(&source.host, &offer.to_string(), None)?;
-            }
+        if let (Some(offer), Some(cache)) = (client.pairing_offer, client.reader_cache()) {
+            let mut cache = cache.lock().expect("Station cache");
+            client.check_reader(&source.host, source.operation)?;
+            cache.bind_feeds(&source.host, &offer.to_string(), None)?;
         }
         if matches!(
             source.operation,

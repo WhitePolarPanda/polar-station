@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 pub(in crate::mobile) struct Attached {
     request: Option<MobileFeedWatchV1>,
     seq: u64,
+    grant_revision: u64,
     pending: Option<MobileFeedUpdateV1>,
     unsupported: bool,
     first_deadline: Option<tokio::time::Instant>,
@@ -111,9 +112,7 @@ impl Client {
                 .as_ref()
                 .is_err_and(|err| err.to_string().starts_with("grant_revoked"))
             {
-                if let (Some(cache), Some(host)) = (&self.reader_storage, &self.pairing_host) {
-                    cache.lock().expect("Station cache").purge_host(host)?;
-                }
+                self.revoke_pairing()?;
                 self.state.lock().await.disconnect();
             }
             if result.is_ok() && reader.is_some() && !owner.has_changed()? {
@@ -163,6 +162,9 @@ impl Client {
                     opened=opening=>opened,
                 };
                 if let Err(error) = opened {
+                    if error.to_string().starts_with("grant_revoked") {
+                        self.revoke_pairing()?;
+                    }
                     if !reconnectable(&error) && !lost_transport(&error) {
                         return Err(error);
                     }
@@ -263,6 +265,7 @@ impl Client {
                 }
                 if let Some(r) = &reader {
                     r.check_grant(&ack)?;
+                    connection.feed.grant_revision = ack.grant_revision;
                 }
             }
             let r = reader.as_ref().context("Missing reader")?;
@@ -272,7 +275,11 @@ impl Client {
                     .request
                     .as_ref()
                     .is_some_and(|request| request.visible == MobileFeedV1::DesktopTabs);
+                let revision = connection.feed.grant_revision;
                 let epoch = Arc::downgrade(&connection.feed.epoch);
+                let route = state.activated.as_ref().map(|(_, active)| {
+                    json!({"route": active["route"], "address": active["address"]})
+                });
                 drop(state);
                 ensure!(
                     !owner.has_changed()? && !cancel.has_changed()?,
@@ -280,7 +287,7 @@ impl Client {
                 );
                 let result = match update {
                     MobileFeedUpdateV1::Resync => Box::pin(r.call(ReaderIntent::Refresh)).await,
-                    other => r.commit_feed(other, owner, cancel, epoch).await,
+                    other => r.commit_feed(other, owner, cancel, revision, epoch).await,
                 };
                 // Desktop availability belongs to the view. Keep the Browse
                 // subscription alive so registration can wake the same reader.
@@ -298,7 +305,12 @@ impl Client {
                     restart = true;
                     continue;
                 }
-                return result;
+                return result.map(|mut value| {
+                    if let (Some(object), Some(route)) = (value.as_object_mut(), route) {
+                        object.insert("connection".to_owned(), route);
+                    }
+                    value
+                });
             }
             let deadline = connection.feed.first_deadline;
             let received = tokio::select! {

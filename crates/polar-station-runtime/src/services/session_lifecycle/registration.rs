@@ -1,6 +1,6 @@
 //! Resolve a stable terminal locally before a desktop starts using it.
 //! Catalog discovery alone never registers an external terminal.
-use super::pane_recovery::{check, running};
+use super::pane_recovery::check;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,11 +69,17 @@ impl SessionLifecycle {
             binding = Some(seen);
             let mut launch = SessionLaunchSpec::shell(&session.name, Some(&pane.current_path));
             match SessionKind::from_terminal_name(&session.name) {
-                Some((SessionKind::ClaudePlane, original))
-                    if prior.is_none()
-                        && !pane.dead
-                        && running(SessionKind::ClaudePlane, &pane.current_command) =>
-                {
+                Some((SessionKind::ClaudePlane, original)) if prior.is_none() => {
+                    if !native_claude::running(
+                        client,
+                        &pane,
+                        SessionKind::ClaudePlane,
+                        Some(original),
+                    )
+                    .await?
+                    {
+                        return Ok(None);
+                    }
                     launch.process = ProcessRestoreSpec::Claude {
                         session_id: original.into(),
                     };

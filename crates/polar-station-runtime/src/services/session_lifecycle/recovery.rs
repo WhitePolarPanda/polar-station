@@ -156,6 +156,7 @@ impl SessionLifecycle {
 #[derive(PartialEq, Eq)]
 pub(super) enum Foreground {
     Running,
+    VerifyClaude,
     IdleShell,
     Exited,
 }
@@ -168,6 +169,9 @@ pub(super) fn foreground(kind: SessionKind, command: &str, dead: bool) -> Result
         || pane_recovery::running(kind, command)
     {
         return Ok(Foreground::Running);
+    }
+    if native_claude::candidate(kind, command) {
+        return Ok(Foreground::VerifyClaude);
     }
     if pane_recovery::shell(command) {
         return Ok(Foreground::IdleShell);

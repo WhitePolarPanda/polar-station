@@ -25,6 +25,7 @@ const Clipboard = struct {
 };
 const Send = *const fn (?*anyopaque, []const u8) ?[]u8;
 const Row = struct {
+    missing: bool = false,
     host: []const u8,
     path: []const u8,
     local: []const u8,
@@ -531,6 +532,7 @@ pub const Pane = struct {
         const index = self.selectedIndex();
         const row = if (index < self.rows.items.len) self.rows.items[index] else null;
         const local = if (row) |item| item.local.len != 0 else false;
+        const readable = if (row) |item| local and !item.missing else false;
         const received = if (row) |item| std.mem.eql(u8, item.kind, "received") else false;
         const file = if (row) |item| std.mem.eql(u8, item.kind, "file") or std.mem.eql(u8, item.kind, "symlink") else false;
         const retry = if (row) |item| item.rejected_intent.len > 0 or std.mem.eql(u8, item.notification, "pending") or std.mem.eql(u8, item.notification, "unknown") else false;
@@ -560,12 +562,12 @@ pub const Pane = struct {
         self.open_button.as(gtk.Widget).setVisible(@intFromBool(quotable and !history and !local_host));
         self.quote_button.as(gtk.Widget).setVisible(@intFromBool(quotable));
         self.upload_quote.as(gtk.Widget).setVisible(@intFromBool(quotable and self.offer_upload));
-        self.open_with.as(gtk.Widget).setVisible(@intFromBool(!busy and local));
+        self.open_with.as(gtk.Widget).setVisible(@intFromBool(!busy and readable));
         self.upload_button.as(gtk.Widget).setTooltipText(if (history) "Upload to Original Folder…" else "Upload…");
         self.upload_button.as(gtk.Widget).setSensitive(@intFromBool(self.request_id == null and (local or (!local_host and self.directory != null))));
         self.save_button.as(gtk.Widget).setVisible(@intFromBool(!busy and !history and file and !local_host));
         self.upload_button.as(gtk.Widget).setVisible(@intFromBool(!busy and !received and (local or !history)));
-        self.reveal_button.as(gtk.Widget).setVisible(@intFromBool(!busy and local));
+        self.reveal_button.as(gtk.Widget).setVisible(@intFromBool(!busy and readable));
         self.remote_button.as(gtk.Widget).setVisible(@intFromBool(!busy and !received and history and row != null));
         self.retry_button.as(gtk.Widget).setVisible(@intFromBool(!busy and retry));
         if (tasks) {
@@ -1043,6 +1045,7 @@ pub const Pane = struct {
             .path = if (received) str(item, "local_path") else str(source, "path"),
             .local = str(item, "local_path"),
             .kind = if (received) "received" else if (upload) "upload" else "file",
+            .missing = received and flag(item, "missing"),
             .id = if (received) str(item, "attachment_id") else if (upload) str(item, "id") else str(cursor, "download_id"),
             .notification = str(item, "notification"),
             .rejected_intent = str(item, "rejected_intent"),
@@ -1062,6 +1065,7 @@ pub const Pane = struct {
     fn addRow(self: *Pane, row: Row, name: []const u8, detail: []const u8, size: Value) !void {
         const a = self.arena.allocator();
         var owned = Row{
+            .missing = row.missing,
             .host_name = try a.dupe(u8,row.host_name),
             .title = try a.dupe(u8,row.title),
             .origin = try a.dupe(u8, row.origin),
@@ -1078,7 +1082,15 @@ pub const Pane = struct {
         const human_size = if (size == .integer) try std.fmt.allocPrint(a, "{d} B", .{size.integer}) else "";
         owned.label = try std.fmt.allocPrintSentinel(a, "{s}\t{s}\t{s}", .{ name, detail, human_size }, 0);
         if (self.history.getActive() != 0) {
-            try self.formatHistory(&owned, if (std.mem.eql(u8, row.kind, "upload")) uploadDetailFromRow(row) else if (std.mem.eql(u8, row.kind, "received")) "Received" else "↓");
+            if (row.missing) {
+                for (self.attached.items, 0..) |file, index| {
+                    if (std.mem.eql(u8, file.id, row.id)) {
+                        self.attached.orderedRemove(index).free(self.allocator);
+                        break;
+                    }
+                }
+            }
+            try self.formatHistory(&owned, if (row.missing) "Missing" else if (std.mem.eql(u8, row.kind, "upload")) uploadDetailFromRow(row) else if (std.mem.eql(u8, row.kind, "received")) "Received" else "↓");
             try self.history_rows.append(a, owned);
             if (!self.matchesHistory(owned)) return;
         }
@@ -1573,7 +1585,7 @@ pub const Pane = struct {
             if (model.isSelected(@intCast(i)) == 0) continue;
             if (first == null) first = @intCast(i);
             selected += 1;
-            if (row.local.len == 0) continue;
+            if (row.missing or row.local.len == 0) continue;
             eligible += 1;
             if (!self.hasFile(row.id)) {
                 const file = Attachment.copy(self.allocator, row) catch continue;
@@ -1888,7 +1900,7 @@ pub const Pane = struct {
     }
     fn openWith(_: *gtk.Button, self: *Pane) callconv(.c) void {
         const index = self.selectedIndex();
-        if (index < self.rows.items.len) self.launchCopy(self.rows.items[index].local, false, true);
+        if (index < self.rows.items.len and !self.rows.items[index].missing) self.launchCopy(self.rows.items[index].local, false, true);
     }
     pub fn setPolicy(self: *Pane, policy: Value) void {
         const reason = str(policy, "file_quote_reason");
@@ -1938,7 +1950,7 @@ pub const Pane = struct {
     }
     fn revealSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
         const index = self.selectedIndex();
-        if (index < self.rows.items.len) self.launch(self.rows.items[index].local, true);
+        if (index < self.rows.items.len and !self.rows.items[index].missing) self.launch(self.rows.items[index].local, true);
     }
     fn remoteSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
         const index = self.selectedIndex();
@@ -1971,6 +1983,7 @@ pub const Pane = struct {
     fn open(self: *Pane, index: usize) void {
         if (index >= self.rows.items.len) return;
         const row = self.rows.items[index];
+        if (row.missing) return;
         if (std.mem.eql(u8, row.kind, "upload")) {
             self.submit(.{ .kind = "upload_status", .id = row.id });
         } else if (row.local.len != 0) self.launch(row.local, false) else if (std.mem.eql(u8, row.kind, "directory")) {

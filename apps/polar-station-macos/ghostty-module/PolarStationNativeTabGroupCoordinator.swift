@@ -28,6 +28,8 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
     private var catalogTabIDs: [String] = []
     private var foldedTabIDs: Set<String> = []
     private var showsFoldedTabs = false
+    private var selectedForDisplay: String?
+    var openTabList: (@MainActor (NSButton) -> Void)?
     private let foldedStrip = NativeFoldedStrip()
     private var tabChromeReconcileScheduled = false
     private var foldDragTabID: String?
@@ -88,16 +90,19 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             return
         }
         var ordinary = order.prefix(ordinaryCount).makeIterator()
+        let visibleIDs = Set(order)
         var folded = order.dropFirst(ordinaryCount).makeIterator()
         let savedOrder = catalogTabIDs.map { id in
-            foldedTabIDs.contains(id) ? (folded.next() ?? id) : (ordinary.next() ?? id)
+            guard visibleIDs.contains(id) else { return id }
+            return foldedTabIDs.contains(id) ? (folded.next() ?? id) : (ordinary.next() ?? id)
         }
         // A projection must not erase a native reorder while its write is pending.
         catalogTabIDs = savedOrder
         expectedTabIDs = order
-        for (index, id) in savedOrder.enumerated() {
+        let numbers = displayNumbers()
+        for id in savedOrder {
             if let controller = controllers[id], let title = controller.titleOverride {
-                updateTabBadge(index + 1, title: title, controller: controller, folded: foldedTabIDs.contains(id))
+                updateTabBadge(numbers[id], title: title, controller: controller, folded: foldedTabIDs.contains(id))
             }
         }
         installFoldedButton()
@@ -254,7 +259,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         self.surfaceForPane = surfaceForPane
         self.toggleTabFocus = toggleTabFocus
         super.init()
-        foldedStrip.setAction(target: self, action: #selector(toggleFoldedGroup))
+        foldedStrip.setAction(target: self, action: #selector(toggleFoldedGroup), list: #selector(showTabList(_:)))
         NotificationCenter.default.addObserver(
             self, selector: #selector(tabAccessoryFrameChanged(_:)),
             name: NSView.frameDidChangeNotification, object: nil
@@ -409,6 +414,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
     func reconcileTabs(
         _ tabs: [PolarStationNativeTab],
         revealsFoldedTabs: Bool,
+        selectedTabID: String,
         retireAbsent: Bool,
         beforeInstalling: (() -> Void)? = nil,
         install: (
@@ -427,8 +433,10 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         if !nativeOrderPending { catalogTabIDs = catalogOrder }
         foldedTabIDs = folded
         showsFoldedTabs = revealsFoldedTabs
-        let ordinary = catalogTabIDs.filter { !folded.contains($0) }
-        let nextExpectedTabIDs = ordinary + (revealsFoldedTabs ? catalogTabIDs.filter { folded.contains($0) } : [])
+        selectedForDisplay = selectedTabID
+        let numbers = displayNumbers()
+        let nextExpectedTabIDs = catalogTabIDs.filter { numbers[$0] != nil }
+            .sorted { (numbers[$0] ?? 0) < (numbers[$1] ?? 0) }
         if let effectiveTabID = selectionIngressState
             .reconcileAvailableTabIDs(Set(nextExpectedTabIDs))
         {
@@ -459,7 +467,6 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         let reusableController = replacingWorkspace
             ? (controllers.values.first(where: { $0.window?.isKeyWindow == true })
                 ?? controllers.values.first(where: { $0.window != nil })) : nil
-        let numbers = displayNumbers()
         var nextControllers: [String: TerminalController] = [:]
         for (index, tab) in tabs.enumerated() {
             let controller: TerminalController
@@ -525,7 +532,8 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
     }
 
     private func displayNumbers() -> [String: Int] {
-        let numbers = nativeTabNumbers(folded: catalogTabIDs.map { foldedTabIDs.contains($0) }, expanded: showsFoldedTabs)
+        let numbers = nativeTabNumbers(folded: catalogTabIDs.map { foldedTabIDs.contains($0) }, expanded: showsFoldedTabs,
+                                       selected: selectedForDisplay.flatMap { catalogTabIDs.firstIndex(of: $0) })
         return Dictionary(uniqueKeysWithValues: zip(catalogTabIDs, numbers).compactMap { id, number in
             number.map { (id, $0) }
         })
@@ -549,7 +557,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             .foregroundColor: NSColor.labelColor,
             .backgroundColor: (folded ? NSColor.systemGreen : .controlAccentColor).withAlphaComponent(0.20),
         ])
-        text.append(NSAttributedString(string: suffix))
+        text.append(NSAttributedString(string: suffix, attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]))
         window.tab.attributedTitle = text
     }
 
@@ -611,12 +619,12 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             self.focusButtons[id].flatMap(self.nativeTabButton(for:))
         }
         var boundary: NativeFoldedStrip.Boundary?
-        if expanded, boundaryIndex > 0, boundaryIndex < expectedTabIDs.count,
+        if boundaryIndex > 0, boundaryIndex < expectedTabIDs.count,
            let left = nativeButton(expectedTabIDs[boundaryIndex - 1]),
            let right = nativeButton(expectedTabIDs[boundaryIndex]) {
             boundary = .init(index: boundaryIndex, left: left, right: right)
         }
-        let foldedButtons = expanded ? expectedTabIDs.filter(foldedTabIDs.contains).compactMap(nativeButton) : []
+        let foldedButtons = expectedTabIDs.filter(foldedTabIDs.contains).compactMap(nativeButton)
         foldedStrip.update(bar: bar, count: foldedTabIDs.count, expanded: expanded,
                            boundary: boundary, foldedButtons: foldedButtons)
     }
@@ -657,6 +665,10 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             ancestor = view.superview
         }
         return nil
+    }
+
+    @objc private func showTabList(_ sender: NSButton) {
+        openTabList?(sender)
     }
 
     @objc private func toggleFoldedGroup() {
@@ -1561,10 +1573,13 @@ private final class NativeFoldedStrip {
     }
 
     private enum Slot {
-        case trailing(NSLayoutConstraint, original: CGFloat)
+        case trailing
         case between(Boundary, NativeFoldedTabGap)
     }
 
+    private let listButton = NSButton()
+    private var trailingGap: (constraint: NSLayoutConstraint, original: CGFloat)?
+    private static let listWidth: CGFloat = 32
     private static let width: CGFloat = 110
     private static let height: CGFloat = 22
     private static let padding: CGFloat = 6
@@ -1584,7 +1599,15 @@ private final class NativeFoldedStrip {
         button.isHidden = true
     }
 
-    func setAction(target: AnyObject, action: Selector) {
+    func setAction(target: AnyObject, action: Selector, list: Selector) {
+        listButton.image = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "Tab List")
+        listButton.title = ""
+        listButton.imagePosition = .imageOnly
+        listButton.isBordered = false
+        listButton.toolTip = "Tab List"
+        listButton.setAccessibilityLabel("Tab List")
+        listButton.target = target
+        listButton.action = list
         button.target = target
         button.action = action
     }
@@ -1633,6 +1656,7 @@ private final class NativeFoldedStrip {
             // is visibly drawn there. Reserve the gap in the bar and mount
             // the real button alongside the bar in the titlebar.
             host.addSubview(button, positioned: .above, relativeTo: bar)
+            host.addSubview(listButton, positioned: .above, relativeTo: bar)
         }
 
         let label = count == 0 ? "Folded" : "Folded \(count)"
@@ -1644,15 +1668,25 @@ private final class NativeFoldedStrip {
         if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
         button.setAccessibilityExpanded(expanded)
 
-        if let boundary, boundary.left.isDescendant(of: track), boundary.right.isDescendant(of: track),
-           reserveBoundary(boundary, in: bar) {
+        let between = boundary.map {
+            $0.left.isDescendant(of: track) && $0.right.isDescendant(of: track) && reserveBoundary($0, in: bar)
+        } ?? false
+        if !between, case .between = slot { clearSlot() }
+        let reserved = reserveTrailing(in: bar, track: track, plus: plus, includeFolded: !between)
+        let plusFrame = plus.convert(plus.bounds, to: bar)
+        let listFrame = NSRect(x: plusFrame.minX - Self.listWidth, y: plusFrame.midY - 12,
+                               width: Self.listWidth, height: 24)
+        let hosted = bar.convert(listFrame, to: host)
+        if listButton.frame != hosted { listButton.frame = hosted }
+        listButton.isHidden = !reserved || !bar.bounds.contains(listFrame)
+        if let boundary, between {
             let left = boundary.left.convert(boundary.left.bounds, to: bar)
             let right = boundary.right.convert(boundary.right.bounds, to: bar)
             let trackFrame = track.convert(track.bounds, to: bar)
             place(nextTo: right, after: max(left.maxX, trackFrame.minX - 2), before: trackFrame.maxX, in: bar, host: host)
-        } else if reserveTrailing(in: bar, track: track, plus: plus) {
-            let right = plus.convert(plus.bounds, to: bar)
-            place(nextTo: right, after: track.convert(track.bounds, to: bar).maxX, before: right.minX, in: bar, host: host)
+        } else if reserved {
+            slot = .trailing
+            place(nextTo: listFrame, after: track.convert(track.bounds, to: bar).maxX, before: listFrame.minX, in: bar, host: host)
         } else {
             button.isHidden = true
         }
@@ -1673,7 +1707,7 @@ private final class NativeFoldedStrip {
         return true
     }
 
-    private func reserveTrailing(in bar: NSView, track: NSView, plus: NSView) -> Bool {
+    private func reserveTrailing(in bar: NSView, track: NSView, plus: NSView, includeFolded: Bool) -> Bool {
         guard let spacing = bar.constraints.first(where: { constraint in
             guard constraint.isActive, constraint.relation == .equal, constraint.multiplier == 1 else { return false }
             let joinsPlusToTrack = constraint.firstItem === plus && constraint.secondItem === track
@@ -1684,13 +1718,17 @@ private final class NativeFoldedStrip {
                 && [.leading, .left].contains(constraint.secondAttribute)
             return joinsPlusToTrack || joinsTrackToPlus
         }) else {
-            clearSlot()
             return false
         }
-        if case let .trailing(current, _) = slot, current === spacing { return true }
-        clearSlot()
-        slot = .trailing(spacing, original: spacing.constant)
-        spacing.constant += spacing.firstItem === plus ? Self.reservation : -Self.reservation
+        if trailingGap?.constraint !== spacing {
+            if let gap = trailingGap { gap.constraint.constant = gap.original }
+            trailingGap = (spacing, spacing.constant)
+        }
+        guard let gap = trailingGap else { return false }
+        let width = Self.listWidth + (includeFolded ? Self.reservation : 0)
+        let desired = gap.original + (spacing.firstItem === plus ? width : -width)
+        guard spacing.constant != desired else { return true }
+        spacing.constant = desired
         bar.needsLayout = true
         bar.layoutSubtreeIfNeeded()
         return true
@@ -1727,7 +1765,7 @@ private final class NativeFoldedStrip {
     private func clearSlot() {
         button.isHidden = true
         switch slot {
-        case let .trailing(spacing, original): spacing.constant = original
+        case .trailing: break
         case let .between(_, gap): gap.remove()
         case nil: break
         }
@@ -1736,6 +1774,9 @@ private final class NativeFoldedStrip {
 
     func unmount() {
         clearSlot()
+        if let gap = trailingGap { gap.constraint.constant = gap.original }
+        trailingGap = nil
+        listButton.removeFromSuperview()
         button.removeFromSuperview()
         showMarks(on: [])
         bar = nil

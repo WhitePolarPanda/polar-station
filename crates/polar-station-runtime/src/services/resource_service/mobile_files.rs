@@ -4,7 +4,7 @@ use super::{file_download, ResourceService};
 use polar_station_protocol::{
     mobile_file_wire::*, mobile_wire::MobileAuthorizationV1, ExecutionTarget,
 };
-use polar_station_store_sqlite::{ActiveMobileGrant, FileReceivedRecord, SqliteFileDownloads};
+use polar_station_store_sqlite::{ActiveMobileGrant, FileReceivedRecord};
 use sha2::Digest;
 use std::{
     io,
@@ -12,45 +12,17 @@ use std::{
 };
 use tokio::{
     fs::File,
-    io::{AsyncSeekExt, AsyncWriteExt},
+    io::AsyncSeekExt,
 };
 
 pub struct PreparedFile {
     pub ready: MobileFileReadyV1,
     pub file: File,
+    pub digest: sha2::Sha256,
     pub incoming: Option<Incoming>,
 }
 
-pub struct Incoming {
-    staged: tempfile::NamedTempFile,
-    destination: PathBuf,
-    history: SqliteFileDownloads,
-    record: FileReceivedRecord,
-}
-
-impl Incoming {
-    /// A successful SFTP CLOSE acknowledges publication and durable History.
-    pub async fn commit(mut self, mut file: File) -> io::Result<()> {
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::task::spawn_blocking(move || {
-            let path = file_download::publish(self.staged, self.destination, true, |_| Ok(()))?;
-            self.record.local_path = path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| io::ErrorKind::InvalidData)?;
-            self.record.created_unix_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_millis() as i64;
-            self.history
-                .record_received(self.record)
-                .map_err(io::Error::other)
-        })
-        .await?
-    }
-}
+pub use super::mobile_incoming::Incoming;
 
 impl ResourceService {
     pub async fn prepare_mobile_file(
@@ -67,6 +39,7 @@ impl ResourceService {
             MobileFileRequestV1::Receive {
                 name,
                 platform,
+                resume,
                 version,
             } => {
                 if !auth.write.contains(&ExecutionTarget::local()) {
@@ -92,32 +65,14 @@ impl ResourceService {
                         .map_err(|_| io::ErrorKind::InvalidInput)?,
                     sha256: version.sha256,
                 };
-                tokio::task::spawn_blocking(move || {
-                    let destination =
-                        file_download::default_destination(&downloads.database, Path::new(&name))?;
-                    let staged = tempfile::Builder::new()
-                        .suffix(".part")
-                        .tempfile_in(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-                    Ok(PreparedFile {
-                        file: File::from_std(staged.reopen()?),
-                        ready: MobileFileReadyV1 {
-                            id: record.receipt_id.clone(),
-                            name,
-                            version,
-                            unchanged: false,
-                            preview_token: None,
-                        },
-                        incoming: Some(Incoming {
-                            staged,
-                            destination,
-                            history: downloads.history,
-                            record,
-                        }),
-                    })
-                })
-                .await?
+                self.receive_mobile(grant, record, name, version, resume)
+                    .await
             }
-            MobileFileRequestV1::Open { source, cached } => {
+            MobileFileRequestV1::Open {
+                source,
+                cached,
+                partial,
+            } => {
                 #[cfg(feature = "codex-control")]
                 let prepared = source.clone();
                 let (id, path) = match source {
@@ -177,14 +132,33 @@ impl ResourceService {
                     .into();
                 file.rewind().await?;
                 let version = MobileFileVersionV1 { size, sha256 };
+                let mut digest = sha2::Sha256::new();
+                let mut prefix = None;
+                if let Some(candidate) = partial.filter(|part| {
+                    let hash: sha2::digest::Output<sha2::Sha256> = version.sha256.into();
+                    cached != Some(version)
+                        && part.version_sha256 == format!("{hash:x}")
+                        && (1..=size).contains(&part.bytes.size)
+                }) {
+                    let measured =
+                        file_download::hash_prefix(&mut file, candidate.bytes.size).await?;
+                    if <[u8; 32]>::from(measured.clone().finalize()) == candidate.bytes.sha256 {
+                        digest = measured;
+                        prefix = Some(candidate.bytes);
+                    } else {
+                        file.rewind().await?;
+                    }
+                }
                 Ok(PreparedFile {
                     file,
+                    digest,
                     incoming: None,
                     ready: MobileFileReadyV1 {
                         id,
                         name,
                         version,
                         unchanged: cached == Some(version),
+                        prefix,
                         #[cfg(feature = "codex-control")]
                         preview_token: downloads.previews.lock().await.issue(grant, &prepared),
                         #[cfg(not(feature = "codex-control"))]
@@ -336,12 +310,94 @@ impl ResourceService {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let allowed = |id: &str| auth.read.iter().any(|target| target.as_str() == id);
+        use polar_station_resources::FileAction;
+        let writable = |id: &str| auth.write.iter().any(|t| t.as_str() == id);
+        let permitted = |id: &str, action: FileAction| {
+            allowed(id)
+                && action != FileAction::Trash
+                && (writable(id)
+                    || matches!(
+                        action,
+                        FileAction::Copy | FileAction::CalculateSize | FileAction::Properties
+                    ))
+        };
         match request {
+            MobileFileBrowserV1::Manage { command } => {
+                if !permitted(&command.location.target_id, command.action) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                command
+                    .validate()
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
+                self.manage_files(*command).await.map_err(io::Error::other)
+            }
+            MobileFileBrowserV1::Transfers
+            | MobileFileBrowserV1::Pause { .. }
+            | MobileFileBrowserV1::Cancel { .. }
+            | MobileFileBrowserV1::Continue { .. }
+            | MobileFileBrowserV1::Check { .. } => {
+                use super::file_transfer::Stop;
+                use MobileFileBrowserV1 as Action;
+                let local = allowed("local") && writable("local");
+                let jobs = self.jobs().map_err(io::Error::other)?;
+                // Never expose desktop upload targets or another device's
+                // partial receipt. A remote download requires read access.
+                let jobs = jobs
+                    .iter()
+                    .filter(|j| {
+                        local
+                            && (j.mobile.as_ref().is_some_and(|m| m.belongs(grant))
+                                || (j.download.is_some() && allowed(&j.row.target_id)))
+                    })
+                    .map(|j| (&j.row.id, j))
+                    .collect::<std::collections::HashMap<_, _>>();
+                let FileBrowserResultV1::Transfers { mut rows } =
+                    self.transfer_rows().map_err(io::Error::other)?
+                else {
+                    unreachable!()
+                };
+                rows.retain_mut(|row| {
+                    if let Some(job) = jobs.get(&row.row.id) {
+                        if job.mobile.is_some() {
+                            row.resume = row.row.phase.can_resume();
+                        }
+                        return true;
+                    }
+                    row.row.id.starts_with("fm-")
+                        && allowed(&row.row.target_id)
+                        && writable(&row.row.target_id)
+                });
+                let id = match &request {
+                    Action::Pause { id }
+                    | Action::Cancel { id }
+                    | Action::Continue { id }
+                    | Action::Check { id } => id,
+                    _ => return Ok(FileBrowserResultV1::Transfers { rows }),
+                };
+                let row = rows
+                    .iter()
+                    .find(|r| r.row.id == *id)
+                    .ok_or(io::ErrorKind::PermissionDenied)?;
+                match request {
+                    Action::Pause { id } if row.pause => self.stop_transfer(id, Stop::Pause).await,
+                    Action::Cancel { id } if row.cancel || row.dismiss => {
+                        self.stop_transfer(id, Stop::Cancel).await
+                    }
+                    Action::Continue { id } if !row.row.upload && row.resume => {
+                        self.continue_transfer(id, false, false, None).await
+                    }
+                    Action::Check { id } if row.check => {
+                        self.continue_transfer(id, false, true, None).await
+                    }
+                    _ => return Err(io::ErrorKind::InvalidInput.into()),
+                }
+                .map_err(io::Error::other)
+            }
             MobileFileBrowserV1::Targets => {
                 let mut hosts = self.file_browser_hosts();
                 hosts.retain(|host| allowed(&host.id));
                 for host in &mut hosts {
-                    host.actions.clear();
+                    host.actions.retain(|action| permitted(&host.id, *action));
                 }
                 let recent = if allowed("local") {
                     std::env::var("HOME").ok().map(|path| RemoteFileLocation {
@@ -354,7 +410,7 @@ impl ResourceService {
                 Ok(FileBrowserResultV1::Hosts {
                     hosts,
                     recent,
-                    orders: Vec::new(),
+                    orders: polar_station_resources::DirectoryOrder::choices(),
                 })
             }
             MobileFileBrowserV1::List { browse } => {

@@ -20,6 +20,7 @@ use std::{
 };
 
 mod conversation;
+pub(super) mod previews;
 
 enum ReaderTable { Notice, Conversation }
 
@@ -56,11 +57,21 @@ pub struct CatalogQuery {
     pub sort: SessionListSort,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftAttachment {
+    pub name: String,
+    pub source: polar_station_protocol::mobile_file_wire::MobileFileSourceV1,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SavedDraft {
     pub text: String,
     pub pending: Option<String>,
+    pub attachment_offer: Option<uuid::Uuid>,
+    pub attachments: Vec<DraftAttachment>,
+    pub pending_files: Vec<polar_station_protocol::mobile_file_wire::HistoryUpload>,
 }
 
 impl MobileCache {
@@ -83,6 +94,14 @@ impl MobileCache {
                  host TEXT NOT NULL, locator TEXT NOT NULL,
                  value TEXT NOT NULL, read_at INTEGER NOT NULL,
                  PRIMARY KEY(host, locator)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS file_preview (
+                 host TEXT NOT NULL, id TEXT NOT NULL, entry TEXT NOT NULL, saved INTEGER NOT NULL,
+                 PRIMARY KEY(host,id)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS station_rendezvous (
+                host TEXT PRIMARY KEY, offer TEXT NOT NULL, revision INTEGER NOT NULL,
+                expires INTEGER NOT NULL, authority TEXT NOT NULL
              ) STRICT;
              CREATE TABLE IF NOT EXISTS feed_owner (host TEXT PRIMARY KEY, offer TEXT NOT NULL, revision INTEGER) STRICT;
              CREATE TABLE IF NOT EXISTS sync_cursor (
@@ -543,7 +562,19 @@ impl MobileCache {
             "Station draft exceeds 16 KiB"
         );
         let key = serde_json::to_string(locator)?;
-        if draft.pending.is_none() && draft.text.is_empty() {
+        ensure!(
+            draft.attachments.is_empty() == draft.attachment_offer.is_none(),
+            "Attachment draft requires its original pairing"
+        );
+        ensure!(
+            draft.pending_files.is_empty()
+                || (!draft.attachments.is_empty()
+                    && draft.pending_files.len() == draft.attachments.len()
+                    && draft.pending.as_deref()
+                        == draft.pending_files.last().map(|item| item.id.as_str())),
+            "Invalid attachment receipt"
+        );
+        if draft.pending.is_none() && draft.text.is_empty() && draft.attachments.is_empty() {
             self.durable
                 .execute("DELETE FROM input_snapshot WHERE locator=?1", [key])?;
             return Ok(());
@@ -570,7 +601,7 @@ impl MobileCache {
 
     pub(super) fn remember_upload(&self, host: &str, offer: uuid::Uuid, receipt: &str, name: &str) -> Result<()> {
         self.durable.execute(
-            "INSERT INTO pending_upload (host,offer,receipt,name) VALUES (?1,?2,?3,?4)",
+            "INSERT INTO pending_upload (host,offer,receipt,name) VALUES (?1,?2,?3,?4) ON CONFLICT(host,offer,receipt) DO NOTHING",
             params![host, offer.to_string(), receipt, name],
         )?;
         Ok(())
@@ -596,8 +627,13 @@ impl MobileCache {
 
     pub fn purge_host(&mut self, host: &str) -> Result<()> {
         self.durable.execute("DELETE FROM pending_upload WHERE host=?1", [host])?;
+        self.purge_projections(host)
+    }
+
+    fn purge_projections(&mut self,host:&str)->Result<()> {
         self.terminal.purge(host)?;
         let transaction = self.cache.transaction()?;
+        transaction.execute("DELETE FROM file_preview WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM session_summary WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM inbox_notice WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM screen_snapshot WHERE host=?1", [host])?;
@@ -606,6 +642,7 @@ impl MobileCache {
         transaction.execute("DELETE FROM notice_content WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM browse_page WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM sync_cursor WHERE host=?1", [host])?;
+        transaction.execute("DELETE FROM station_rendezvous WHERE host=?1", [host])?;
         transaction.execute("DELETE FROM feed_owner WHERE host=?1", [host])?;
         transaction.commit()?;
         Ok(())
@@ -824,6 +861,35 @@ fn now_ms() -> i64 {
 
 impl MobileCache {
     /// Keep drafts and receipts independent of disposable list projections.
+    pub(super) fn verify_owner(&self, host: &str, offer: &str, revision: u64) -> Result<()> {
+        let current: bool = self.cache.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feed_owner WHERE host=?1 AND offer=?2 AND revision=?3)",
+            params![host, offer, i64::try_from(revision)?], |row| row.get(0))?;
+        ensure!(current, "cursor_expired: Stale grant revision");
+        Ok(())
+    }
+
+    #[cfg(feature = "tunnel-rtc")]
+    pub(super) fn remember_worker(&mut self, host:&str, offer:&str, revision:u64, expires:i64, authority:Option<&str>) -> Result<()> {
+        let tx = self.cache.transaction()?;
+        tx.execute("DELETE FROM station_rendezvous WHERE host=?1", [host])?;
+        if let Some(value) = authority.filter(|s| s.len() <= 253) {
+            tx.execute("INSERT INTO station_rendezvous (host,offer,revision,expires,authority)
+                        SELECT host,offer,revision,?4,?5 FROM feed_owner WHERE host=?1 AND offer=?2 AND revision=?3",
+                params![host, offer, i64::try_from(revision)?, expires, value])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "tunnel-rtc")]
+    pub(super) fn worker(&self, host:&str, offer:&str) -> Result<Option<String>> {
+        Ok(self.cache.query_row(
+            "SELECT authority FROM station_rendezvous JOIN feed_owner USING(host,offer,revision)
+             WHERE host=?1 AND offer=?2 AND expires>?3",
+            params![host,offer,now_ms()], |r| r.get(0)).optional()?)
+    }
+
     pub(super) fn bind_feeds(&mut self, host:&str, offer:&str, revision:Option<u64>) -> Result<()> {
         let revision = revision.map(i64::try_from).transpose()?;
         let saved:Option<(String,Option<i64>)> = self.cache.query_row(
@@ -832,17 +898,22 @@ impl MobileCache {
         if let Some((id,rev))=&saved {
             if id==offer && (revision.is_none() || revision==*rev) { return Ok(()); }
         }
-        let tx=self.cache.transaction()?;
-        if saved.is_none_or(|(id,rev)|id!=offer || rev.is_some()) {
-            tx.execute("DELETE FROM session_summary WHERE host=?1",[host])?;
-            tx.execute("DELETE FROM sync_cursor WHERE host=?1",[host])?;
-            tx.execute("DELETE FROM inbox_notice WHERE host=?1",[host])?;
-            tx.execute("DELETE FROM browse_page WHERE host=?1",[host])?;
+        if let Some((id,Some(previous)))=&saved {
+            ensure!(id!=offer || revision.is_none_or(|next| next>=*previous),
+                "cursor_expired: Stale grant revision");
         }
+        if saved.is_none_or(|(id,rev)|id!=offer || rev.is_some()) {
+            self.purge_projections(host)?;
+        }
+        let tx=self.cache.transaction()?;
         tx.execute("INSERT OR REPLACE INTO feed_owner VALUES (?1,?2,?3)",params![host,offer,revision])?;
         tx.commit()?;
         Ok(())
     }
 }
+
+
+
+
 
 

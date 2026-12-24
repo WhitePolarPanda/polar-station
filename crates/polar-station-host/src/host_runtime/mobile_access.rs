@@ -61,13 +61,22 @@ mod snapshots;
 mod mobile_feeds;
 
 
+#[cfg(feature = "tunnel-rtc")]
+pub(super) mod managed;
+#[cfg(feature = "tunnel-rtc")]
+mod rendezvous;
 #[cfg(unix)]
 mod files;
 #[cfg(all(unix, feature = "codex-control"))]
 mod reference;
 use zeroize::Zeroizing;
 
-type MobileSocket = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+#[cfg(feature = "tunnel-io")]
+type MobileIo = polar_tunnel::BoxIo;
+#[cfg(not(feature = "tunnel-io"))]
+type MobileIo = TcpStream;
+
+type MobileSocket = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<MobileIo>>;
 
 const OFFER_DURATION: Duration = Duration::from_secs(180);
 const HANDSHAKE_DURATION: Duration = Duration::from_secs(10);
@@ -243,6 +252,8 @@ struct NoticeCacheEntry {
 }
 
 pub(super) struct MobileAccess {
+    #[cfg(feature = "tunnel-rtc")]
+    rendezvous: OnceLock<polar_station_client::pairing_frames::rendezvous::Endpoint>,
     keyboards: tokio::sync::OnceCell<Arc<super::mobile_keyboards::Keyboards>>,
     bind_ip: IpAddr,
     port: u16,
@@ -258,6 +269,7 @@ pub(super) struct MobileAccess {
     history: Mutex<CatalogHistory>,
     live_files: Mutex<Vec<Weak<LiveFileBinding>>>,
     resumable_history: Mutex<VecDeque<ResumableHistory>>,
+    
     
     inbox_history: Mutex<VecDeque<NoticeCacheEntry>>,
     inbox_waiters: tokio::sync::Semaphore,
@@ -275,7 +287,10 @@ impl MobileAccess {
     ) -> Result<(Arc<Self>, TcpListener)> {
         let host_id = host.host_id.clone();
         let identity = tokio::task::spawn_blocking(move || load_identity(&host_id)).await??;
-        Self::open_with_identity(bind_ip, database, host, identity).await
+        let (access,listener)=Self::open_with_identity(bind_ip, database, host, identity).await?;
+        #[cfg(feature = "tunnel-rtc")]
+        rendezvous::configure(&access).await;
+        Ok((access,listener))
     }
 
     async fn open_with_identity(
@@ -326,6 +341,8 @@ impl MobileAccess {
         OsRng.fill_bytes(cursor_key.as_mut());
         Ok((
             Arc::new(Self {
+                #[cfg(feature = "tunnel-rtc")]
+                rendezvous: OnceLock::new(),
                 keyboards: Default::default(),
                 bind_ip,
                 port,
@@ -341,6 +358,7 @@ impl MobileAccess {
                 history: Mutex::default(),
                 live_files: Mutex::default(),
                 resumable_history: Mutex::default(),
+                
                 
                 inbox_history: Mutex::default(),
                 inbox_waiters: tokio::sync::Semaphore::new(16),
@@ -367,6 +385,10 @@ impl MobileAccess {
 
     pub(super) async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
         let mut connections = tokio::task::JoinSet::new();
+        #[cfg(feature = "tunnel-rtc")]
+        if self.rendezvous.get().is_some() {
+            connections.spawn(rendezvous::run(self.clone(), None));
+        }
         loop {
             tokio::select! {
                 Some(_) = connections.join_next() => {}
@@ -385,6 +407,12 @@ impl MobileAccess {
 
     async fn connection(&self, stream: TcpStream) -> Result<()> {
         stream.set_nodelay(true)?;
+        #[cfg(feature = "tunnel-io")]
+        let stream: MobileIo = Box::new(stream);
+        self.serve_over(stream, None).await
+    }
+
+    async fn serve_over(&self, stream: MobileIo, expected: Option<ActiveMobileGrant>) -> Result<()> {
         let stream = timeout(HANDSHAKE_DURATION, self.tls.accept(stream)).await??;
         let peer = stream
             .get_ref()
@@ -393,6 +421,10 @@ impl MobileAccess {
             .and_then(|chain| chain.first())
             .context("missing Station mobile client certificate")?;
         let certificate = fingerprint(peer.as_ref());
+        if let Some(binding) = &expected {
+            ensure!(self.mobile_grant(&certificate).await.as_ref().ok() == Some(binding),
+                "Station channel does not match the paired device");
+        }
         let config = WebSocketConfig {
             max_message_size: Some(MOBILE_MAX_MESSAGE_BYTES),
             max_frame_size: Some(MOBILE_MAX_MESSAGE_BYTES),
@@ -404,7 +436,7 @@ impl MobileAccess {
         )
         .await??;
         let mut detail = None;
-        let result = self.mobile_messages(ws, &certificate, &mut detail).await;
+        let result = self.mobile_messages(ws, &certificate, &mut detail, expected.as_ref()).await;
         if let Some(detail) = detail {
             self.remember_history(&certificate, &detail, Some(Instant::now() + Duration::from_secs(120))).await;
         }
@@ -463,7 +495,10 @@ impl MobileAccess {
         mut ws: MobileSocket,
         certificate: &str,
         detail: &mut Option<DetailHistory>,
+        expected: Option<&ActiveMobileGrant>,
     ) -> Result<()> {
+        let mut awaiting_activation = expected.is_some();
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_DURATION;
         let mut pending = VecDeque::new();
         #[cfg(unix)]
         let mut file_eligible = false;
@@ -477,6 +512,9 @@ impl MobileAccess {
         let mut revocations = self.revocations.subscribe();
         loop {
             let frame = tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if awaiting_activation => {
+                    anyhow::bail!("Station channel activation timed out");
+                }
                 ready = mobile_feeds::Subscription::ready(&mut feeds) => {
                     ready?;
                     if let Some(frame) = feeds.as_mut().expect("active subscription").frame(self, certificate).await? {
@@ -558,6 +596,7 @@ impl MobileAccess {
             };
             let json = match frame {
                 Message::Binary(frame) => {
+                    ensure!(!awaiting_activation, "Station channel requires activation");
                     #[cfg(unix)]
                     { file_eligible = false; }
                     if matches!(frame.first(), Some(&terminal_wire::DETAIL | &terminal_wire::DETAIL_AUTO | &terminal_wire::DETAIL_CLOSE)) {
@@ -598,6 +637,17 @@ impl MobileAccess {
                     && !request.request_id.is_empty(),
                 "invalid Station mobile request"
             );
+            if let Some(grant) = expected {
+                if awaiting_activation {
+                    ensure!(request.method == MOBILE_ACTIVATE_METHOD, "Station channel requires activation");
+                    let activation: MobileActivationV1 = serde_json::from_value(request.params.clone())?;
+                    ensure!(activation.offer_id.to_string() == grant.grant_id
+                        && self.mobile_grant(certificate).await.as_ref().ok() == Some(grant),
+                        "Station channel pairing changed");
+                } else {
+                    ensure!(request.method != MOBILE_ACTIVATE_METHOD, "Station channel already activated");
+                }
+            }
             #[cfg(unix)]
             if request.method == polar_station_protocol::mobile_file_wire::MOBILE_FILE_METHOD {
                 ensure!(file_eligible && pending.is_empty() && terminal.is_none() && detail.is_none()
@@ -607,6 +657,7 @@ impl MobileAccess {
             }
             let response = match request.method.as_str() {
                 #[cfg(unix)]
+                polar_station_protocol::mobile_file_wire::MOBILE_FILE_ATTACHMENTS_METHOD |
                 polar_station_protocol::mobile_file_wire::MOBILE_FILE_LIVE_METHOD |
                 polar_station_protocol::mobile_file_wire::MOBILE_FILE_REFERENCE_METHOD |
                 polar_station_protocol::mobile_file_wire::MOBILE_FILE_HISTORY_METHOD |
@@ -660,6 +711,10 @@ impl MobileAccess {
                 }
                 _ => self.dispatch(certificate, &request).await,
             };
+            if awaiting_activation {
+                ensure!(response.is_ok(), "Station channel activation rejected");
+                awaiting_activation = false;
+            }
             #[cfg(unix)]
             { file_eligible = request.method == MOBILE_ACTIVATE_METHOD && response.is_ok(); }
             let reply = match response {
@@ -1084,13 +1139,19 @@ impl MobileAccess {
                     .status
                     .send_replace(MobileOwnerStatusV1::Activated { offer_id: id });
             }
-            return Ok(MobileReply::Json(
-                json!({
-                    "grant_id": grant.grant_id,
-                    "grant_revision": grant.revision,
-                    "addresses": pairing_addresses(self.bind_ip, self.port),
-                }),
-            ));
+            let activated = json!({
+                "grant_id": grant.grant_id,
+                "grant_revision": grant.revision,
+                "expires_at_ms": grant.expires_at_ms,
+                "addresses": pairing_addresses(self.bind_ip, self.port),
+            });
+            #[cfg(feature = "tunnel-rtc")]
+            if let Some(endpoint) = self.rendezvous.get() {
+                let mut reply = activated;
+                reply["rendezvous"] = json!(endpoint.authority());
+                return Ok(MobileReply::Json(reply));
+            }
+            return Ok(MobileReply::Json(activated));
         }
         let grant = self.mobile_grant(certificate).await?;
         let permission: MobileAuthorizationV1 =
@@ -1643,7 +1704,7 @@ impl MobileAccess {
         let target = state.targets.get(id).ok_or_else(changed_session)?;
         let revision = target.configuration_revision();
         let selected = state.session_lifecycle.published_session(id, revision, &key.tmux_session_id).await;
-        let Some(published) = selected else {
+        let Some(mut published) = selected else {
             if locator.observed.is_none() {
                 if let Some(record) = state.session_lifecycle.record_for(id, &key.tmux_session_id).await {
                     if record.status == polar_station_workspace::SessionRecoveryStatus::Ended {
@@ -1662,6 +1723,12 @@ impl MobileAccess {
                 || observed.session_created != binding.created_unix_seconds { return Err(changed_session()); }
         } else if published.fact.recovery_status.is_none() {
             return Err(changed_session());
+        }
+        state.session_lifecycle.confirm_publication(
+            id, revision, &state.ssh_connections, std::slice::from_mut(&mut published),
+        ).await;
+        if !published.available || state.targets.get(id).is_none_or(|t| t.configuration_revision() != revision) {
+            return Err(ProtocolError::new("target_offline", "Original target is unavailable", true));
         }
         Ok((published, revision, epoch.to_owned()))
     }
@@ -1722,7 +1789,13 @@ impl MobileAccess {
         for descriptor in state.session_targets(Some(allowed)) {
             let Some(target) = state.targets.get(descriptor.id.as_str()) else { continue };
             let target_revision = target.configuration_revision();
-            let published = state.session_lifecycle.published_sessions(descriptor.id.as_str(), target_revision).await;
+            let mut published = state.session_lifecycle.published_sessions(descriptor.id.as_str(), target_revision).await;
+            state.session_lifecycle.confirm_publication(
+                descriptor.id.as_str(), target_revision, &state.ssh_connections, &mut published,
+            ).await;
+            if state.targets.get(descriptor.id.as_str()).is_none_or(|t| t.configuration_revision() != target_revision) {
+                continue;
+            }
             rows.extend(published.into_iter().filter_map(|published| {
                 let entry = published_entry(&published, &agents).ok()?;
                 let (locator, observed) = published_locator(&self.node_id, &feed.epoch, &descriptor.id, target_revision, &published);

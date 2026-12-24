@@ -361,6 +361,52 @@ impl SessionLifecycle {
         Ok(row)
     }
 
+    fn current_observation<'a>(
+        &self,
+        target: &str,
+        revision: u64,
+        transport: Option<&SshTransportGenerationV1>,
+        observation: Option<&'a super::ObservedTarget>,
+    ) -> Result<&'a super::ObservedTarget, InputResolution> {
+        if self
+            .refreshes
+            .lock()
+            .expect("Session refresh lock")
+            .contains_key(target)
+        {
+            return Err(InputResolution::Pending);
+        }
+        let published = observation.ok_or(InputResolution::Pending)?;
+        if !published.available {
+            return Err(InputResolution::Gone);
+        }
+        if published.target_revision != Some(revision) || published.transport.as_ref() != transport
+        {
+            return Err(InputResolution::Pending);
+        }
+        Ok(published)
+    }
+
+    /// Compact projections retain offline facts but cannot make an old
+    /// observation actionable. Read the generation once for the entire target.
+    pub async fn confirm_publication(
+        &self,
+        target: &str,
+        revision: u64,
+        ssh: &crate::ssh_connection_manager::SshConnectionManager,
+        rows: &mut [super::PublishedSession],
+    ) {
+        let generation = ssh.transport_generation(target).await;
+        let current = {
+            let observations = self.observations.lock().await;
+            self.current_observation(target, revision, generation.as_ref(), observations.get(target))
+                .is_ok()
+        } && generation == ssh.transport_generation(target).await;
+        for row in rows {
+            row.available &= current && row.transport == generation && row.binding.is_some();
+        }
+    }
+
     async fn catalog_rows(
         &self,
         target: &ExecutionTarget,
@@ -373,22 +419,9 @@ impl SessionLifecycle {
         let target = target.as_str();
         let records = self.state.lock().await;
         let observations = self.observations.lock().await;
-        if self
-            .refreshes
-            .lock()
-            .expect("Session refresh lock")
-            .contains_key(target)
-        {
-            return Err(InputResolution::Pending);
-        }
-        let published = observations.get(target).ok_or(InputResolution::Pending)?;
-        if !published.available {
-            return Err(InputResolution::Gone);
-        }
-        if published.target_revision != Some(revision) || published.transport.as_ref() != transport
-        {
-            return Err(InputResolution::Pending);
-        }
+        let published = self.current_observation(
+            target, revision, transport, observations.get(target),
+        )?;
         let snapshot = &published.snapshot;
         let sessions = match selection {
             None => snapshot.sessions.as_slice(),

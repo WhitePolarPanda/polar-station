@@ -55,6 +55,19 @@ struct Tunnel {
     chunk: usize,
     low: usize,
 }
+// The peer can still own the detached DataChannel after this reader is
+// gone. Reset this stream so its remote role can be leased again, without
+// closing the SCTP association shared by other roles.
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let channel = self.inner.clone_inner();
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
 impl AsyncRead for Tunnel {
     fn poll_read(
         mut self: Pin<&mut Self>,

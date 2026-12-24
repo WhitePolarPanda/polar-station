@@ -422,7 +422,7 @@ pub const Manager = struct {
         var child = cards.as(gtk.Widget).getFirstChild();
         var position: c_int = 0;
         for (map.tabs, 0..) |tab, index| {
-            if (tab.folded and !map.folded_tabs_expanded) continue;
+            if (tab.folded and !map.folded_tabs_expanded and !tab.selected) continue;
             defer position += 1;
             const existing = child;
             if (existing) |widget| child = widget.getNextSibling();

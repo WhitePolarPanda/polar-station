@@ -201,8 +201,15 @@ enum RpcReply {
     Catalog(MobileCatalogResultV1),
 }
 
+#[cfg(feature = "tunnel-io")]
+type MobileIo = polar_tunnel::BoxIo;
+#[cfg(not(feature = "tunnel-io"))]
+type MobileIo = TcpStream;
+
 pub struct MobileConnection {
-    wire: WebSocketStream<TlsStream<TcpStream>>,
+    #[cfg(feature = "tunnel-io")]
+    _session: Option<runtime::managed::Session>,
+    wire: WebSocketStream<TlsStream<MobileIo>>,
     terminal: Option<TerminalReadState>,
     detail: Option<MobileSessionLocatorV1>,
     history_token: Option<Uuid>,
@@ -343,6 +350,24 @@ impl MobileConnection {
         stage: &mut &'static str,
         previous: Option<&routes::DialTimings>,
     ) -> Result<(Self, routes::DialTimings)> {
+        Self::handshake(profile, address, stage, previous, None).await
+    }
+
+    /// Perform the same device TLS and Station upgrade on a supplied stream.
+    /// Activation remains a separate step for the owner of this candidate.
+    #[cfg(feature = "tunnel-io")]
+    pub async fn connect_over(profile: &MobileProfile, stream: polar_tunnel::BoxIo) -> Result<Self> {
+        let mut stage = "TLS configuration";
+        Ok(Self::handshake(profile, profile.address, &mut stage, None, Some(stream)).await?.0)
+    }
+
+    async fn handshake(
+        profile: &MobileProfile,
+        address: SocketAddr,
+        stage: &mut &'static str,
+        previous: Option<&routes::DialTimings>,
+        supplied: Option<MobileIo>,
+    ) -> Result<(Self, routes::DialTimings)> {
         timeout(routes::AUTHENTICATION_BUDGET, async {
             let mut timings = routes::DialTimings::default();
             let mut roots = rustls::RootCertStore::empty();
@@ -357,11 +382,18 @@ impl MobileConnection {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![leaf], key.into())?;
-            *stage = "TCP connection";
-            let started = Instant::now();
-            let stream = routes::exchange(stage, previous, &timings, TcpStream::connect(address)).await?;
-            stream.set_nodelay(true)?;
-            timings.tcp_ms = started.elapsed().as_millis();
+            let stream = if let Some(stream) = supplied {
+                stream
+            } else {
+                *stage = "TCP connection";
+                let started = Instant::now();
+                let stream = routes::exchange(stage, previous, &timings, TcpStream::connect(address)).await?;
+                stream.set_nodelay(true)?;
+                timings.tcp_ms = started.elapsed().as_millis();
+                #[cfg(feature = "tunnel-io")]
+                let stream: MobileIo = Box::new(stream);
+                stream
+            };
             *stage = "TLS handshake";
             let server = ServerName::try_from(profile.host.server_name.clone())?;
             let started = Instant::now();
@@ -405,6 +437,8 @@ impl MobileConnection {
                 conversation_dirty: false,
                 feed: Default::default(),
                 probe_deadline: None,
+                #[cfg(feature = "tunnel-io")]
+                _session: None,
                 unusable: false,
                 host_node_id: profile.host.host_node_id.clone(),
             }, timings))
@@ -772,6 +806,13 @@ impl MobileConnection {
     pub async fn sync_catalog(
         &mut self, cache: &std::sync::Mutex<cache::MobileCache>, since: Option<String>, page: Option<String>,
     ) -> Result<Value> {
+        self.sync_catalog_checked(cache, since, page, |_| Ok(())).await
+    }
+
+    async fn sync_catalog_checked(
+        &mut self, cache: &std::sync::Mutex<cache::MobileCache>, since: Option<String>, page: Option<String>,
+        verify: impl FnOnce(&cache::MobileCache) -> Result<()>,
+    ) -> Result<Value> {
         ensure!(!self.unusable, "Station connection must reconnect");
         ensure!(since.is_none() || page.is_none(), "Choose one catalog cursor");
         let mut params = json!({"limit":20});
@@ -798,14 +839,15 @@ impl MobileConnection {
                 result.page.sync_cursor = next.page.sync_cursor;
             }
         }
-        cache.lock().expect("Station cache lock")
-            .apply_network_page(&self.host_node_id, result, since.as_deref(), page.is_none())
+        let mut cache = cache.lock().expect("Station cache lock");
+        verify(&cache)?;
+        cache.apply_network_page(&self.host_node_id, result, since.as_deref(), page.is_none())
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> Result<RpcReply> {
-        use polar_station_protocol::mobile_file_wire::{MOBILE_FILE_BROWSER_METHOD, MOBILE_FILE_METHOD, MOBILE_FILE_LIVE_METHOD, MOBILE_FILE_REFERENCE_METHOD};
+        use polar_station_protocol::mobile_file_wire::{MOBILE_FILE_ATTACHMENTS_METHOD, MOBILE_FILE_BROWSER_METHOD, MOBILE_FILE_METHOD, MOBILE_FILE_LIVE_METHOD, MOBILE_FILE_REFERENCE_METHOD};
         // Resolving a remote entry may include a complete Host-side download.
-        let budget = if matches!(method, MOBILE_FILE_METHOD | MOBILE_FILE_BROWSER_METHOD | MOBILE_FILE_LIVE_METHOD | MOBILE_FILE_REFERENCE_METHOD) {
+        let budget = if matches!(method, MOBILE_FILE_ATTACHMENTS_METHOD | MOBILE_FILE_METHOD | MOBILE_FILE_BROWSER_METHOD | MOBILE_FILE_LIVE_METHOD | MOBILE_FILE_REFERENCE_METHOD) {
             Duration::from_secs(30 * 60)
         } else { CONNECT_TIMEOUT };
         timeout(budget, async {

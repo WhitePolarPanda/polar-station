@@ -4,6 +4,8 @@ mod file_open;
 mod file_download;
 #[cfg(unix)]
 pub mod mobile_files;
+#[cfg(unix)]
+mod mobile_incoming;
 #[cfg(all(unix, feature = "codex-control"))]
 mod mobile_reference;
 #[cfg(all(unix, feature = "codex-control"))]

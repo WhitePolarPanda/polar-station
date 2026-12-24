@@ -3,14 +3,15 @@ use super::*;
 use crate::workspace_settings as settings;
 use polar_station_protocol::{PaneContentBindingV1, PolarConnectionV1};
 use serde_json::{json, Value};
-use crate::control_center::native_action::{tab_group, tab_numbers, TabGroupAction};
+use crate::control_center::native_action::{tab_group, tab_list, visible_numbers, ListTab, TabGroupAction};
 
 use crate::schema::native::{SavedPane, SavedWorkspace};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
-    TabNumbers { folded: Vec<bool>, expanded: bool },
+    TabNumbers { folded: Vec<bool>, expanded: bool, selected: Option<usize> },
+    TabList { tabs: Vec<ListTab>, selected: String, expanded: bool, query: String },
     TabGroup {
         folded: Vec<bool>,
         selected: usize,
@@ -70,9 +71,14 @@ fn native(value: Value) -> Result<SavedWorkspace, String> {
 
 
 
+
+
+
+
 pub fn dispatch(request: Request) -> Result<Value, String> {
     match request {
-        Request::TabNumbers { folded, expanded } => Ok(json!(tab_numbers(&folded, expanded))),
+        Request::TabNumbers { folded, expanded, selected } => Ok(json!(visible_numbers(&folded, expanded, selected))),
+        Request::TabList { tabs, selected, expanded, query } => Ok(json!(tab_list(&tabs, &selected, expanded, &query))),
         Request::TabGroup { folded, selected, expanded, operation } => {
             serde_json::to_value(tab_group(&folded, selected, expanded, operation)?)
                 .map_err(|error| error.to_string())

@@ -785,16 +785,13 @@ impl SystemResourceProvider {
         if started.get("addr").and_then(serde_json::Value::as_str) != Some(format!("127.0.0.1:{port}").as_str()) { return Err(ResourceProviderError::start()); }
         ownership.rclone_control = Some(control.clone());
         write_ownership_receipt(&ownership_receipt_path, &ownership)?;
-        if let Err(error) = observe_listener_and_child(
+        // A listening server may already be handling a write despite an
+        // ambiguous probe. Keep its private receipt and cache intact.
+        observe_listener_and_child(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             &mut child,
         )
-        .await
-        {
-            // A listening server may already be handling a write despite an
-            // ambiguous probe. Keep its private receipt and cache intact.
-            return Err(error);
-        }
+        .await?;
         let volume = format!("polar-{}", &spec.id.to_string()[..8]);
         let output = run_command_output(
             &mount_webdav,

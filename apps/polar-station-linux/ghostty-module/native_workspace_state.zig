@@ -821,7 +821,7 @@ fn planTabGroup(
         .placement = placement,
         .folded = flags,
         .selected = selected_index,
-        .expanded = workspace.folded_tabs_expanded or flags[selected_index],
+        .expanded = workspace.folded_tabs_expanded,
     });
     defer result.deinit();
     const next = local.field(result.value, "selected");

@@ -2224,7 +2224,12 @@ fn releaseRecoveryKey(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, _: gdk
         window.as(gobject.Object).setData("station-recovery-key", null);
 }
 
-fn dispatchFoldedTabAction(window: *Window, action: controller_pane.Action) void {
+pub fn tabListSnapshot(window: *Window) ?@import("workspace_rendering.zig").Snapshot {
+    const current = if (state) |*value| value else return null;
+    return (current.executorForWindow(window) orelse return null).nativeWorkspaceSnapshot();
+}
+
+pub fn dispatchFoldedTabAction(window: *Window, action: controller_pane.Action) void {
     const current = if (state) |*value| value else return;
     const executor = current.executorForWindow(window) orelse return;
     _ = executor.applyNativeWorkspaceAction(action) catch |err| {
@@ -2240,6 +2245,7 @@ fn refreshFoldedButton(executor: *presentation_executor.Executor) void {
     const visible = if (snapshot) |workspace| workspace.tabs.len > 1 else false;
     if (!visible and object.getData("polar-station-folded-button") == null) return;
     const button = window.stationFoldedTabButton();
+    @import("tab_list.zig").sync(window, visible);
     const widget = button.as(gtk.Widget);
     if (object.getData("polar-station-folded-connected") == null) {
         object.setData("polar-station-folded-connected", button);
@@ -2269,7 +2275,10 @@ fn refreshFoldedButton(executor: *presentation_executor.Executor) void {
     if (!std.mem.eql(u8, std.mem.span(button.getLabel() orelse ""), caption)) button.setLabel(caption);
     widget.setTooltipText(if (folded == 0) "Drag a Tab here"
         else if (expanded) "Collapse folded Tabs" else "Expand folded Tabs");
-    @import("folded_tab_strip.zig").update(window, button, expanded, folded);
+    const revealed = if (expanded) folded else @as(usize, @intFromBool(
+        if (workspace.tab(workspace.selected_tab_id)) |active| active.folded else false,
+    ));
+    @import("folded_tab_strip.zig").update(window, button, revealed != 0, revealed);
 }
 
 fn foldedButtonClicked(_: *gtk.Button, window: *Window) callconv(.c) void {

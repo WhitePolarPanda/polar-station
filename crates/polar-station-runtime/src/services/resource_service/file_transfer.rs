@@ -22,6 +22,8 @@ pub(super) struct Job {
     pub download: Option<Box<DownloadStage>>,
     #[serde(default)]
     pub remote_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile: Option<Box<super::mobile_incoming::MobileStage>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,7 +266,7 @@ impl ResourceService {
         })
     }
 
-    fn jobs(&self) -> Result<Vec<Job>, String> {
+    pub(super) fn jobs(&self) -> Result<Vec<Job>, String> {
         let d = self.downloads.as_ref().ok_or(UNAVAILABLE)?;
         let saved = SqliteFileTransfers(d.database.clone())
             .list()
@@ -297,7 +299,13 @@ impl ResourceService {
                 if let Some(live) = active.get(&job.row.id) {
                     job.row.bytes = job.row.bytes.max(live.bytes);
                 }
-                job.row.into()
+                let mobile = job.mobile.is_some();
+                let mut view = polar_station_resources::TransferView::from(job.row);
+                if mobile && view.resume {
+                    view.resume = false;
+                    view.row.message = Some("Resume on the original paired device.".into());
+                }
+                view
             })
             .chain(active.values().filter_map(|v| {
                 v.browser.clone().map(|mut row| {
@@ -336,6 +344,9 @@ impl ResourceService {
         }
         if stop == Stop::Pause {
             ticket.save(&job, Phase::Paused, None)?;
+        } else if let Some(mobile) = &job.mobile {
+            mobile.discard()?;
+            ticket.store.discard(&id).map_err(|_| UNAVAILABLE)?;
         } else if let Some(download) = &job.download {
             download.discard()?;
             ticket.store.discard(&id).map_err(|_| UNAVAILABLE)?;
@@ -362,7 +373,9 @@ impl ResourceService {
             if job.row.phase != Phase::CheckResult {
                 return Err(FINISHED.into());
             }
-            if let Some(stage) = &job.download {
+            if let Some(mobile) = &job.mobile {
+                mobile.check(self).await?;
+            } else if let Some(stage) = &job.download {
                 stage.check_result(&job, self).await?;
             } else {
                 self.check_publication(&job, codex).await?;
@@ -370,6 +383,9 @@ impl ResourceService {
         } else {
             if !job.row.phase.can_resume() || (automatic && job.row.phase != Phase::Waiting) {
                 return Err(FINISHED.into());
+            }
+            if job.mobile.is_some() {
+                return Err("Resume on the original paired device.".into());
             }
             let Some(manager) = &self.candidate_ssh else {
                 return Err("SSH is unavailable.".into());
@@ -408,7 +424,8 @@ impl ResourceService {
             loop {
                 if let Ok(jobs) = worker.jobs() {
                     for job in jobs.into_iter().filter(|j| {
-                        j.row.phase == Phase::Waiting
+                        j.mobile.is_none()
+                            && j.row.phase == Phase::Waiting
                             && target.as_ref().is_none_or(|id| id == &j.row.target_id)
                     }) {
                         let _ = worker

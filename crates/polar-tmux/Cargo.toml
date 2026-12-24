@@ -11,7 +11,7 @@ codex-control = ["polar-station-host/codex-control"]
 telegram-channel = ["codex-control", "polar-station-host/telegram-channel"]
 
 [dependencies]
-polar-station-host = { workspace = true, default-features = false }
+polar-station-host = { workspace = true, default-features = false, features = ["tunnel-rtc"] }
 polar-station-client = { workspace = true, features = ["desktop"] }
 polar-station-settings.workspace = true
 polar-station-protocol.workspace = true

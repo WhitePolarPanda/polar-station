@@ -86,13 +86,14 @@ public struct PanePlacementDecision: Decodable {
     public let full: Bool
 }
 
-public func nativeTabNumbers(folded: [Bool], expanded: Bool) -> [Int?] {
+public func nativeTabNumbers(folded: [Bool], expanded: Bool, selected: Int? = nil) -> [Int?] {
     struct Input: Encodable {
         let action = "tab_numbers"
+        let selected: Int?
         let folded: [Bool]
         let expanded: Bool
     }
-    guard let data = try? JSONEncoder().encode(Input(folded: folded, expanded: expanded)) else { return [] }
+    guard let data = try? JSONEncoder().encode(Input(selected: selected, folded: folded, expanded: expanded)) else { return [] }
     return data.withUnsafeBytes { bytes in
         guard let result = polar_station_workspace_transfer(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) else { return [] }
         defer { polar_station_desktop_string_free(result) }
@@ -146,4 +147,48 @@ public final class StationLayoutFile: @unchecked Sendable {
     }
 
 
+}
+
+public struct NativeListTab: Encodable {
+    let id: String
+    let title: String
+    let folded: Bool
+
+    public init(id: String, title: String, folded: Bool) {
+        self.id = id
+        self.title = title
+        self.folded = folded
+    }
+}
+
+public struct NativeTabListRow: Decodable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let folded: Bool
+    public let number: Int?
+    public let selected: Bool
+    public let canToggle: Bool
+    public let up: Int?
+    public let down: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, folded, number, selected, up, down
+        case canToggle = "can_toggle"
+    }
+}
+
+public func nativeTabList(tabs: [NativeListTab], expanded: Bool, selected: String, query: String) -> [NativeTabListRow]? {
+    struct Input: Encodable {
+        let action = "tab_list"
+        let tabs: [NativeListTab]
+        let expanded: Bool
+        let selected: String
+        let query: String
+    }
+    guard let data = try? JSONEncoder().encode(Input(tabs: tabs, expanded: expanded, selected: selected, query: query)) else { return nil }
+    return data.withUnsafeBytes { bytes in
+        guard let result = polar_station_workspace_transfer(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) else { return nil }
+        defer { polar_station_desktop_string_free(result) }
+        return try? JSONDecoder().decode([NativeTabListRow].self, from: Data(String(cString: result).utf8))
+    }
 }

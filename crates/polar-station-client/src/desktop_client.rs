@@ -325,12 +325,18 @@ pub struct DesktopClientConfig {
     pub event_capacity: usize,
 }
 
+fn validate_backend_path(path: &std::path::Path) -> Result<()> {
+    anyhow::ensure!(
+        path.is_absolute() && path.as_os_str().len() < 4096,
+        "Select an absolute local Unix socket path"
+    );
+    Ok(())
+}
+
 impl DesktopClientConfig {
     pub fn validate(&self) -> Result<()> {
         if self.client_state_path.as_ref().is_some_and(|p|!p.is_absolute() || p.file_name().is_none_or(|n|n!="client-preferences.json")) {bail!("Invalid client preference path");}
-        if self.socket_path.as_os_str().is_empty() {
-            bail!("desktop client socket path must not be empty");
-        }
+        validate_backend_path(&self.socket_path)?;
         if self.event_capacity == 0 || self.event_capacity > 4096 {
             bail!("desktop client event capacity must be between 1 and 4096");
         }

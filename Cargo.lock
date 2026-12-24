@@ -12300,6 +12300,8 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "uuid",
+ "webpki-roots 1.0.9",
+ "webrtc",
  "zeroize",
 ]
 
@@ -12352,6 +12354,7 @@ dependencies = [
  "notify",
  "objc2",
  "objc2-foundation",
+ "polar-connect-recovery",
  "polar-dictate",
  "polar-dictate-store-sqlite",
  "polar-identity",
@@ -12394,6 +12397,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webrtc",
  "zeroize",
 ]
 

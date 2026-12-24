@@ -27,21 +27,75 @@ pub struct TabGroupDecision {
 }
 
 /// Ordinals are indexed by the saved slot, independent of the visible order.
-pub fn tab_numbers(folded: &[bool], expanded: bool) -> Vec<Option<usize>> {
+/// A preview belongs to the selection, never to the saved disclosure state.
+pub fn visible_numbers(
+    folded: &[bool],
+    expanded: bool,
+    selected: Option<usize>,
+) -> Vec<Option<usize>> {
     let mut numbers = vec![None; folded.len()];
     let mut next = 1;
     for group in [false, true] {
-        if group && !expanded {
-            break;
-        }
-        for (&member, number) in folded.iter().zip(&mut numbers) {
-            if member == group {
+        for (index, (&member, number)) in folded.iter().zip(&mut numbers).enumerate() {
+            if member == group && (!member || expanded || selected == Some(index)) {
                 *number = Some(next);
                 next += 1;
             }
         }
     }
     numbers
+}
+
+#[derive(Deserialize)]
+pub struct ListTab {
+    id: String,
+    title: String,
+    folded: bool,
+}
+
+#[derive(Serialize)]
+pub struct TabListRow<'a> {
+    id: &'a str,
+    title: &'a str,
+    folded: bool,
+    number: Option<usize>,
+    selected: bool,
+    can_toggle: bool,
+    up: Option<usize>,
+    down: Option<usize>,
+}
+
+/// Compute neighbours before filtering so search never changes reorder semantics.
+pub fn tab_list<'a>(
+    tabs: &'a [ListTab],
+    selected: &str,
+    expanded: bool,
+    query: &str,
+) -> Vec<TabListRow<'a>> {
+    let flags: Vec<_> = tabs.iter().map(|t| t.folded).collect();
+    let current = tabs.iter().position(|t| t.id == selected);
+    let numbers = visible_numbers(&flags, expanded, current);
+    let query = query.trim().to_lowercase();
+    let mut rows = Vec::with_capacity(tabs.len());
+    for folded in [false, true] {
+        let group: Vec<_> = tabs.iter().enumerate().filter(|(_, t)| t.folded == folded).collect();
+        for (position, &(index, tab)) in group.iter().enumerate() {
+            if !query.is_empty() && !tab.title.to_lowercase().contains(&query) {
+                continue;
+            }
+            rows.push(TabListRow {
+                id: &tab.id,
+                title: &tab.title,
+                folded,
+                number: numbers[index],
+                selected: current == Some(index),
+                can_toggle: folded || group.len() > 1,
+                up: position.checked_sub(1).map(|i| group[i].0),
+                down: group.get(position + 1).map(|(i, _)| *i),
+            });
+        }
+    }
+    rows
 }
 
 pub fn tab_group(

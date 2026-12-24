@@ -1,4 +1,5 @@
 //! Control exchange before a dedicated paired socket switches to SFTP.
+pub use polar_station_resources::HistoryUpload;
 use serde::{Deserialize, Serialize};
 
 pub const MOBILE_FILE_METHOD: &str = "station.mobile.files.transfer";
@@ -33,12 +34,22 @@ pub enum MobileFileRequestV1 {
     Open {
         source: MobileFileSourceV1,
         cached: Option<MobileFileVersionV1>,
+        /// Version directory and measured bytes of an unpublished device copy.
+        partial: Option<MobileFilePrefixV1>,
     },
     Receive {
         name: String,
         platform: MobileFilePlatformV1,
+        resume: Option<String>,
         version: MobileFileVersionV1,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileFilePrefixV1 {
+    pub version_sha256: String,
+    pub bytes: MobileFileVersionV1,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,9 +59,35 @@ pub struct MobileFileReadyV1 {
     pub name: String,
     pub version: MobileFileVersionV1,
     pub unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<MobileFileVersionV1>,
     /// Present only when this exact copy can confirm an edited reference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_token: Option<uuid::Uuid>,
+}
+
+pub const MOBILE_FILE_ATTACHMENTS_METHOD: &str = "station.mobile.files.attachments";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MobileAttachmentRequestV1 {
+    pub source: MobileChatSourceV1,
+    #[serde(flatten)]
+    pub action: MobileAttachmentActionV1,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MobileAttachmentActionV1 {
+    Review {
+        files: Vec<MobileFileSourceV1>,
+        directory: Option<String>,
+    },
+    Confirm {
+        items: Vec<HistoryUpload>,
+        text: String,
+    },
+    Check { items: Vec<HistoryUpload> },
+    Cancel { items: Vec<HistoryUpload> },
 }
 
 pub const MOBILE_FILE_HISTORY_METHOD: &str = "station.mobile.files.history";
@@ -83,6 +120,22 @@ pub const MOBILE_FILE_BROWSER_METHOD: &str = "station.mobile.files.browse";
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MobileFileBrowserV1 {
+    Manage {
+        command: Box<polar_station_resources::FileManagement>,
+    },
+    Transfers,
+    Pause {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Continue {
+        id: String,
+    },
+    Check {
+        id: String,
+    },
     Targets,
     List {
         browse: Box<polar_station_resources::Browse>,

@@ -9,11 +9,16 @@ publish = false
 crate-type = ["rlib"]
 
 [features]
+tunnel-rtc = ["tunnel-io", "polar-tunnel/rtc", "dep:webrtc", "dep:polar-connect-recovery", "polar-station-client/rendezvous"]
+tunnel-wss = ["tunnel-io", "polar-tunnel/wss"]
+tunnel-io = []
 default = ["codex-control", "telegram-channel"]
 codex-control = ["polar-station-runtime/codex-control"]
 telegram-channel = ["polar-station-runtime/telegram-channel", "codex-control"]
 
 [dependencies]
+polar-connect-recovery = { workspace = true, optional = true }
+webrtc = { version = "=0.17.2", optional = true }
 polar-tunnel = { workspace = true, features = ["wss"] }
 russh-sftp = { workspace = true }
 notify = "8.2"

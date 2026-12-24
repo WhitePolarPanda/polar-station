@@ -72,10 +72,7 @@ impl DesktopClient {
             for source in sources {
                 source.validate()?;
             }
-            anyhow::ensure!(
-                socket_path.is_absolute() && socket_path.as_os_str().len() < 4096,
-                "Select an absolute local Unix socket path"
-            );
+            validate_backend_path(socket_path)?;
         }
         let mut backend = self.backend.lock().unwrap_or_else(|v| v.into_inner());
         anyhow::ensure!(backend.initialized, "Client preferences are not ready");

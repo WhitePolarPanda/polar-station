@@ -6,6 +6,10 @@ edition = "2021"
 publish = false
 
 [features]
+tunnel-rtc = ["tunnel-io", "polar-tunnel/rtc", "rendezvous"]
+rendezvous = ["pairing-frames", "dep:webrtc", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:webpki-roots", "dep:uuid"]
+tunnel-wss = ["tunnel-io", "polar-tunnel/wss"]
+tunnel-io = ["dep:polar-tunnel"]
 default = ["desktop"]
 desktop = ["dep:polar-station-workspace", "dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
 desktop-pairing = ["desktop", "dep:qrcode", "polar-station-protocol/mobile-pairing"]
@@ -29,6 +33,8 @@ station-mobile = [
 ]
 
 [dependencies]
+webpki-roots = { version = "1", optional = true }
+webrtc = { version = "=0.17.2", optional = true }
 polar-tunnel = { workspace = true, features = ["wss"], optional = true }
 russh-sftp = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

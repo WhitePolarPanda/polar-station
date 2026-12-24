@@ -203,11 +203,11 @@ public struct FileBrowserPane: View {
             .onKeyPress(phases: .down, action: fileKey)
             .contextMenu(forSelectionType: String.self) { ids in
                 if ids.count == 1, (!history || attached.count < 2), let row = rows.first(where: { ids.contains($0.id) }) {
-                    Button("Open") { open(row) }
+                    Button("Open") { open(row) }.disabled(row.missing)
                     if !row.received { Button(!history && location.target_id == "local" ? "Copy Path" : "Copy Remote Path") { copyPath(row.source.path) } }
                     if let local = row.local { Button("Copy Local Path") { copyPath(local) } }
                     if row.canDownload { Button("Download To…") { chooseDownload(row) } }
-                    if row.local != nil {
+                    if row.local != nil && !row.missing {
                         Button("Open With…") { openWith(row) }
                         Button("Show in Finder") { reveal(row) }
                         if !row.received {
@@ -378,7 +378,7 @@ public struct FileBrowserPane: View {
     }
 
     private func canAttach(_ row: Row) -> Bool {
-        row.local != nil
+        !row.missing && row.local != nil
     }
 
     private func toggleAttachment(_ row: Row) {
@@ -515,7 +515,7 @@ public struct FileBrowserPane: View {
     private var historyActions: some View {
         HStack(spacing: 5) {
             if attached.count < 2, let row = visibleRows.first(where: { $0.id == selection }) {
-                if row.local != nil {
+                if row.local != nil && !row.missing {
                     Button { reveal(row) } label: { Label("Local folder", systemImage: "folder") }.help("Local folder")
                 }
                 if !row.received { Button { showRemote(row) } label: { Label("Remote folder", systemImage: "network") }.help("Remote folder") }
@@ -984,6 +984,10 @@ public struct FileBrowserPane: View {
         } else {
             return
         }
+        if history {
+            let missing = Set(updates.filter { $0.missing }.map { $0.id })
+            if !missing.isEmpty { attached.removeAll { missing.contains($0.id) } }
+        }
         if append {
             let seen = Set(rows.map(\.id))
             rows.append(contentsOf: updates.filter { !seen.contains($0.id) })
@@ -1002,6 +1006,7 @@ public struct FileBrowserPane: View {
     }
 
     private func open(_ row: Row) {
+        if row.missing { message = "Missing local copy · " + row.source.path; return }
         guard history || (row.source.target_id == location.target_id && snapshot != nil) else { return }
         if let upload = row.upload {
             refreshUpload(upload)
@@ -1068,7 +1073,11 @@ public struct FileBrowserPane: View {
     }
 
     private func localFile(_ row: Row) -> URL? {
-        guard let path = row.local else { return nil }
+        guard !row.missing, let path = row.local else { return nil }
+        if row.received, (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) != true {
+            message = "Missing local copy · " + path
+            return nil
+        }
         guard FileManager.default.fileExists(atPath: path) else {
             message = "Missing local copy · " + path
             return nil
@@ -1259,6 +1268,7 @@ public struct FileBrowserPane: View {
     }
     private struct Received: Decodable {
         let attachment_id, device_name, platform, local_path: String
+        let missing: Bool
         let size_bytes: Int64
         let cursor: HistoryCursor
     }
@@ -1314,6 +1324,7 @@ public struct FileBrowserPane: View {
         let upload: UploadStatus?
 
         var received = false
+        var missing = false
         var origin: String?
         var host = ""
         var title = ""
@@ -1348,9 +1359,10 @@ public struct FileBrowserPane: View {
 
         init(_ receipt: Received) {
             received = true
+            missing = receipt.missing
             id = receipt.attachment_id
             date = receipt.cursor.date
-            name = (receipt.local_path as NSString).lastPathComponent
+            name = (receipt.missing ? "Missing · " : "") + (receipt.local_path as NSString).lastPathComponent
             kind = "file"
             host = receipt.device_name
             title = receipt.platform == "ios" ? "Received · iOS" : "Received · Android"

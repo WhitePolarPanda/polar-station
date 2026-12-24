@@ -1890,9 +1890,9 @@
             executor.tabMoveRecoveryFailed = { [weak self] source in
                 self?.showTabMoveRecoveryFailure(on: source)
             }
-            executor.performTabGroupAction = { [weak self, weak context] operation in
+            executor.performTabGroupAction = { [weak self, weak context] operation, completion in
                 guard let context else { return }
-                self?.performLocalWorkspaceOperation(operation, in: context)
+                self?.performLocalWorkspaceOperation(operation, in: context, completion: completion)
             }
             executor.toggleTabFocus = { [weak self, weak context] tabID in
                 guard let context else { return }

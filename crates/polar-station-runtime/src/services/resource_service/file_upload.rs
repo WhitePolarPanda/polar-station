@@ -405,6 +405,7 @@ impl ResourceService {
             },
             download: None,
             remote_stage: None,
+            mobile: None,
         };
         if !store
             .claim_review(

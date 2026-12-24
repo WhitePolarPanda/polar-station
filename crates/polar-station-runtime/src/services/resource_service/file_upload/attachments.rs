@@ -23,6 +23,8 @@ pub(super) struct Route {
     pub(super) terminal: Option<SessionReference>,
     pub(super) generated: bool,
     download_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mobile_scope: Option<String>,
 }
 
 const TARGET_CHANGED: &str = "The selected session or Host changed. Choose the recipient again.";
@@ -198,7 +200,7 @@ impl ResourceService {
                     if let Some(receipt) = id.strip_prefix("received/") {
                         let row = store.received(receipt).map_err(|_| UNAVAILABLE)?
                             .ok_or("The received file is missing.")?;
-                        if !Path::new(&row.local_path).is_file() { return Err("The received file is missing."); }
+                        if !super::super::file_browser::received_copy_available(&row.local_path) { return Err("The received file is missing."); }
                         return Ok(AttachmentSource { id, local_path: row.local_path, remote: None, origin: None });
                     }
                     let row = store.get(&id).map_err(|_| UNAVAILABLE)?
@@ -337,6 +339,21 @@ impl ResourceService {
         ids: Vec<String>,
         directory: Option<String>,
     ) -> Result<Vec<UploadReview>, String> {
+        self.prepare_scoped_send(control, expected_host, key, (paths, ids), directory, None).await
+    }
+
+    async fn prepare_scoped_send(
+        &self,
+        control: Option<&Control>,
+        expected_host: &str,
+        key: String,
+        (paths, ids): (Vec<String>, Vec<String>),
+        directory: Option<String>,
+        mobile: Option<(
+            &str,
+            &polar_station_protocol::mobile_wire::MobileAuthorizationV1,
+        )>,
+    ) -> Result<Vec<UploadReview>, String> {
         let target = self.recipient(control, &key).await?;
         let id = &target.view.target_id;
         if id != expected_host || paths.is_empty() == ids.is_empty() {
@@ -349,6 +366,16 @@ impl ResourceService {
             .ok_or(TARGET_CHANGED)?;
         let revision = host.configuration_revision();
         let downloads = self.attachment_sources(ids).await?;
+        if let Some((_, auth)) = mobile {
+            if target.codex.is_none()
+                || downloads
+                    .iter()
+                    .filter_map(|row| row.remote.as_ref())
+                    .any(|remote| !auth.read.iter().any(|t| t.as_str() == remote.target_id))
+            {
+                return Err(TARGET_CHANGED.into());
+            }
+        }
         let generated = directory.is_none();
         let mut folder = directory;
         let (account, identity) = if id == "local" {
@@ -425,6 +452,7 @@ impl ResourceService {
                 terminal: target.terminal.clone(),
                 generated,
                 download_origin,
+                mobile_scope: mobile.map(|(scope, _)| scope.to_owned()),
             };
             let member = history::Member {
                 group: group.clone(),
@@ -459,6 +487,135 @@ impl ResourceService {
 }
 
 impl ResourceService {
+    /// Only grant-scoped History selections enter the desktop attachment workflow.
+    /// The phone cannot provide an arbitrary local path or a recipient key.
+    #[cfg(feature = "codex-control")]
+    pub async fn mobile_attachments(
+        &self,
+        control: Arc<Control>,
+        target: &str,
+        key: String,
+        scope: String,
+        auth: &polar_station_protocol::mobile_wire::MobileAuthorizationV1,
+        action: polar_station_protocol::mobile_file_wire::MobileAttachmentActionV1,
+    ) -> Result<serde_json::Value, String> {
+        use polar_station_protocol::mobile_file_wire::{
+            MobileAttachmentActionV1 as Action, MobileFileSourceV1 as File,
+        };
+        use polar_station_session::SubmissionDisposition;
+        use serde_json::json;
+        const INVALID: &str = "Choose saved files from History and review again.";
+        if !auth.validate()
+            || !auth
+                .read
+                .contains(&polar_station_protocol::ExecutionTarget::local())
+            || !auth.write.iter().any(|t| t.as_str() == target)
+        {
+            return Err(TARGET_CHANGED.into());
+        }
+        let items = match &action {
+            Action::Review { files, directory } => {
+                let mut ids = Vec::new();
+                for file in files {
+                    let id = match file {
+                        File::Received { receipt_id } => format!("received/{receipt_id}"),
+                        File::Download { download_id } if !download_id.starts_with("received/") => {
+                            download_id.clone()
+                        }
+                        _ => return Err(INVALID.into()),
+                    };
+                    if ids.contains(&id) {
+                        return Err(INVALID.into());
+                    }
+                    ids.push(id);
+                }
+                let reviews = self
+                    .prepare_scoped_send(
+                        Some(&control),
+                        target,
+                        key,
+                        (vec![], ids),
+                        directory.clone(),
+                        Some((&scope, auth)),
+                    )
+                    .await?;
+                let first = reviews.first().ok_or(INVALID)?;
+                let items: Vec<_> = reviews
+                    .iter()
+                    .map(|r| HistoryUpload {
+                        id: r.id.clone(),
+                        filename: r.filename.clone(),
+                    })
+                    .collect();
+                return Ok(json!({
+                    "target_id":target, "host":host_label(self, target),
+                    "thread":first.codex_session_id, "directory":first.directory.path, "items":items
+                }));
+            }
+            Action::Check { items } | Action::Cancel { items } | Action::Confirm { items, .. } => {
+                items
+            }
+        };
+        let last = items.last().ok_or(INVALID)?.id.clone();
+        let store = self.upload_store()?;
+        let mut group = None;
+        for (index, item) in items.iter().enumerate() {
+            let (source, _) = lookup(&store, &item.id)?;
+            let member = source.history.ok_or(INVALID)?;
+            let route = member.route.ok_or(INVALID)?;
+            if route.mobile_scope.as_deref() != Some(scope.as_str())
+                || route.key != key
+                || source.directory.target_id != target
+                || member.count != items.len()
+                || member.position != index
+                || group.get_or_insert_with(|| member.group.clone()) != &member.group
+            {
+                return Err(TARGET_CHANGED.into());
+            }
+        }
+        let status = match action {
+            Action::Confirm { items, text } => {
+                if text.len() > 16 * 1024 {
+                    return Err(INVALID.into());
+                }
+                match self.confirm_history_send(items, text, Some(control)).await {
+                    Ok(status) => status,
+                    Err(error) => {
+                        // A validation failure leaves the last snapshot unclaimed.
+                        // It has no confirmation payload to decode as an UploadStatus.
+                        let (_, row) = lookup(&store, &last)?;
+                        if matches!(row.phase.as_str(), "prepared" | "rejected") {
+                            return Ok(json!({"disposition":"rejected","message":error}));
+                        }
+                        status(&row)?
+                    }
+                }
+            }
+            // A grouped History upload only queries its existing notification.
+            // A replacement after rejection requires a new user decision.
+            Action::Check { .. } => {
+                if lookup(&store, &last)?.1.phase == "prepared" {
+                    return Ok(json!({"disposition":"unconfirmed","phase":"prepared"}));
+                }
+                self.retry_upload_notification(last, None, Some(control))
+                    .await?
+            }
+            Action::Cancel { items } => {
+                for item in items {
+                    self.cancel_upload(item.id).await?;
+                }
+                return Ok(json!({"cancelled":true}));
+            }
+            Action::Review { .. } => unreachable!(),
+        };
+        let disposition = match (status.phase.as_str(), status.notification.as_deref()) {
+            ("published", Some("accepted")) => SubmissionDisposition::Confirmed,
+            ("published", Some("rejected")) | ("rejected", _) => SubmissionDisposition::Rejected,
+            _ => SubmissionDisposition::Unconfirmed,
+        };
+        Ok(json!({"disposition":disposition,"phase":status.phase,"message":status.message}))
+    }
+
     pub(super) async fn check_attachment_review(
         &self,
         items: &[HistoryUpload],

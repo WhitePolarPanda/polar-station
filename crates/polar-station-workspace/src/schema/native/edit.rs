@@ -853,7 +853,7 @@ impl SavedWorkspace {
                 let d = tab_group(
                     &folded,
                     selected,
-                    self.folded_tabs_expanded == Some(true) || folded[selected],
+                    self.folded_tabs_expanded == Some(true),
                     action,
                 )?;
                 if d.selected != selected {

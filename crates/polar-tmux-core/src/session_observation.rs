@@ -104,7 +104,9 @@ impl TmuxClient {
             || !pane.active
             || !safe(marker)
             || expected_name.is_some_and(|name| name.is_empty() || name.contains(['#', ',', '}', '{']) || name.chars().any(char::is_control))
-            || (check_program && !safe(&pane.current_command))
+            // Native executable basenames may be dotted versions. Keep marker
+            // validation separate and forbid tmux format metacharacters.
+            || (check_program && !pane.current_command.split('.').all(safe))
             || !pane
                 .id
                 .strip_prefix('%')

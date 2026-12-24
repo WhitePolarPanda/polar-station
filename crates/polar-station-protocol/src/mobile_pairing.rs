@@ -277,4 +277,66 @@ impl MobilePairingConfirmation {
     }
 }
 
+/// One use, bounded by both the outstanding phone request and a PSH challenge.
+/// The offer and answer are signed in full, including their ICE and DTLS fields.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MobileRtcContext {
+    pub host: String,
+    pub device: String,
+    pub offer: Uuid,
+    pub revision: u64,
+    pub phone_nonce: [u8; 32],
+    pub host_nonce: [u8; 32],
+    pub expires_ms: i64,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobileRtcSignal {
+    pub context: MobileRtcContext,
+    pub sdp: String,
+    pub signature: String,
+}
+
+impl MobileRtcContext {
+    pub fn nonce() -> Result<[u8; 32], InvalidMobilePairing> {
+        let mut value = [0; 32];
+        getrandom::fill(&mut value).map_err(|_| InvalidMobilePairing)?;
+        Ok(value)
+    }
+    pub fn statement(
+        &self,
+        direction: &str,
+        sdp: &str,
+        request: &str,
+    ) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(
+            "polar-station-mobile/rtc/v1",
+            direction,
+            self,
+            <[u8; 32]>::from(Sha256::digest(sdp.as_bytes())),
+            request,
+        ))
+    }
+    pub fn matches_certificate(sdp: &str, leaf: &[u8]) -> bool {
+        if leaf.is_empty() {
+            return false;
+        }
+        let expected = Sha256::digest(leaf)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut fingerprints = sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=fingerprint:"));
+        let valid = |line: &str| {
+            line.strip_prefix("sha-256 ")
+                .is_some_and(|s| s.eq_ignore_ascii_case(&expected))
+        };
+        fingerprints.next().is_some_and(valid) && fingerprints.all(valid)
+    }
+}
+
 

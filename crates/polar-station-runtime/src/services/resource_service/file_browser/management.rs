@@ -219,7 +219,7 @@ fn cancelled(job: &mut Transfer) -> io::Result<()> {
 }
 
 impl ResourceService {
-    pub(super) async fn manage_files(&self, cmd: Command) -> Result<FileBrowserResultV1, String> {
+    pub(in crate::services::resource_service) async fn manage_files(&self, cmd: Command) -> Result<FileBrowserResultV1, String> {
         cmd.validate()?;
         let loc = &cmd.location;
         let invalid = "Directory changed or expired. Refresh and try again.";

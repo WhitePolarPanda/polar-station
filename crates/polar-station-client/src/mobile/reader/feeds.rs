@@ -67,12 +67,13 @@ impl Reader {
                 .is_some_and(|offer| offer.to_string() == ack.grant_id),
             "grant_revoked: Browse grant changed"
         );
-        self.client
+        let mut cache = self.client
             .reader_cache()
             .context("Missing Browse storage")?
             .lock()
-            .expect("Station cache")
-            .bind_feeds(&self.source.host, &ack.grant_id, Some(ack.grant_revision))
+            .expect("Station cache");
+        self.alive()?;
+        cache.bind_feeds(&self.source.host, &ack.grant_id, Some(ack.grant_revision))
     }
 
     pub(in crate::mobile) async fn commit_feed(
@@ -80,6 +81,7 @@ impl Reader {
         update: MobileFeedUpdateV1,
         owner: &watch::Receiver<Option<usize>>,
         cancel: &watch::Receiver<u64>,
+        grant_revision: u64,
         epoch: std::sync::Weak<()>,
     ) -> Result<Value> {
         let _serial = self.serial.lock().await;
@@ -96,6 +98,9 @@ impl Reader {
             .lock()
             .expect("Station cache");
         let host = &self.source.host;
+        self.alive()?;
+        let offer = self.client.pairing_offer.context("Missing pairing")?;
+        cache.verify_owner(host, &offer.to_string(), grant_revision)?;
         let mut position = self.position.lock().expect("Station reader");
         let page = match update {
             MobileFeedUpdateV1::Inbox { base, page }

@@ -215,6 +215,10 @@ impl ResourceService {
         let (rows, (download_directory, custom_directory)) =
             tokio::task::spawn_blocking(move || {
                 let rows = history.history_page(before, PAGE_SIZE as u16 + 1).ok()?;
+                let rows = rows.into_iter().map(|row| {
+                    let missing = matches!(&row, FileTransferRecord::Received(item) if !received_copy_available(&item.local_path));
+                    (row, missing)
+                }).collect::<Vec<_>>();
                 Some((rows, super::file_download::download_directory(&database).ok()?))
             })
                 .await
@@ -226,7 +230,7 @@ impl ResourceService {
         let mut downloads = Vec::new();
         let mut uploads = Vec::new();
         let mut received = Vec::new();
-        for row in rows.into_iter().take(PAGE_SIZE) {
+        for (row, missing) in rows.into_iter().take(PAGE_SIZE) {
             match row {
                 FileTransferRecord::Download(record) => {
                     let entry = history_row(record);
@@ -241,6 +245,7 @@ impl ResourceService {
                     };
                     order.push(cursor.clone());
                     received.push(polar_station_protocol::ReceivedHistoryEntry {
+                        missing,
                         attachment_id: format!("received/{}", cursor.download_id),
                         cursor,
                         device_name: record.device_name,
@@ -641,6 +646,10 @@ fn browser_entry(row: RemoteDirectoryEntry) -> BrowserEntry {
         size: row.size,
         modified_unix_seconds: row.modified_unix_seconds,
     }
+}
+
+pub(super) fn received_copy_available(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 pub(super) fn history_row(record: FileDownloadRecord) -> DownloadHistoryEntry {

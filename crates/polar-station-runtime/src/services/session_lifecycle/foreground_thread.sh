@@ -1,4 +1,23 @@
 # Read the foreground agent invocation on the target. Never print command lines.
+# Native Claude on Darwin can expose a version in both tmux and ucomm.
+# Station execs it directly. Only the selected pane leaders can qualify.
+if [ "$station_agent" = claude ] && [ -n "$station_native" ]; then
+    LC_ALL=C ps -ww -p "$station_pids" -o pid=,pgid=,tpgid=,ucomm=,args= 2>/dev/null |
+    awk '
+    BEGIN {
+        n=split(ENVIRON["station_native"], rows, " ")
+        for (i=1; i<=n; i++) {
+            split(rows[i], item, ":")
+            version[item[1]]=item[2]
+            original[item[1]]=item[3]
+        }
+    }
+    NF==7 && ($1 in version) && $1==$2 && $2==$3 && $4==version[$1] &&
+    $5 ~ /(^|\/)claude$/ && ($6=="--resume" || $6=="--session-id") {
+        print $1, ($7==original[$1] ? "exact" : "different")
+    }'
+    exit
+fi
 LC_ALL=C ps -ww -t "$station_tty" -o pgid=,tpgid=,ucomm=,args= 2>/dev/null |
 awk '
 ENVIRON["station_agent"] == "claude" {

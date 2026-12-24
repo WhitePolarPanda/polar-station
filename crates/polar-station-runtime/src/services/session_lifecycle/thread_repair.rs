@@ -66,7 +66,7 @@ impl BindingRepair {
                 {
                     return Err(check("The original Claude registration changed").into());
                 }
-                verify_claude(client, &self.pane.tty, session_id).await?;
+                verify_claude(client, &self.pane, session_id).await?;
             }
             client
                 .claim_unmarked_session(&self.binding, &self.pane, name, &marker)
@@ -300,13 +300,14 @@ impl SessionLifecycle {
             || Some(binding.server_generation.as_str()) != snapshot.generation.as_deref()
             || Some(binding.created_unix_seconds) != session.created_unix_seconds
             || pane.dead
-            || !running(kind, &pane.current_command)
+            || !(running(kind, &pane.current_command)
+                || native_claude::candidate(kind, &pane.current_command))
         {
             return Err(check("The original terminal changed").into());
         }
         match &record.launch.process {
             ProcessRestoreSpec::Claude { .. } => {
-                verify_claude(client, &pane.tty, thread_id).await?;
+                verify_claude(client, &pane, thread_id).await?;
             }
             ProcessRestoreSpec::CodexAppServer { socket_path, .. } => {
                 self.verify_loaded_thread(record).await?;
@@ -388,8 +389,15 @@ impl SessionLifecycle {
     }
 }
 
-async fn verify_claude(client: &TmuxClient, tty: &str, original: &str) -> Result<()> {
-    match foreground_resume(client, tty, original, None, false)
+async fn verify_claude(
+    client: &TmuxClient,
+    pane: &polar_station_protocol::TmuxPane,
+    original: &str,
+) -> Result<()> {
+    if native_claude::candidate(SessionKind::ClaudePlane, &pane.current_command) {
+        return native_claude::verify(client, pane.pid, &pane.current_command, original).await;
+    }
+    match foreground_resume(client, &pane.tty, original, None, false)
         .await?
         .as_slice()
     {
@@ -416,7 +424,7 @@ async fn foreground_resume(
     );
     let agent = if socket.is_some() { "codex" } else { "claude" };
     let socket = socket.unwrap_or_default();
-    let script = format!("export station_agent={agent} station_exact_remote={exact_remote}; station_thread={}; station_socket={}; station_tty={}; export station_thread station_socket\n{}",
+    let script = format!("export station_agent={agent} station_exact_remote={exact_remote} station_native=''; station_thread={}; station_socket={}; station_tty={}; export station_thread station_socket\n{}",
         shell_quote(thread),shell_quote(&format!("unix://{socket}")),shell_quote(tty),include_str!("foreground_thread.sh"));
     crate::services::target_directory::client_output(client, &script)
         .await
